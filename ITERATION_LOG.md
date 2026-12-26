@@ -109,3 +109,7 @@
 ## v1.8.0 — 工程案例一：CNC 伺服电机悬臂支架受力变形与应力云图（肉眼审图通过）
 - 新增 `examples/01_cnc_servo_bracket.vgt`（Al6061-T6，5,596 个共形 HEX8 C3D8I 单元，22,284 DOF，3 级 AMG-PCG 67 步收敛）。
 - 导出并肉眼审图 `examples/out/01_cnc_servo_bracket.png`（同时生成 `.vtu` / `.json` / `.stl`）：双三角加强筋根部呈现精准对称应力集中（`56.64 MPa` / `56.50 MPa`，安全系数 `4.87x`），悬臂端向下弯曲变形方向与幽灵线框对比直观准确，色标、KPI 卡片与标注箭头排版清晰无遮挡。
+
+## v1.9.0 — 工程案例二：L 型承重角码 SIMP 拓扑优化减重 44.9% 前后对比（肉眼审图通过）
+- 新增 `examples/02_l_bracket_topopt.vgt`（Al6061-T6，1,024 单元，28 轮 Bourdin+Heaviside OC 迭代，耗时 6.85 s）。
+- 导出并肉眼审图 `examples/out/02_l_bracket_topopt.png`（及减重后 `.stl` / `.vtu` / `.json`）：自主镂空垂直中性轴空腔、左下角 45° 斜撑与水平臂三角形桁架窗，减重 **44.9%**（`0.346 kg -> 0.190 kg`），真物理重算最大 Von Mises 应力仅从 `36.7 MPa` 升至 `44.1 MPa`（安全系数 `7.51x -> 6.26x`）。

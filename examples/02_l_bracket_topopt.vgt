@@ -1,0 +1,9 @@
+// Showcase 2: L-Bracket Load-Bearing Structural Part — 3D SIMP Topology Optimization (-45% Mass)
+model "l_bracket_topopt" {
+  geometry: part("l_bracket")
+  mesh: hex8(size=5.0mm, snap=false)
+  material: Al6061_T6
+  fix(face="top")
+  load(face="right", force=[0, -1500N, 0])
+  solve: topopt(volume=0.55, iters=28)
+}

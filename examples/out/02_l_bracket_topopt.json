@@ -1,0 +1,15 @@
+{
+  "analysis": "simp_topology_optimization",
+  "baseline_fos": 7.5135,
+  "baseline_mass_kg": 0.3456,
+  "baseline_max_vm_mpa": 36.734,
+  "iterations": 28,
+  "mass_reduction_pct": 44.9219,
+  "material": "Al6061_T6",
+  "model": "l_bracket_topopt",
+  "optimized_fos": 6.2609,
+  "optimized_mass_kg": 0.19035,
+  "optimized_max_vm_mpa": 44.0833,
+  "schema": "voigt.report.v1",
+  "total_time_ms": 6850.1401
+}
