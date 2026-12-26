@@ -143,7 +143,7 @@ fn mcp_tools_list() -> JsonValue {
         ),
         tool_schema(
             "voigt_render",
-            "Solve a Voigt DSL model and render a publication-grade 1600x960 PNG engineering contour report (Turbo/Viridis/Inferno colorbar, callout arrows, deformed ghost overlay).",
+            "Solve a Voigt DSL model and render a cinema-grade 2400x1440 (2.5K QHD, 2x2 SSAA + SSAO) PNG engineering contour report (Turbo/Viridis/Inferno colorbar, callout arrows, deformed ghost overlay).",
             &[
                 ("dsl", "string", "Compact Voigt .vgt simulation DSL script"),
                 ("out_png", "string", "Output PNG file path"),

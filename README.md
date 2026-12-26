@@ -1,16 +1,16 @@
-# Voigt `v2.5.0`
+# Voigt `v3.1.0`
 
 **English** | [简体中文](./README.zh-CN.md) | [Competitor Analysis](./COMPETITOR_ANALYSIS.md) | [Benchmark Report](./BENCHMARK_REPORT.md) | [Iteration Log](./ITERATION_LOG.md)
 
-**A `719 KB` (`0.70 MB`) pure-Rust, zero-dependency, AI-native headless 3D Finite Element Analysis (FEA) engine for linear static structural stress, steady/transient heat transfer, thermo-elastic coupling, modal resonance, linear buckling, and 3D SIMP topology optimization.**
+**A `735 KB` (`0.72 MB`) pure-Rust, zero-dependency, AI-native headless 3D Finite Element Analysis (FEA) engine for linear static structural stress, steady/transient heat transfer, thermo-elastic coupling, modal resonance, linear buckling, and 3D SIMP topology optimization.**
 
-> Replace 30–50 GB Ansys/COMSOL installations and fragile Fortran/LAPACK toolchains for 3D-printed parts, CNC mechanical brackets, heatsinks, drones, and robotics with a single `< 1 MB` binary that goes from **STL / OBJ / `bary.scene.v1` / Parametric CSG → Conformal 3D Volume Mesh → Real Multi-Threaded AMG-PCG Sparse Solve → Publication-Grade PNG Stress/Temp/Mode Reports + ParaView `.vtu` + Deterministic AI Structural Audit**.
+> Replace 30–50 GB Ansys/COMSOL installations and fragile Fortran/LAPACK toolchains for 3D-printed parts, aerospace CNC mechanical brackets, skived heatsinks, drones, and robotics with a single `< 1 MB` binary that goes from **STL / OBJ / `bary.scene.v1` / Parametric CSG → 2D-Manifold-Faired Conformal 3D Volume Mesh → Real Multi-Threaded AMG-PCG Sparse Solve → Cinema-Grade 2.5K QHD (`2400×1440`, 2×2 SSAA + SSAO) PNG Reports + ParaView `.vtu` + Deterministic AI Structural Audit**.
 
 ---
 
 ## Key Highlights
 
-- **Ultra-Compact Single Binary (`719 KB` `release-lite` / `975 KB` `release`)**: Pure Rust with **zero Fortran, zero C++, zero BLAS/LAPACK/MKL/PETSc/JVM**. Ships anywhere, runs instantly in headless CI or AI agent sandboxes.
+- **Ultra-Compact Single Binary (`735 KB` `release-lite` / `1.00 MB` `release`)**: Pure Rust with **zero Fortran, zero C++, zero BLAS/LAPACK/MKL/PETSc/JVM**. Ships anywhere, runs instantly in headless CI or AI agent sandboxes.
 - **Rigorous 3D Finite Element Math Kernel**:
   - **HEX8 C3D8I** (Wilson-Taylor-Beresford incompatible modes statically condensed at the element level — eliminates bending shear locking while passing the 3D constant-strain patch test), **TET4**, and quadratic **TET10** (`C3D10`, 4-pt stiffness / 11-pt consistent mass / HRZ positive lumped mass).
   - **11 Built-in Engineering Materials (SI)**: `Al6061_T6`, `Al7075_T6`, `Steel_304`, `Steel_4140`, `Ti_6Al_4V`, `Copper_C110`, `CFRP`, `PLA`, `PETG`, `ABS`, `Nylon_PA12`.
@@ -20,24 +20,24 @@
   - **Steady & Transient Heat Transfer + Thermo-Elastic Coupling**: Dirichlet temperature, heat power/flux, consistent surface-integrated Robin convection, Backward Euler / Crank-Nicolson transient stepping, and thermal expansion stress.
   - **Modal Eigenvalue & Linear Buckling**: Bathe inverse subspace iteration with $M$-norm column scaling, consistent mass + lumped payload point masses, automatic Torsion/Bending mode classifier, and Euler geometric-stiffness buckling.
   - **3D SIMP Topology Optimization**: Bourdin density filter + Wang-Lazarov-Sigmund Heaviside $\beta$-continuation + Optimality Criteria bisection + connectivity-guaranteed solid extraction + full FEA re-verification + hollowed `.stl` export.
-- **Built-In Pure-Rust 3D Contour Renderer & ParaView Export**: Per-pixel scientific colormaps (**Turbo**, **Viridis**, **Inferno**, **Jet**), studio Phong shading, magnified deformed vs undeformed ghost overlay, anti-aliased CAD vector typography, colorbar legends with yield markers, 3D-projected hotspot callout arrows, plus `.vtu` / `.json` / `.stl` export.
-- **AI-Native Closed Loop**: Compact `.vgt` simulation DSL with semantic face/hole anchors (`fix(face="left")`, `load(face="top_hole", force=[0, -500N, 0])`), quantitative `eval` structural auditor (thickness delta, fillet radius, cooling boost, modal stiffening, drop-in material swap table), and **Slim 5-Tool JSON-RPC 2.0 MCP Server** (`voigt mcp`).
+- **Built-In Cinema-Grade Pure-Rust 3D Renderer (`2400×1440` 2.5K QHD) & ParaView Export**: **2×2 SSAA** supersampling, crease-aware smooth vertex Phong shading, Fresnel rim light, multi-threaded **16-tap Vogel-disk Z-buffer SSAO**, per-pixel scientific colormaps (**Turbo**, **Viridis**, **Bright-Floor Inferno**, **Jet**), magnified deformed vs undeformed ghost overlay, side-deflection & underside CPU die inset views, camera-visible symmetric hotspot callouts, plus `.vtu` / `.json` / `.stl` export.
+- **AI-Native Closed Loop**: Compact `.vgt` simulation DSL with semantic face/hole anchors (`fix(face="left")`, `fix(face="bolt_holes")`, `heat_power(face="cpu_die", power=125W)`, `load(face="top_hole", force=[0, -2400N, 0])`), quantitative `eval` structural auditor (thickness delta, fillet radius, cooling boost, modal stiffening, drop-in material swap table), and **Slim 5-Tool JSON-RPC 2.0 MCP Server** (`voigt mcp`).
 
 ---
 
-## Verified Engineering Showcases (Rendered Directly by Voigt)
+## Ultra-Fine 2.5K QHD Engineering Showcases (Solved & Rendered Directly by Voigt)
 
-### 1. CNC 6061-T6 Servo Motor Cantilever Bracket (`22,284 DOFs`, 3-Level AMG-PCG in `1.90 s`)
-![CNC Servo Motor Cantilever Bracket Von Mises & Deformed Comparison](./examples/out/01_cnc_servo_bracket.png)
+### 1. Aerospace 5-Axis CNC 6061-T6 Servo Bracket (`49,760 HEX8 / 176,394 DOFs`, 5-Level AMG-PCG in `7.48 s`, Side Deflection Inset)
+![Aerospace CNC Servo Bracket Von Mises & Deformed Comparison](./examples/out/01_cnc_servo_bracket.png)
 
-### 2. L-Bracket 3D SIMP Topology Optimization (`-44.9% Mass`, Re-Solved `FoS = 6.26x` in `6.85 s`)
-![L-Bracket SIMP Topology Optimization Before vs After](./examples/out/02_l_bracket_topopt.png)
+### 2. High-Resolution L-Bracket Organic 3D SIMP Topology Optimization (`12,800 → 7,041 HEX8`, `-45.4% Mass`, Re-Solved `FoS = 3.09x`)
+![L-Bracket Organic SIMP Topology Optimization Before vs After](./examples/out/02_l_bracket_topopt.png)
 
-### 3. 7-Fin Aluminum Heatsink Steady Conduction + Convection + Thermal Stress (`54,219 DOFs`, `85.0 W / 85.0 W` Energy Closure)
-![Finned Aluminum Heatsink Thermal & Coupled Thermal Stress](./examples/out/03_finned_heatsink_thermal.png)
+### 3. 11-Fin Domed Bolted CPU Heatsink Thermal + Thermal Stress (`33,836 HEX8 / 144,252 DOFs`, `12.1 s`, `125 W` Closed + CPU Die Base View)
+![11-Fin Domed CPU Heatsink Thermal & Coupled Thermal Stress](./examples/out/03_finned_heatsink_thermal.png)
 
-### 4. Quadcopter CFRP Drone Arm 4-Mode Resonance Gallery (`755 ms`, Catches `180 Hz` Cruise Resonance + Mode 4 Torsion)
-![Quadcopter CFRP Drone Arm Modal Resonance Gallery](./examples/out/04_drone_arm_modal.png)
+### 4. Precision 3-Truss CFRP Quadcopter Arm 4-Mode Gallery (`22,332 DOFs` in `1.97 s`, Catches `180 Hz` Cruise Resonance + Mode 4 Torsion)
+![3-Truss CFRP Drone Arm Modal Resonance Gallery](./examples/out/04_drone_arm_modal.png)
 
 ---
 
@@ -107,7 +107,7 @@ model "cnc_servo_bracket" {
 | `voigt_inspect` | Inspect STL/OBJ/bary/parametric geometry, watertightness, semantic faces & named holes |
 | `voigt_mesh` | Generate & Jacobian-audit conformal 3D `hex8` / `tet4` / `tet10` volume meshes |
 | `voigt_solve` | Run static, thermal, thermo-elastic, modal, or SIMP topopt from DSL; export `.vtu`/`.stl` |
-| `voigt_render` | Render 1600×960 PNG engineering contour report with colorbar & hotspot callout arrows |
+| `voigt_render` | Render 2400×1440 (2.5K QHD, 2×2 SSAA + SSAO) PNG engineering contour report with colorbar & hotspot callout arrows |
 | `voigt_eval` | Deterministic engineering audit: FoS, yield ratio, hotspot 3D coords, thicken/fillet/material-swap advice |
 
 ---
