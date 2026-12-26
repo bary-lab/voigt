@@ -44,3 +44,7 @@
   - 支持从任意水密 `.stl` / `.obj` / `bary.scene.v1` 表面网格或参数化 CSG/SDF 实体自动生成高质量 3D 体网格。
   - 实现多线程体素采样、6 邻域 BFS 孤岛剥离（消除悬浮奇异碎片）、基于雅可比二分回退保护的精确 CAD 表面共形贴体投影（`surface_snap` + 平直外包围面保真）、雅可比安全 Laplacian 光滑，以及奇偶一致 5-四面体剖分 + TET10 曲面中点升阶。
   - 实现 `volume_mesh_to_trimesh` 水密外表面提取与二进制 STL 导出；通过全部 4 大工程零件体网格零退化验证与「参数化 → STL 导出 → 重读 STL → TET10 体网格」闭环单测。
+
+## v0.8.0 — 多层代数多重网格（AMG）预条件器与大规模求解加速
+- 新增 `src/amg.rs`：面向 3D 弹性力学（3-DOF 节点块）与标量热传导（1-DOF）的多层聚合型代数多重网格 V-Cycle 预条件器（`AmgPreconditioner`），结合强连接贪心节点聚合、$O(\text{nnz})$ Galerkin 粗网格算子 $A_c = P^T A P$、对称前后 3×3 分块 Gauss-Seidel 光滑子与最粗层精确 `SkylineLdlt` 求解，严格保持对称正定性以稳定加速外层 PCG。
+- 接入 `structural.rs` 的 `LinearSolverChoice::PcgAmg` 与自动求解器路由（> 8,000 DOF 自动启用多级 AMG-PCG），并通过与 `IC(0)` 的精确对比单测（验证 AMG 迭代步显著少于 IC(0) 且位移精度一致）。

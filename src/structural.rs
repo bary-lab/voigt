@@ -1,5 +1,6 @@
 use std::time::Instant;
 
+use crate::amg::AmgPreconditioner;
 use crate::element::{
     element_stress_recovery, element_structural_stiffness, element_thermal_load,
 };
@@ -93,6 +94,7 @@ pub enum LinearSolverChoice {
     DirectLdlt,
     PcgIc0,
     PcgBlockJacobi,
+    PcgAmg,
 }
 
 /// Complete specification for a 3D linear static structural simulation.
@@ -463,8 +465,10 @@ pub fn solve_static(mesh: &VolumeMesh, problem: &StaticProblem) -> Result<Static
         LinearSolverChoice::Auto => {
             if n_dof <= 1800 {
                 LinearSolverChoice::DirectLdlt
-            } else {
+            } else if n_dof <= 8000 {
                 LinearSolverChoice::PcgIc0
+            } else {
+                LinearSolverChoice::PcgAmg
             }
         }
         other => other,
@@ -522,6 +526,20 @@ pub fn solve_static(mesh: &VolumeMesh, problem: &StaticProblem) -> Result<Static
                 stats.iterations,
                 stats.relative_residual,
                 "PCG + Block-Jacobi(3x3)".to_string(),
+            )
+        }
+        LinearSolverChoice::PcgAmg => {
+            let cfg = PcgConfig {
+                tol: problem.pcg_tol,
+                max_iters: problem.pcg_max_iters,
+            };
+            let amg = AmgPreconditioner::build(&k, 3);
+            let n_lvls = amg.num_levels();
+            let stats = pcg_solve(&k, &rhs, &mut u, &amg, cfg)?;
+            (
+                stats.iterations,
+                stats.relative_residual,
+                format!("PCG + AMG({n_lvls}-level Block-GS)"),
             )
         }
         LinearSolverChoice::Auto => unreachable!(),

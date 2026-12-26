@@ -1,3 +1,4 @@
+pub mod amg;
 pub mod element;
 pub mod error;
 pub mod geometry;
