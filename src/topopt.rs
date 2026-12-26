@@ -218,8 +218,10 @@ pub fn run_topology_optimization(
     let avg_h = (total_vol / n_elem.max(1) as f64).cbrt();
     let r_min = if cfg.filter_radius > 0.0 {
         cfg.filter_radius
+    } else if n_elem > 6000 {
+        2.45 * avg_h
     } else if n_elem > 2500 {
-        1.75 * avg_h
+        1.95 * avg_h
     } else {
         1.45 * avg_h
     };
@@ -527,7 +529,14 @@ pub fn run_topology_optimization(
             _ => {}
         }
     }
-    fair_organic_hex_mesh(&mut opt_mesh, &pinned, mesh.bbox(), 6);
+    let fair_iters = if opt_mesh.num_elements() >= 3000 {
+        22
+    } else if opt_mesh.num_elements() >= 1000 {
+        10
+    } else {
+        4
+    };
+    fair_organic_hex_mesh(&mut opt_mesh, &pinned, mesh.bbox(), fair_iters);
 
     // 8. Re-map constraints & loads onto the extracted hollowed lightweight mesh and run TRUE FEA!
     let mut opt_prob = StaticProblem::new(material.clone());
@@ -869,7 +878,7 @@ mod tests {
         let mesh = mesh_parametric_part(
             &part,
             &MesherConfig {
-                cell_size: 0.008, // fast unit test (~600 HEX8)
+                cell_size: 0.006, // fast unit test (~480 HEX8, 3 voxels through 16mm thickness)
                 surface_snap: false,
                 smooth_iters: 0,
                 ..Default::default()

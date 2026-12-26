@@ -99,17 +99,18 @@ const VIRIDIS_LUT: [[f64; 3]; 9] = [
     [0.9932, 0.9062, 0.1439],
 ];
 
-// 9-stop Inferno colormap (ideal for thermal clouds)
+// 9-stop bright-floor Inferno colormap (luminous indigo -> magenta -> fiery orange -> blazing gold-white;
+// avoids near-black crush on cool fin tips while preserving full thermal dynamic range!)
 const INFERNO_LUT: [[f64; 3]; 9] = [
-    [0.0300, 0.0240, 0.1150],
-    [0.1590, 0.0440, 0.3280],
-    [0.3410, 0.0620, 0.4290],
-    [0.5410, 0.1320, 0.4150],
-    [0.7350, 0.2150, 0.3300],
-    [0.8850, 0.3450, 0.2040],
-    [0.9740, 0.5570, 0.0800],
-    [0.9860, 0.7930, 0.1950],
-    [0.9880, 0.9980, 0.6450],
+    [0.1650, 0.0550, 0.3450],
+    [0.2950, 0.0750, 0.4550],
+    [0.4550, 0.1150, 0.4850],
+    [0.6250, 0.1750, 0.4150],
+    [0.7850, 0.2550, 0.3050],
+    [0.9050, 0.3850, 0.1850],
+    [0.9780, 0.5850, 0.0850],
+    [0.9920, 0.8050, 0.2050],
+    [0.9950, 0.9950, 0.7200],
 ];
 
 // 9-stop classic Jet colormap
@@ -561,6 +562,8 @@ pub struct MeshRenderOptions {
     pub show_mesh_edges: bool,
     pub show_feature_edges: bool,
     pub show_iso_contours: bool,
+    /// Crease angle threshold (degrees) for smooth normal interpolation & feature edge extraction.
+    pub smooth_angle_deg: f64,
     /// Enable 2x2 Supersampling Anti-Aliasing (SSAA) + Z-Buffer Vogel-Disk SSAO + Smooth Phong!
     pub ultra_quality: bool,
 }
@@ -576,6 +579,7 @@ impl Default for MeshRenderOptions {
             show_mesh_edges: false,
             show_feature_edges: true,
             show_iso_contours: true,
+            smooth_angle_deg: 50.0,
             ultra_quality: true,
         }
     }
@@ -690,7 +694,7 @@ fn render_mesh_direct(
             node_faces[ni].push(fi);
         }
     }
-    let crease_cos = 42.0_f64.to_radians().cos();
+    let crease_cos = opts.smooth_angle_deg.to_radians().cos();
 
     // Three-point studio lighting (key + cool fill + warm rim)
     let key_light = (cam.forward * 0.62 + cam.up * 0.56 - cam.right * 0.54).normalized();
@@ -797,7 +801,11 @@ fn render_mesh_direct(
         }
     }
     if opts.show_feature_edges {
-        let creases = extract_crease_edges(&deformed_nodes, &mesh.surface_faces, 32.0);
+        let creases = extract_crease_edges(
+            &deformed_nodes,
+            &mesh.surface_faces,
+            opts.smooth_angle_deg,
+        );
         for (a, b) in creases {
             let p0 = cam.project(deformed_nodes[a]);
             let p1 = cam.project(deformed_nodes[b]);
@@ -806,7 +814,7 @@ fn render_mesh_direct(
                 p1,
                 cam.vp,
                 [12, 18, 30],
-                0.52,
+                0.44,
                 depth_span * 0.85,
                 is_2x,
             );
@@ -860,7 +868,7 @@ fn apply_zbuffer_ssao(canvas: &mut Canvas, cam_scale_px_per_m: f64) {
                     }
                 }
             }
-            let ao = (1.0 - (occ / N_TAPS as f64) * 1.15).clamp(0.42, 1.0);
+            let ao = (1.0 - (occ / N_TAPS as f64) * 0.85).clamp(0.56, 1.0);
             *slot = ao as f32;
         }
     });
@@ -953,8 +961,9 @@ fn rasterize_phong_tri(
                     let diff_rim = n.dot(rim_light).max(0.0);
                     let ndv = n.dot(cam.forward).clamp(0.0, 1.0);
                     let fresnel = (1.0 - ndv).powi(3) * 0.22;
-                    let spec = n.dot(half_vec).max(0.0).powf(42.0) * 0.22;
-                    let shade = 0.42 + 0.48 * diff_key + 0.16 * diff_fill + 0.08 * diff_rim;
+                    let ndh = n.dot(half_vec).max(0.0);
+                    let spec = ndh.powf(48.0) * 0.24 + ndh.powf(12.0) * 0.07;
+                    let shade = 0.46 + 0.46 * diff_key + 0.16 * diff_fill + 0.09 * diff_rim;
 
                     // Per-pixel colormap lookup from exact barycentric scalar field
                     let val = w0 * s0 + w1 * s1 + w2 * s2;

@@ -1,15 +1,15 @@
 {
   "analysis": "simp_topology_optimization",
-  "baseline_fos": 7.5135,
-  "baseline_mass_kg": 0.3456,
-  "baseline_max_vm_mpa": 36.734,
-  "iterations": 28,
-  "mass_reduction_pct": 44.9219,
+  "baseline_fos": 3.7069,
+  "baseline_mass_kg": 0.27648,
+  "baseline_max_vm_mpa": 74.4553,
+  "iterations": 36,
+  "mass_reduction_pct": 45.3547,
   "material": "Al6061_T6",
   "model": "l_bracket_topopt",
-  "optimized_fos": 6.2609,
-  "optimized_mass_kg": 0.19035,
-  "optimized_max_vm_mpa": 44.0833,
+  "optimized_fos": 3.0854,
+  "optimized_mass_kg": 0.151083,
+  "optimized_max_vm_mpa": 89.4539,
   "schema": "voigt.report.v1",
-  "total_time_ms": 6850.1401
+  "total_time_ms": 72800.165
 }

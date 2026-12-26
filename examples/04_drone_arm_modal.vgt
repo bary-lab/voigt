@@ -1,8 +1,8 @@
-// Showcase 4: Quadcopter Carbon-Fiber Drone Arm — 3D Modal Resonance Analysis
-// CFRP tapered arm with 55g brushless motor tip payload, checked against 10,800 RPM (180 Hz) cruise
+// Showcase 4: Precision 3-Truss Carbon-Fiber Quadcopter Arm — 3D Modal Resonance Analysis
+// Fine 2.4mm conformal CFRP arm + 55g brushless motor payload checked against 10,800 RPM (180 Hz) cruise
 model "drone_arm_modal" {
   geometry: part("drone_arm")
-  mesh: hex8(size=3.5mm, snap=true)
+  mesh: hex8(size=2.4mm, snap=true)
   material: CFRP
   fix(face="left")
   point_mass(face="motor_bore", mass=0.055kg)

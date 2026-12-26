@@ -189,7 +189,7 @@ enum LinearOperator {
 
 impl LinearOperator {
     fn build(k_ff: &CsrMatrix) -> Result<Self> {
-        if k_ff.nrows <= 12_000 {
+        if k_ff.nrows <= 26_000 {
             Ok(Self::Direct(SkylineLdlt::factorize(k_ff)?))
         } else {
             let amg = AmgPreconditioner::build(k_ff, 1);

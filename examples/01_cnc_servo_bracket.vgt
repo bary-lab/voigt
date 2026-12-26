@@ -1,11 +1,11 @@
-// Showcase 1: CNC 6061-T6 Servo Motor Cantilever Bracket
-// High-resolution conformal HEX8 (C3D8I) linear static structural analysis
+// Showcase 1: Aerospace 5-Axis CNC 6061-T6 Servo Actuator Bracket
+// Ultra-fine 1.5mm conformal 2D-manifold-faired HEX8 (C3D8I) (~46k elems / ~165k DOFs)
 model "cnc_servo_bracket" {
   geometry: part("cnc_servo_bracket")
-  mesh: hex8(size=3.0mm, snap=true)
+  mesh: hex8(size=1.5mm, snap=true)
   material: Al6061_T6
   fix(face="left")
-  load(face="top_hole", force=[0, -1800N, 0])
+  load(face="top_hole", force=[0, -2400N, 0])
   gravity: [0, -9.81, 0]
   solve: static(safety_factor=2.0)
 }

@@ -1098,23 +1098,23 @@ pub fn part_cnc_servo_bracket() -> ParametricPart {
     }
 }
 
-/// Showcase 2: L-Bracket Load-Bearing Structural Design Domain (100 x 100 x 20 mm)
+/// Showcase 2: Sleek CNC L-Bracket Load-Bearing Structural Design Domain (100 x 100 x 16 mm)
 /// Ideal for high-resolution 3D SIMP Topology Optimization (-45% mass organic generative truss).
 pub fn part_l_bracket() -> ParametricPart {
     let vert = SdfNode::Box {
         min: Vec3::new(0.0, 0.0, 0.0),
-        max: Vec3::new(0.040, 0.100, 0.020),
+        max: Vec3::new(0.040, 0.100, 0.016),
     };
     let horiz = SdfNode::Box {
         min: Vec3::new(0.0, 0.0, 0.0),
-        max: Vec3::new(0.100, 0.040, 0.020),
+        max: Vec3::new(0.100, 0.040, 0.016),
     };
     ParametricPart {
         name: "l_bracket".into(),
         sdf: vert.union(horiz),
         bbox: BBox {
             min: Vec3::new(0.0, 0.0, 0.0),
-            max: Vec3::new(0.100, 0.100, 0.020),
+            max: Vec3::new(0.100, 0.100, 0.016),
         },
         holes: Vec::new(),
     }

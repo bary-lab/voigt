@@ -1,11 +1,11 @@
-// Showcase 3: 7-Fin Extruded Aluminum 6061-T6 CPU/MOSFET Heatsink
-// Steady-state conduction + forced convection (Robin BC) + coupled thermo-elastic stress
+// Showcase 3: Precision 11-Fin Domed CNC Bolted CPU Vapor-Chamber Heatsink
+// Ultra-fine 1.5mm mesh (~30k elems / ~120k DOFs), 125W central CPU die patch, 4 corner M4 bolt-hole constraints
 model "finned_heatsink_thermal" {
   geometry: part("finned_heatsink")
-  mesh: hex8(size=2.0mm, snap=false)
+  mesh: hex8(size=1.5mm, snap=true)
   material: Al6061_T6
-  heat_power(face="bottom", power=85W)
-  convection(face="fins", h=65W/m2K, ambient=25C)
-  fix(face="bottom")
+  heat_power(face="cpu_die", power=125W)
+  convection(face="fins", h=62W/m2K, ambient=25C)
+  fix(face="bolt_holes")
   solve: thermo_elastic(ref_temp=25C, safety_factor=2.0)
 }

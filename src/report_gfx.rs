@@ -314,6 +314,43 @@ fn draw_kpi_card(
     );
 }
 
+/// Pick the front-most (camera-closest) node among near-peak nodes (>= 97.5% of global max)
+/// so symmetric engineering parts (e.g. 4-bolt heatsink, twin-gusset bracket) always point
+/// their callout arrow to a visible front-facing hotspot rather than an occluded back corner!
+fn pick_visible_hotspot_node(
+    nodes: &[Vec3],
+    displacements: Option<&[Vec3]>,
+    deform_scale: f64,
+    scalars: &[f64],
+    fallback_node: usize,
+    cam: &OrthoCamera,
+) -> (usize, Vec3) {
+    let max_val = scalars.get(fallback_node).copied().unwrap_or(0.0);
+    let thresh = max_val * 0.975;
+    let mut best_idx = fallback_node;
+    let mut best_pos = nodes[fallback_node]
+        + displacements
+            .map(|d| d[fallback_node] * deform_scale)
+            .unwrap_or(Vec3::ZERO);
+    let mut best_z = cam.project(best_pos)[2];
+
+    for (i, &val) in scalars.iter().enumerate() {
+        if val >= thresh {
+            let p = nodes[i]
+                + displacements
+                    .map(|d| d[i] * deform_scale)
+                    .unwrap_or(Vec3::ZERO);
+            let z = cam.project(p)[2];
+            if z < best_z {
+                best_z = z;
+                best_idx = i;
+                best_pos = p;
+            }
+        }
+    }
+    (best_idx, best_pos)
+}
+
 pub fn auto_deform_scale(mesh: &VolumeMesh, max_disp: f64) -> f64 {
     let diag = mesh.bbox().diagonal().max(1e-6);
     if max_disp <= 1e-12 {
@@ -404,6 +441,7 @@ pub fn render_static_report_png(
             show_mesh_edges: false,
             show_feature_edges: true,
             show_iso_contours: true,
+            smooth_angle_deg: 66.0,
             ultra_quality: true,
         },
     );
@@ -440,6 +478,7 @@ pub fn render_static_report_png(
             show_mesh_edges: false,
             show_feature_edges: true,
             show_iso_contours: true,
+            smooth_angle_deg: 66.0,
             ultra_quality: true,
         },
     );
@@ -474,9 +513,16 @@ pub fn render_static_report_png(
         52.0,
     );
 
-    let hot_world = mesh.nodes[res.max_von_mises_node]
-        + res.displacements[res.max_von_mises_node] * deform_scale;
+    let (hot_idx, hot_world) = pick_visible_hotspot_node(
+        &mesh.nodes,
+        Some(&res.displacements),
+        deform_scale,
+        &res.nodal_von_mises,
+        res.max_von_mises_node,
+        &cam,
+    );
     let hot_px = cam.project(hot_world);
+    let hot_orig = mesh.nodes[hot_idx];
     draw_hotspot_callout(
         &mut canvas,
         vp,
@@ -485,9 +531,9 @@ pub fn render_static_report_png(
         &format!("PEAK VON MISES: {:.1} MPA", res.max_von_mises * 1e-6),
         &format!(
             "AT ({:.1}, {:.1}, {:.1}) MM",
-            res.max_von_mises_pos.x * 1e3,
-            res.max_von_mises_pos.y * 1e3,
-            res.max_von_mises_pos.z * 1e3
+            hot_orig.x * 1e3,
+            hot_orig.y * 1e3,
+            hot_orig.z * 1e3
         ),
         [248, 113, 113],
     );
@@ -672,6 +718,7 @@ pub fn render_topopt_comparison_png(
             show_mesh_edges: false,
             show_feature_edges: true,
             show_iso_contours: true,
+            smooth_angle_deg: 45.0,
             ultra_quality: true,
         },
     );
@@ -734,8 +781,9 @@ pub fn render_topopt_comparison_png(
             deform_scale: 0.0,
             show_undeformed_ghost: false,
             show_mesh_edges: false,
-            show_feature_edges: true,
+            show_feature_edges: false,
             show_iso_contours: true,
+            smooth_angle_deg: 82.0,
             ultra_quality: true,
         },
     );
@@ -951,7 +999,7 @@ pub fn render_thermal_coupled_png(
     };
     canvas.fill_studio_backdrop(vp_l.x, vp_l.y, vp_l.w, vp_l.h, VP_TOP, VP_BOT, VP_GLOW);
     canvas.stroke_rect(vp_l.x, vp_l.y, vp_l.w, vp_l.h, BORDER);
-    let cam_l = OrthoCamera::auto_frame(&mesh.nodes, vp_l, view.azimuth_deg, view.elevation_deg, 0.74);
+    let cam_l = OrthoCamera::auto_frame(&mesh.nodes, vp_l, view.azimuth_deg, view.elevation_deg, 0.70);
     render_mesh_contour(
         &mut canvas,
         mesh,
@@ -967,8 +1015,55 @@ pub fn render_thermal_coupled_png(
             show_mesh_edges: false,
             show_feature_edges: true,
             show_iso_contours: true,
+            smooth_angle_deg: 50.0,
             ultra_quality: true,
         },
+    );
+    // Underside CPU Die Baseplate Inset (reveals direct thermal source footprint!)
+    let die_vp = Viewport {
+        x: vp_l.x + vp_l.w - 310,
+        y: vp_l.y + vp_l.h - 246,
+        w: 288,
+        h: 224,
+    };
+    canvas.fill_studio_backdrop(
+        die_vp.x,
+        die_vp.y,
+        die_vp.w,
+        die_vp.h,
+        [11, 17, 30],
+        [20, 29, 46],
+        [44, 54, 82],
+    );
+    let cam_die = OrthoCamera::auto_frame(&mesh.nodes, die_vp, 32.0, -48.0, 0.78);
+    render_mesh_contour(
+        &mut canvas,
+        mesh,
+        &th.temperatures_c,
+        None,
+        &cam_die,
+        &MeshRenderOptions {
+            colormap: Colormap::Inferno,
+            scalar_min: th.min_temp_c,
+            scalar_max: th.max_temp_c.max(th.min_temp_c + 0.1),
+            deform_scale: 0.0,
+            show_undeformed_ghost: false,
+            show_mesh_edges: false,
+            show_feature_edges: true,
+            show_iso_contours: true,
+            smooth_angle_deg: 50.0,
+            ultra_quality: true,
+        },
+    );
+    canvas.stroke_rect(die_vp.x, die_vp.y, die_vp.w, die_vp.h, [251, 191, 36]);
+    draw_text(
+        &mut canvas,
+        "CPU DIE BASE VIEW",
+        die_vp.x as f64 + 12.0,
+        die_vp.y as f64 + 10.0,
+        13.0,
+        1.65,
+        [251, 191, 36],
     );
     draw_text(
         &mut canvas,
@@ -1046,6 +1141,7 @@ pub fn render_thermal_coupled_png(
             show_mesh_edges: false,
             show_feature_edges: true,
             show_iso_contours: true,
+            smooth_angle_deg: 50.0,
             ultra_quality: true,
         },
     );
@@ -1058,9 +1154,15 @@ pub fn render_thermal_coupled_png(
         2.1,
         ACCENT_CYAN,
     );
-    let hot_s = cam_r.project(
-        mesh.nodes[st.max_von_mises_node] + st.displacements[st.max_von_mises_node] * d_scale,
+    let (_, hot_s_world) = pick_visible_hotspot_node(
+        &mesh.nodes,
+        Some(&st.displacements),
+        d_scale,
+        &st.nodal_von_mises,
+        st.max_von_mises_node,
+        &cam_r,
     );
+    let hot_s = cam_r.project(hot_s_world);
     draw_hotspot_callout(
         &mut canvas,
         vp_r,
@@ -1280,6 +1382,7 @@ pub fn render_modal_gallery_png(
                 show_mesh_edges: false,
                 show_feature_edges: true,
                 show_iso_contours: true,
+                smooth_angle_deg: 52.0,
                 ultra_quality: true,
             },
         );

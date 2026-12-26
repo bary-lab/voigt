@@ -29,8 +29,8 @@ impl Default for MesherConfig {
             element_kind: ElementKind::Hex8,
             cell_size: 0.0,
             surface_snap: true,
-            smooth_iters: 5,
-            min_scaled_jacobian: 0.16,
+            smooth_iters: 6,
+            min_scaled_jacobian: 0.12,
             prune_islands: true,
         }
     }
@@ -374,9 +374,12 @@ fn snap_and_smooth_hex_mesh<O: SolidOracle>(
         }
     }
 
-    // Build node -> incident elements and node -> neighbor nodes adjacency
+    // Build node -> incident elements, interior neighbor nodes, AND strict 2D manifold surface neighbors!
+    // Using strictly `surf_nbrs` (edges of boundary faces) prevents opposite sides of thin ribs/walls
+    // from pulling toward each other and eliminates diagonal staircase ripples on 35-45 deg gussets & bores!
     let mut node_elems: Vec<Vec<usize>> = vec![Vec::new(); n_nodes];
     let mut node_nbrs: Vec<Vec<usize>> = vec![Vec::new(); n_nodes];
+    let mut surf_nbrs: Vec<Vec<usize>> = vec![Vec::new(); n_nodes];
     let hex_edges: [(usize, usize); 12] = [
         (0, 1), (1, 2), (2, 3), (3, 0),
         (4, 5), (5, 6), (6, 7), (7, 4),
@@ -394,6 +397,19 @@ fn snap_and_smooth_hex_mesh<O: SolidOracle>(
             }
             if !node_nbrs[v].contains(&u) {
                 node_nbrs[v].push(u);
+            }
+        }
+    }
+    for f in &mesh.surface_faces {
+        let k = f.nodes.len();
+        for i in 0..k {
+            let u = f.nodes[i];
+            let v = f.nodes[(i + 1) % k];
+            if !surf_nbrs[u].contains(&v) {
+                surf_nbrs[u].push(v);
+            }
+            if !surf_nbrs[v].contains(&u) {
+                surf_nbrs[v].push(u);
             }
         }
     }
@@ -452,59 +468,60 @@ fn snap_and_smooth_hex_mesh<O: SolidOracle>(
     // Keep track of original grid positions for outer bbox plane pinning
     let orig_grid = mesh.nodes.clone();
 
-    // Multi-pass coupled Taubin surface fairing + interior relaxation + exact SDF zero-set projection!
-    // Alternating interior relaxation -> boundary Taubin smoothing -> exact SDF projection eliminates
-    // diagonal staircase artifacts on 45-deg gussets, concave arcs, and circular bolt holes!
-    let passes = smooth_iters.max(if surface_snap { 4 } else { 0 });
-    let snap_step = min_h * 0.72;
-    for pass in 0..passes {
-        // (a) Boundary Taubin step 1: lambda = +0.52 (smooth staircase frequencies)
+    // Multi-pass coupled 2D-manifold surface smoothing + exact analytical SDF zero-set projection + interior relaxation!
+    // When `surface_snap` is active, exact SDF projection guarantees zero volume shrinkage without needing a
+    // ripple-amplifying negative Taubin step -> CNC-mirror-smooth slanted gusset ridges, concave fillets & bores!
+    let passes = if surface_snap {
+        smooth_iters.max(8)
+    } else {
+        smooth_iters
+    };
+    let snap_step = min_h * 0.78;
+    for _pass in 0..passes {
+        // (a) Pure 2D manifold surface smoothing on `surf_nbrs` -> straightens diagonal voxel staircases!
         let snap1 = mesh.nodes.clone();
         for (ni, &bnd) in is_boundary.iter().enumerate() {
             if !bnd {
                 continue;
             }
-            let mut avg = Vec3::ZERO;
-            let mut cnt = 0.0;
-            for &nb in &node_nbrs[ni] {
-                if is_boundary[nb] {
+            let nbrs = &surf_nbrs[ni];
+            if nbrs.len() >= 2 {
+                let mut avg = Vec3::ZERO;
+                for &nb in nbrs {
                     avg += snap1[nb];
-                    cnt += 1.0;
                 }
-            }
-            if cnt >= 2.0 {
-                let smoothed = snap1[ni].lerp(avg * (1.0 / cnt), 0.52);
-                let target = clamp_to_bbox_planes(orig_grid[ni], smoothed);
+                let smoothed = snap1[ni].lerp(avg * (1.0 / nbrs.len() as f64), 0.52);
+                let target = if surface_snap {
+                    let proj = oracle.project_surface(smoothed, snap_step);
+                    clamp_to_bbox_planes(orig_grid[ni], proj)
+                } else {
+                    clamp_to_bbox_planes(orig_grid[ni], smoothed)
+                };
                 try_move(&mut mesh.nodes, ni, target);
             }
         }
 
-        // (b) Boundary Taubin step 2: mu = -0.50 (volume-preserving anti-shrinkage) + exact SDF projection
-        if surface_snap {
+        // (b) When no analytical SDF oracle is used, apply Taubin anti-shrinkage step on `surf_nbrs`
+        if !surface_snap {
             let snap2 = mesh.nodes.clone();
             for (ni, &bnd) in is_boundary.iter().enumerate() {
                 if !bnd {
                     continue;
                 }
-                let mut cand = snap2[ni];
-                let mut avg = Vec3::ZERO;
-                let mut cnt = 0.0;
-                for &nb in &node_nbrs[ni] {
-                    if is_boundary[nb] {
+                let nbrs = &surf_nbrs[ni];
+                if nbrs.len() >= 2 {
+                    let mut avg = Vec3::ZERO;
+                    for &nb in nbrs {
                         avg += snap2[nb];
-                        cnt += 1.0;
                     }
+                    let inflated = snap2[ni] + (snap2[ni] - avg * (1.0 / nbrs.len() as f64)) * 0.50;
+                    let target = clamp_to_bbox_planes(orig_grid[ni], inflated);
+                    try_move(&mut mesh.nodes, ni, target);
                 }
-                if cnt >= 2.0 && pass + 1 < passes {
-                    cand = cand + (cand - avg * (1.0 / cnt)) * 0.48;
-                }
-                let proj = oracle.project_surface(cand, snap_step);
-                let target = clamp_to_bbox_planes(orig_grid[ni], proj);
-                try_move(&mut mesh.nodes, ni, target);
             }
         }
 
-        // (c) Interior Laplacian relaxation (gives boundary elements breathing room -> healthy Jacobians!)
+        // (c) Interior volumetric Laplacian relaxation (keeps boundary hex Jacobians ultra-healthy!)
         let snap_int = mesh.nodes.clone();
         for (ni, &bnd) in is_boundary.iter().enumerate() {
             if bnd {
@@ -518,7 +535,7 @@ fn snap_and_smooth_hex_mesh<O: SolidOracle>(
             for &nb in nbrs {
                 avg += snap_int[nb];
             }
-            let cand = snap_int[ni].lerp(avg * (1.0 / nbrs.len() as f64), 0.58);
+            let cand = snap_int[ni].lerp(avg * (1.0 / nbrs.len() as f64), 0.60);
             try_move(&mut mesh.nodes, ni, cand);
         }
     }
@@ -561,6 +578,7 @@ pub fn fair_organic_hex_mesh(
 
     let mut node_elems: Vec<Vec<usize>> = vec![Vec::new(); n_nodes];
     let mut node_nbrs: Vec<Vec<usize>> = vec![Vec::new(); n_nodes];
+    let mut surf_nbrs: Vec<Vec<usize>> = vec![Vec::new(); n_nodes];
     let hex_edges: [(usize, usize); 12] = [
         (0, 1), (1, 2), (2, 3), (3, 0),
         (4, 5), (5, 6), (6, 7), (7, 4),
@@ -578,6 +596,19 @@ pub fn fair_organic_hex_mesh(
             }
             if !node_nbrs[v].contains(&u) {
                 node_nbrs[v].push(u);
+            }
+        }
+    }
+    for f in &mesh.surface_faces {
+        let k = f.nodes.len();
+        for i in 0..k {
+            let u = f.nodes[i];
+            let v = f.nodes[(i + 1) % k];
+            if !surf_nbrs[u].contains(&v) {
+                surf_nbrs[u].push(v);
+            }
+            if !surf_nbrs[v].contains(&u) {
+                surf_nbrs[v].push(u);
             }
         }
     }
@@ -607,7 +638,7 @@ pub fn fair_organic_hex_mesh(
         cand
     };
 
-    let min_sj = 0.20;
+    let min_sj = if hex_elems.len() >= 2500 { 0.12 } else { 0.24 };
     let try_move = |nodes: &mut [Vec3], ni: usize, target: Vec3| {
         let orig = nodes[ni];
         let delta = target - orig;
@@ -636,41 +667,36 @@ pub fn fair_organic_hex_mesh(
     };
 
     for _ in 0..iters {
-        // Step 1: Taubin smoothing (lambda = +0.45) on boundary nodes
+        // Step 1: Pure 2D manifold Taubin smoothing (lambda = +0.50) strictly on `surf_nbrs`
+        // (never pulls across thin strut thickness; melts staircase corners into smooth bionic curves!)
         let snap1 = mesh.nodes.clone();
         for (ni, &bnd) in is_boundary.iter().enumerate() {
             if !bnd || pinned_nodes.get(ni).copied().unwrap_or(false) {
                 continue;
             }
-            let mut avg = Vec3::ZERO;
-            let mut cnt = 0.0;
-            for &nb in &node_nbrs[ni] {
-                if is_boundary[nb] {
+            let nbrs = &surf_nbrs[ni];
+            if nbrs.len() >= 2 {
+                let mut avg = Vec3::ZERO;
+                for &nb in nbrs {
                     avg += snap1[nb];
-                    cnt += 1.0;
                 }
-            }
-            if cnt >= 2.0 {
-                let cand = constrain_planes(ni, snap1[ni].lerp(avg * (1.0 / cnt), 0.45));
+                let cand = constrain_planes(ni, snap1[ni].lerp(avg * (1.0 / nbrs.len() as f64), 0.50));
                 try_move(&mut mesh.nodes, ni, cand);
             }
         }
-        // Step 2: Taubin exact shrinkage-free anti-shrinkage (mu = -0.48, |mu| > lambda!)
+        // Step 2: Taubin exact shrinkage-free anti-shrinkage (mu = -0.52, |mu| > lambda) on `surf_nbrs`
         let snap2 = mesh.nodes.clone();
         for (ni, &bnd) in is_boundary.iter().enumerate() {
             if !bnd || pinned_nodes.get(ni).copied().unwrap_or(false) {
                 continue;
             }
-            let mut avg = Vec3::ZERO;
-            let mut cnt = 0.0;
-            for &nb in &node_nbrs[ni] {
-                if is_boundary[nb] {
+            let nbrs = &surf_nbrs[ni];
+            if nbrs.len() >= 2 {
+                let mut avg = Vec3::ZERO;
+                for &nb in nbrs {
                     avg += snap2[nb];
-                    cnt += 1.0;
                 }
-            }
-            if cnt >= 2.0 {
-                let inflated = snap2[ni] + (snap2[ni] - avg * (1.0 / cnt)) * 0.48;
+                let inflated = snap2[ni] + (snap2[ni] - avg * (1.0 / nbrs.len() as f64)) * 0.52;
                 let cand = constrain_planes(ni, inflated);
                 try_move(&mut mesh.nodes, ni, cand);
             }
@@ -687,7 +713,7 @@ pub fn fair_organic_hex_mesh(
                 for &nb in nbrs {
                     avg += snap3[nb];
                 }
-                let cand = snap3[ni].lerp(avg * (1.0 / nbrs.len() as f64), 0.55);
+                let cand = snap3[ni].lerp(avg * (1.0 / nbrs.len() as f64), 0.58);
                 try_move(&mut mesh.nodes, ni, cand);
             }
         }
