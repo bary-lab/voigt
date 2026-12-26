@@ -101,3 +101,7 @@
 - 新增 `src/audit.rs`：
   - 面向静力学、热传导/热力耦合与模态分析的确定性工程审计器（输出 `voigt.audit.v1` JSON）：自动判定 `PASS/WARNING/FAIL`、工程评分、安全系数与屈服比、空间聚类的 Top-3 薄弱热区 3D 坐标、以及局部应力集中系数估算 $K_{t,est}$。
   - 基于真实材料力学缩放公式自动生成**定量修复建议**：弯曲/拉压壁厚增量（$t_{new}/t_{old} = \sqrt{FoS_{target}/FoS}$ 与毫米增量）、圆角减集中半径建议、强迫对流面积/换热系数增益、模态避频刚度提升倍数，以及遍历 11 种内置材料的“免改模换材替代方案表”（含预测安全系数、质量增减 %、成本倍率）。
+
+## v1.7.0 — Slim 5 工具 MCP 服务器（JSON-RPC 2.0）与全功能无头 CLI
+- 新增 `src/mcp.rs`：标准 JSON-RPC 2.0 stdio MCP 服务器，暴露 5 个高杠杆精简工具：`voigt_inspect`、`voigt_mesh`、`voigt_solve`、`voigt_render`、`voigt_eval`，并通过协议初始化/工具列表/端到端调用自动化单测。
+- 升级 `src/main.rs`：提供完整命令行接口 `voigt run`、`voigt eval`、`voigt inspect`、`voigt materials`、`voigt mcp`，支持一键导出高清 PNG 报告、ParaView `.vtu`、JSON 与 `.stl`。

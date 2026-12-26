@@ -1,9 +1,34 @@
 use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::process;
 
+use voigt::audit::audit_executed_simulation;
+use voigt::dsl::{SimulationOutcome, SolveSpec, execute_spec, parse_dsl};
+use voigt::element::audit_mesh_quality;
+use voigt::error::Result;
+use voigt::export::{
+    modal_result_to_json, static_result_to_json, thermal_result_to_json, topopt_result_to_json,
+    vtu_fields_from_modal, vtu_fields_from_static, vtu_fields_from_thermal, write_vtu,
+};
+use voigt::geometry::{TriMesh, builtin_part};
 use voigt::material::builtin_materials;
+use voigt::mcp::run_mcp_stdio;
+use voigt::mesher::volume_mesh_to_trimesh;
+use voigt::render::Colormap;
+use voigt::report_gfx::{
+    ViewAngle, render_modal_gallery_png, render_static_report_png, render_thermal_coupled_png,
+    render_topopt_comparison_png,
+};
 
 fn main() {
+    if let Err(e) = run_cli() {
+        eprintln!("voigt error: {e}");
+        process::exit(1);
+    }
+}
+
+fn run_cli() -> Result<()> {
     let args: Vec<String> = env::args().collect();
     let cmd = args.get(1).map(String::as_str).unwrap_or("help");
 
@@ -13,32 +38,322 @@ fn main() {
         }
         "materials" => {
             println!(
-                "{:<12} {:<38} {:>9} {:>9} {:>8} {:>9}",
-                "ID", "Name", "E (GPa)", "Sy (MPa)", "rho", "k (W/mK)"
+                "{:<12} {:<40} {:>7} {:>8} {:>6} {:>8} {:>7}",
+                "ID", "Name", "E(GPa)", "Sy(MPa)", "rho", "k(W/mK)", "Tmax(C)"
             );
             for m in builtin_materials() {
                 println!(
-                    "{:<12} {:<38} {:>9.1} {:>9.1} {:>8.0} {:>9.2}",
+                    "{:<12} {:<40} {:>7.1} {:>8.1} {:>6.0} {:>8.2} {:>7.0}",
                     m.id,
                     m.name,
                     m.youngs_modulus * 1e-9,
                     m.yield_strength * 1e-6,
                     m.density,
-                    m.thermal_conductivity
+                    m.thermal_conductivity,
+                    m.max_service_temp_c
                 );
+            }
+        }
+        "mcp" => {
+            run_mcp_stdio()?;
+        }
+        "inspect" => {
+            let target = args.get(2).map(String::as_str).unwrap_or("cnc_servo_bracket");
+            let p = Path::new(target);
+            if p.exists() {
+                let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
+                let tri = match ext {
+                    "obj" => TriMesh::from_obj_file(p)?,
+                    "json" => TriMesh::from_bary_scene_json(&fs::read_to_string(p)?)?,
+                    _ => TriMesh::from_stl_file(p)?,
+                };
+                let a = tri.audit();
+                let sz = a.bbox.size();
+                println!(
+                    "File: {} | vertices={} triangles={} watertight={} | size={:.2}x{:.2}x{:.2} mm | volume={:.3} cm^3",
+                    target,
+                    a.num_vertices,
+                    a.num_triangles,
+                    a.is_watertight,
+                    sz.x * 1e3,
+                    sz.y * 1e3,
+                    sz.z * 1e3,
+                    a.signed_volume.abs() * 1e6
+                );
+            } else {
+                let part = builtin_part(target)?;
+                let sz = part.bbox.size();
+                println!(
+                    "Parametric Part: {} | size={:.1}x{:.1}x{:.1} mm | holes={:?}",
+                    part.name,
+                    sz.x * 1e3,
+                    sz.y * 1e3,
+                    sz.z * 1e3,
+                    part.holes.iter().map(|h| &h.name).collect::<Vec<_>>()
+                );
+            }
+        }
+        "run" => {
+            let file = args
+                .get(2)
+                .ok_or_else(|| voigt::error::VoigtError::InvalidInput("Usage: voigt run <model.vgt> [--out-png ...] [--out-vtu ...] [--out-json ...] [--out-stl ...]".into()))?;
+            let path = Path::new(file);
+            let dsl_text = fs::read_to_string(path)?;
+            let spec = parse_dsl(&dsl_text)?;
+            let exec = execute_spec(spec, path.parent())?;
+
+            let out_png = flag_value(&args, "--out-png");
+            let out_vtu = flag_value(&args, "--out-vtu");
+            let out_json = flag_value(&args, "--out-json");
+            let out_stl = flag_value(&args, "--out-stl");
+            let az = flag_value(&args, "--az")
+                .and_then(|s| s.parse::<f64>().ok())
+                .unwrap_or(36.0);
+            let el = flag_value(&args, "--el")
+                .and_then(|s| s.parse::<f64>().ok())
+                .unwrap_or(24.0);
+            let cm = match flag_value(&args, "--colormap")
+                .unwrap_or_else(|| "turbo".into())
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "viridis" => Colormap::Viridis,
+                "inferno" => Colormap::Inferno,
+                "jet" => Colormap::Jet,
+                _ => Colormap::Turbo,
+            };
+            let view = ViewAngle {
+                azimuth_deg: az,
+                elevation_deg: el,
+            };
+
+            let q = audit_mesh_quality(&exec.mesh);
+            println!(
+                "[Voigt] Model '{}' | material={} | elems={} nodes={} min_sj={:.3}",
+                exec.spec.name, exec.material.id, q.num_elements, q.num_nodes, q.min_scaled_jacobian
+            );
+
+            let report_json = match &exec.outcome {
+                SimulationOutcome::Static(r) => {
+                    println!(
+                        "  [Static] max_VM={:.2} MPa | FoS={:.2}x | max_disp={:.3} mm | solver={} ({} iters, {:.1} ms)",
+                        r.max_von_mises * 1e-6,
+                        r.min_safety_factor,
+                        r.max_displacement * 1e3,
+                        r.solver_name,
+                        r.iterations,
+                        r.solve_time_ms
+                    );
+                    if let Some(ref p) = out_png {
+                        render_static_report_png(
+                            Path::new(p),
+                            &exec.spec.name.to_uppercase(),
+                            &exec.mesh,
+                            &exec.material,
+                            r,
+                            view,
+                            cm,
+                            None,
+                        )?;
+                    }
+                    if let Some(ref p) = out_vtu {
+                        write_vtu(Path::new(p), &exec.mesh, &vtu_fields_from_static(r))?;
+                    }
+                    static_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, r)
+                }
+                SimulationOutcome::Thermal(th) => {
+                    println!(
+                        "  [Thermal] T_min={:.1} C | T_max={:.1} C | Q_in={:.1} W | Q_conv={:.1} W ({:.1} ms)",
+                        th.min_temp_c, th.max_temp_c, th.total_heat_in_w, th.total_heat_convected_w, th.solve_time_ms
+                    );
+                    if let Some(ref p) = out_vtu {
+                        write_vtu(Path::new(p), &exec.mesh, &vtu_fields_from_thermal(th, None))?;
+                    }
+                    thermal_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, th, None)
+                }
+                SimulationOutcome::ThermoElastic(th, st) => {
+                    println!(
+                        "  [Thermo-Elastic] T={:.1}..{:.1} C | thermal_VM={:.2} MPa | FoS={:.2}x | expansion={:.4} mm",
+                        th.min_temp_c,
+                        th.max_temp_c,
+                        st.max_von_mises * 1e-6,
+                        st.min_safety_factor,
+                        st.max_displacement * 1e3
+                    );
+                    if let Some(ref p) = out_png {
+                        render_thermal_coupled_png(
+                            Path::new(p),
+                            &exec.spec.name.to_uppercase(),
+                            &exec.mesh,
+                            &exec.material,
+                            th,
+                            st,
+                            view,
+                        )?;
+                    }
+                    if let Some(ref p) = out_vtu {
+                        write_vtu(
+                            Path::new(p),
+                            &exec.mesh,
+                            &vtu_fields_from_thermal(th, Some(st)),
+                        )?;
+                    }
+                    thermal_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, th, Some(st))
+                }
+                SimulationOutcome::Modal(md) => {
+                    for m in &md.modes {
+                        println!(
+                            "  [Modal] Mode {}: {:.2} Hz [{}]",
+                            m.mode_index, m.frequency_hz, m.dominant_axis
+                        );
+                    }
+                    let ex = match exec.spec.solve {
+                        SolveSpec::Modal { excitation_hz, .. } => excitation_hz,
+                        _ => None,
+                    };
+                    if let Some(ref p) = out_png {
+                        render_modal_gallery_png(
+                            Path::new(p),
+                            &exec.spec.name.to_uppercase(),
+                            &exec.mesh,
+                            &exec.material,
+                            md,
+                            view,
+                            ex,
+                        )?;
+                    }
+                    if let Some(ref p) = out_vtu {
+                        write_vtu(Path::new(p), &exec.mesh, &vtu_fields_from_modal(md))?;
+                    }
+                    modal_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, md)
+                }
+                SimulationOutcome::TopOpt(tp) => {
+                    println!(
+                        "  [SIMP TopOpt] mass -{:.1}% ({:.3} -> {:.3} kg) | VM {:.1} -> {:.1} MPa | FoS {:.2} -> {:.2} ({:.0} ms)",
+                        tp.mass_reduction_pct,
+                        tp.baseline_static.total_mass_kg,
+                        tp.optimized_static.total_mass_kg,
+                        tp.baseline_static.max_von_mises * 1e-6,
+                        tp.optimized_static.max_von_mises * 1e-6,
+                        tp.baseline_static.min_safety_factor,
+                        tp.optimized_static.min_safety_factor,
+                        tp.total_time_ms
+                    );
+                    if let Some(ref p) = out_png {
+                        render_topopt_comparison_png(
+                            Path::new(p),
+                            &exec.spec.name.to_uppercase(),
+                            &exec.mesh,
+                            &exec.material,
+                            tp,
+                            view,
+                        )?;
+                    }
+                    if let Some(ref p) = out_vtu {
+                        write_vtu(
+                            Path::new(p),
+                            &tp.optimized_mesh,
+                            &vtu_fields_from_static(&tp.optimized_static),
+                        )?;
+                    }
+                    topopt_result_to_json(&exec.spec.name, &exec.material, tp)
+                }
+            };
+
+            if let Some(ref p) = out_stl {
+                let tri = match &exec.outcome {
+                    SimulationOutcome::TopOpt(tp) => volume_mesh_to_trimesh(&tp.optimized_mesh, None),
+                    _ => volume_mesh_to_trimesh(&exec.mesh, None),
+                };
+                tri.write_binary_stl(Path::new(p))?;
+            }
+            if let Some(ref p) = out_json {
+                let path_j = PathBuf::from(p);
+                if let Some(par) = path_j.parent() {
+                    if !par.as_os_str().is_empty() {
+                        fs::create_dir_all(par)?;
+                    }
+                }
+                fs::write(path_j, report_json.to_json_pretty())?;
+            }
+        }
+        "eval" => {
+            let file = args
+                .get(2)
+                .ok_or_else(|| voigt::error::VoigtError::InvalidInput("Usage: voigt eval <model.vgt> [--json]".into()))?;
+            let path = Path::new(file);
+            let dsl_text = fs::read_to_string(path)?;
+            let spec = parse_dsl(&dsl_text)?;
+            let exec = execute_spec(spec, path.parent())?;
+            let audit = audit_executed_simulation(&exec);
+            if args.iter().any(|a| a == "--json") {
+                println!("{}", audit.to_json().to_json_pretty());
+            } else {
+                println!(
+                    "=== VOIGT ENGINEERING AUDIT: {} ===",
+                    audit.model_name.to_uppercase()
+                );
+                println!(
+                    "Verdict: {} | Score: {}/100 | Analysis: {}",
+                    audit.verdict.as_str(),
+                    audit.score_0_100,
+                    audit.analysis
+                );
+                if let Some(vm) = audit.max_von_mises_mpa {
+                    println!(
+                        "Peak Von Mises: {:.2} MPa | Min FoS: {:.2}x (Target {:.1}x) | Max Disp: {:.3} mm",
+                        vm,
+                        audit.min_safety_factor.unwrap_or(0.0),
+                        audit.target_safety_factor,
+                        audit.max_displacement_mm.unwrap_or(0.0)
+                    );
+                }
+                if let Some(t) = audit.max_temp_c {
+                    println!(
+                        "Peak Temp: {:.1} C | Thermal Margin: {:.1} C",
+                        t,
+                        audit.thermal_margin_c.unwrap_or(0.0)
+                    );
+                }
+                if let Some(f1) = audit.first_natural_freq_hz {
+                    println!("Fundamental Frequency f1: {:.2} Hz", f1);
+                }
+                for h in &audit.hotspots {
+                    println!(
+                        "  Hotspot #{}: {:.2} {} at ({:.1}, {:.1}, {:.1}) mm",
+                        h.rank,
+                        h.value,
+                        h.unit,
+                        h.position_mm[0],
+                        h.position_mm[1],
+                        h.position_mm[2]
+                    );
+                }
+                for r in &audit.recommendations {
+                    println!("  [{}][{}] {}", r.priority, r.category, r.summary);
+                    println!("      -> {}", r.quantitative_detail);
+                }
             }
         }
         "help" | "--help" | "-h" => {
             println!("Voigt {} — Pure-Rust AI-Native Headless 3D FEA Engine", voigt::VERSION);
-            println!("Usage: voigt <command> [options]");
+            println!("Usage: voigt <command> [options]\n");
             println!("Commands:");
-            println!("  materials    List built-in engineering materials");
-            println!("  version      Print Voigt version");
-            println!("  help         Show this help message");
+            println!("  run <file.vgt>      Run DSL simulation (--out-png, --out-vtu, --out-json, --out-stl)");
+            println!("  eval <file.vgt>     Run deterministic AI structural audit & redesign advisor (--json)");
+            println!("  inspect <target>    Inspect STL/OBJ/bary file or built-in parametric part");
+            println!("  materials           List 11 built-in engineering materials (SI units)");
+            println!("  mcp                 Start Slim 5-Tool JSON-RPC 2.0 MCP server on stdio");
+            println!("  version             Print Voigt version");
         }
         other => {
-            eprintln!("Unknown command: {other}");
+            eprintln!("Unknown command: {other}. Run `voigt help` for usage.");
             process::exit(2);
         }
     }
+    Ok(())
+}
+
+fn flag_value(args: &[String], flag: &str) -> Option<String> {
+    args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
 }

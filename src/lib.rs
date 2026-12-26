@@ -9,6 +9,7 @@ pub mod geometry;
 pub mod json;
 pub mod material;
 pub mod math;
+pub mod mcp;
 pub mod mesh;
 pub mod mesher;
 pub mod modal;
