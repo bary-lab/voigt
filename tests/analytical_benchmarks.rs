@@ -1,0 +1,279 @@
+use voigt::error::VoigtError;
+use voigt::material::lookup_material;
+use voigt::math::Vec3;
+use voigt::mesh::VolumeMesh;
+use voigt::structural::{
+    LinearSolverChoice, NodeConstraint, StaticProblem, StructuralLoad, solve_static,
+};
+
+/// Golden Benchmark 1: 3D Uniaxial Tension Patch Test (HEX8 C3D8I, TET4, TET10).
+/// Exact analytical solution:
+///   sigma_xx = sigma_0 = 100 MPa (everywhere, relative error < 1e-4)
+///   sigma_vm = 100 MPa
+///   u_x(L)   = sigma_0 * L / E
+///   u_y(W)   = -nu * (sigma_0 / E) * W
+#[test]
+fn golden_uniaxial_tension_exact_hex8_tet4_tet10() {
+    let mat = lookup_material("Al6061_T6").unwrap();
+    let l = 1.0;
+    let w = 0.2;
+    let h = 0.1;
+    let sigma0 = 100.0e6; // 100 MPa
+
+    let expected_ux = sigma0 * l / mat.youngs_modulus;
+    let expected_uy = -mat.poissons_ratio * (sigma0 / mat.youngs_modulus) * w;
+
+    let meshes = [
+        ("HEX8", VolumeMesh::structured_hex8_box(Vec3::ZERO, Vec3::new(l, w, h), 4, 2, 2)),
+        ("TET4", VolumeMesh::structured_tet4_box(Vec3::ZERO, Vec3::new(l, w, h), 3, 2, 2)),
+        ("TET10", VolumeMesh::structured_tet10_box(Vec3::ZERO, Vec3::new(l, w, h), 2, 1, 1)),
+    ];
+
+    for (label, mesh) in meshes {
+        let mut prob = StaticProblem::new(mat.clone());
+        // Symmetry/roller constraints allowing free lateral Poisson contraction:
+        // x=0 -> ux=0; y=0 -> uy=0; z=0 -> uz=0
+        for (i, p) in mesh.nodes.iter().enumerate() {
+            if p.x.abs() < 1e-9 {
+                prob.constraints.push(NodeConstraint::roller_x(i));
+            }
+            if p.y.abs() < 1e-9 {
+                prob.constraints.push(NodeConstraint::roller_y(i));
+            }
+            if p.z.abs() < 1e-9 {
+                prob.constraints.push(NodeConstraint::roller_z(i));
+            }
+        }
+        let right_faces = mesh.select_faces(|f| (f.centroid.x - l).abs() < 1e-6);
+        assert!(!right_faces.is_empty());
+        prob.loads.push(StructuralLoad::SurfaceTraction {
+            face_indices: right_faces,
+            traction: Vec3::new(sigma0, 0.0, 0.0),
+        });
+
+        let res = solve_static(&mesh, &prob).expect(label);
+
+        // Verify uniform axial elongation at x = L
+        let mut tip_ux_sum = 0.0;
+        let mut tip_cnt = 0;
+        for (i, p) in mesh.nodes.iter().enumerate() {
+            if (p.x - l).abs() < 1e-9 {
+                tip_ux_sum += res.displacements[i].x;
+                tip_cnt += 1;
+            }
+        }
+        let avg_ux = tip_ux_sum / tip_cnt as f64;
+        let err_ux = (avg_ux - expected_ux).abs() / expected_ux;
+        assert!(
+            err_ux < 1e-4,
+            "[{label}] Uniaxial ux error {err_ux:.3e} >= 1e-4 (got {avg_ux:.6e}, expected {expected_ux:.6e})"
+        );
+
+        // Verify lateral Poisson contraction at y = W
+        let mut lat_uy_sum = 0.0;
+        let mut lat_cnt = 0;
+        for (i, p) in mesh.nodes.iter().enumerate() {
+            if (p.y - w).abs() < 1e-9 {
+                lat_uy_sum += res.displacements[i].y;
+                lat_cnt += 1;
+            }
+        }
+        let avg_uy = lat_uy_sum / lat_cnt as f64;
+        let err_uy = (avg_uy - expected_uy).abs() / expected_uy.abs();
+        assert!(
+            err_uy < 1e-4,
+            "[{label}] Poisson contraction error {err_uy:.3e} >= 1e-4"
+        );
+
+        // Verify exact uniform stress = 100 MPa across all nodes
+        for (i, st) in res.nodal_stresses.iter().enumerate() {
+            let err_s = (st.voigt[0] - sigma0).abs() / sigma0;
+            let err_vm = (st.von_mises() - sigma0).abs() / sigma0;
+            assert!(
+                err_s < 1e-4 && err_vm < 1e-4,
+                "[{label}] Node {i} stress err_s={err_s:.3e}, err_vm={err_vm:.3e}"
+            );
+        }
+    }
+}
+
+/// Golden Benchmark 2: Cantilever Beam Tip-Loaded Bending (Euler-Bernoulli & Timoshenko Exact).
+/// Beam: L = 1.0 m, b = 0.05 m (z), h = 0.10 m (y), Al6061-T6, clamped at x = 0, tip load P = -1000 N (y).
+/// Verify BOTH HEX8 (C3D8I incompatible modes) AND quadratic TET10 achieve < 2% error!
+#[test]
+fn golden_cantilever_beam_bending_exact_hex8_and_tet10() {
+    let mat = lookup_material("Al6061_T6").unwrap();
+    let l: f64 = 1.0;
+    let h: f64 = 0.10;
+    let b: f64 = 0.05;
+    let p_load: f64 = 1000.0; // N downward (-Y)
+
+    let i_zz = b * h.powi(3) / 12.0;
+    let area = b * h;
+    let delta_eb = p_load * l.powi(3) / (3.0 * mat.youngs_modulus * i_zz);
+    let kappa = 10.0 * (1.0 + mat.poissons_ratio) / (12.0 + 11.0 * mat.poissons_ratio);
+    let delta_timoshenko = delta_eb + p_load * l / (kappa * mat.shear_modulus() * area);
+
+    // 1. HEX8 C3D8I test (16x4x2 = 128 elements -> blazing fast and lock-free!)
+    let hex_mesh = VolumeMesh::structured_hex8_box(Vec3::ZERO, Vec3::new(l, h, b), 16, 4, 2);
+    let mut prob_hex = StaticProblem::new(mat.clone());
+    let clamped = hex_mesh.select_nodes(|_, p| p.x.abs() < 1e-9);
+    prob_hex.fix_nodes(&clamped);
+    let tip_faces = hex_mesh.select_faces(|f| (f.centroid.x - l).abs() < 1e-6);
+    prob_hex.loads.push(StructuralLoad::TotalFaceForce {
+        face_indices: tip_faces,
+        total_force: Vec3::new(0.0, -p_load, 0.0),
+    });
+
+    let res_hex = solve_static(&hex_mesh, &prob_hex).unwrap();
+    let tip_nodes = hex_mesh.select_nodes(|_, p| (p.x - l).abs() < 1e-9);
+    let avg_tip_uy: f64 = tip_nodes
+        .iter()
+        .map(|&ni| -res_hex.displacements[ni].y)
+        .sum::<f64>()
+        / tip_nodes.len() as f64;
+
+    let err_eb_hex = (avg_tip_uy - delta_eb).abs() / delta_eb;
+    let err_tim_hex = (avg_tip_uy - delta_timoshenko).abs() / delta_timoshenko;
+    assert!(
+        err_eb_hex < 0.02 && err_tim_hex < 0.02,
+        "HEX8 C3D8I cantilever deflection={avg_tip_uy:.6e} m vs EB={delta_eb:.6e} (err={:.2}%), Tim={delta_timoshenko:.6e} (err={:.2}%)",
+        err_eb_hex * 100.0,
+        err_tim_hex * 100.0
+    );
+
+    // Check force equilibrium: sum(F_ext) + sum(R) == 0
+    let eq_err = (res_hex.applied_force_sum + res_hex.reaction_force_sum).norm();
+    assert!(eq_err < 1e-4, "Force equilibrium violated: {eq_err:.3e} N");
+
+    // 2. TET10 quadratic tetrahedron test (12x3x2 cells = 360 TET10 elements)
+    let tet10_mesh = VolumeMesh::structured_tet10_box(Vec3::ZERO, Vec3::new(l, h, b), 12, 3, 2);
+    let mut prob_tet = StaticProblem::new(mat.clone());
+    let clamped_t = tet10_mesh.select_nodes(|_, p| p.x.abs() < 1e-9);
+    prob_tet.fix_nodes(&clamped_t);
+    let tip_faces_t = tet10_mesh.select_faces(|f| (f.centroid.x - l).abs() < 1e-6);
+    prob_tet.loads.push(StructuralLoad::TotalFaceForce {
+        face_indices: tip_faces_t,
+        total_force: Vec3::new(0.0, -p_load, 0.0),
+    });
+    prob_tet.solver = LinearSolverChoice::PcgIc0;
+
+    let res_tet = solve_static(&tet10_mesh, &prob_tet).unwrap();
+    let tip_nodes_t = tet10_mesh.select_nodes(|_, p| (p.x - l).abs() < 1e-9);
+    let avg_tip_uy_t: f64 = tip_nodes_t
+        .iter()
+        .map(|&ni| -res_tet.displacements[ni].y)
+        .sum::<f64>()
+        / tip_nodes_t.len() as f64;
+    let err_eb_tet = (avg_tip_uy_t - delta_eb).abs() / delta_eb;
+    let err_tim_tet = (avg_tip_uy_t - delta_timoshenko).abs() / delta_timoshenko;
+    println!(
+        "[Cantilever] EB={delta_eb:.6e} Tim={delta_timoshenko:.6e} | HEX8-C3D8I={avg_tip_uy:.6e} (err_EB={:.2}%, err_Tim={:.2}%) | TET10={avg_tip_uy_t:.6e} (err_EB={:.2}%, err_Tim={:.2}%)",
+        err_eb_hex * 100.0,
+        err_tim_hex * 100.0,
+        err_eb_tet * 100.0,
+        err_tim_tet * 100.0
+    );
+    assert!(
+        err_eb_tet < 0.02 && err_tim_tet < 0.02,
+        "TET10 cantilever deflection={avg_tip_uy_t:.6e} m vs Timoshenko={delta_timoshenko:.6e} (err={:.2}%)",
+        err_tim_tet * 100.0
+    );
+}
+
+/// Golden Benchmark 3: Plate with Circular Hole — Kirsch Exact Stress Concentration Solution!
+/// Quarter-symmetry plate: half_w = 0.10 m, half_h = 0.10 m, hole radius a = 0.01 m (d/W = 0.10),
+/// thickness t = 0.004 m, remote tension p = 100 MPa along X.
+/// Exact Kirsch infinite-plate Kt = 3.00 (Howland finite-width d/W=0.10 Kt ≈ 3.03).
+/// Also verifies compressive stress at hole equator (x=a, y=0): sigma_yy / p ≈ -1.00!
+#[test]
+fn golden_plate_with_hole_kirsch_stress_concentration() {
+    let mat = lookup_material("Steel_304").unwrap();
+    let a = 0.010; // 10 mm hole radius
+    let half_w = 0.100; // 100 mm half-width (2a/W = 0.10)
+    let half_h = 0.100;
+    let thick = 0.004;
+    let p_remote = 100.0e6; // 100 MPa
+
+    let mesh = VolumeMesh::quarter_plate_with_hole_hex8(a, half_w, half_h, thick, 14, 10, 1);
+    let mut prob = StaticProblem::new(mat);
+    for (i, p) in mesh.nodes.iter().enumerate() {
+        if p.x.abs() < 1e-9 {
+            prob.constraints.push(NodeConstraint::roller_x(i));
+        }
+        if p.y.abs() < 1e-9 {
+            prob.constraints.push(NodeConstraint::roller_y(i));
+        }
+        if p.z.abs() < 1e-9 {
+            prob.constraints.push(NodeConstraint::roller_z(i));
+        }
+    }
+    let right_faces = mesh.select_faces(|f| (f.centroid.x - half_w).abs() < 1e-6);
+    assert!(!right_faces.is_empty());
+    prob.loads.push(StructuralLoad::SurfaceTraction {
+        face_indices: right_faces,
+        traction: Vec3::new(p_remote, 0.0, 0.0),
+    });
+
+    let res = solve_static(&mesh, &prob).unwrap();
+
+    // Find stress at top of hole (x = 0, y = a)
+    let top_hole_nodes = mesh.select_nodes(|_, p| p.x.abs() < 1e-6 && (p.y - a).abs() < 1e-6);
+    assert!(!top_hole_nodes.is_empty());
+    let max_sxx_top: f64 = top_hole_nodes
+        .iter()
+        .map(|&ni| res.nodal_stresses[ni].voigt[0])
+        .sum::<f64>()
+        / top_hole_nodes.len() as f64;
+    let kt = max_sxx_top / p_remote;
+
+    // Howland finite-width (d/W=0.10) exact Kt ≈ 3.03; Kirsch infinite plate = 3.00.
+    // Assert within 3% of 3.03!
+    assert!(
+        (kt - 3.03).abs() / 3.03 < 0.03,
+        "Kirsch Kt={kt:.4} outside 3% of exact Howland/Kirsch (~3.03)"
+    );
+
+    // Check compressive hoop stress at equator (x = a, y = 0): Kirsch exact sigma_yy = -1.0 * p
+    let eq_nodes = mesh.select_nodes(|_, p| (p.x - a).abs() < 1e-6 && p.y.abs() < 1e-6);
+    let syy_eq: f64 = eq_nodes
+        .iter()
+        .map(|&ni| res.nodal_stresses[ni].voigt[1])
+        .sum::<f64>()
+        / eq_nodes.len() as f64;
+    let kt_comp = syy_eq / p_remote;
+    assert!(
+        (kt_comp + 1.0).abs() < 0.08,
+        "Kirsch equator compressive ratio={kt_comp:.4} expected ~ -1.0"
+    );
+}
+
+/// Chaos Guard: Unconstrained and under-constrained rigid-body modes MUST fail deterministically.
+#[test]
+fn guard_unconstrained_rigid_body_singularity() {
+    let mat = lookup_material("PLA").unwrap();
+    let mesh = VolumeMesh::structured_hex8_box(Vec3::ZERO, Vec3::new(0.1, 0.1, 0.1), 2, 2, 2);
+
+    // Case 1: Zero constraints
+    let mut prob_free = StaticProblem::new(mat.clone());
+    prob_free.loads.push(StructuralLoad::PointForce {
+        node: 0,
+        force: Vec3::new(10.0, 0.0, 0.0),
+    });
+    assert!(matches!(
+        solve_static(&mesh, &prob_free),
+        Err(VoigtError::SingularMatrix(_))
+    ));
+
+    // Case 2: Only 1 node fixed (3 DOFs -> still has 3 rotational rigid-body modes)
+    let mut prob_pin = StaticProblem::new(mat);
+    prob_pin.fix_nodes(&[0]);
+    prob_pin.loads.push(StructuralLoad::PointForce {
+        node: mesh.num_nodes() - 1,
+        force: Vec3::new(0.0, -10.0, 0.0),
+    });
+    assert!(matches!(
+        solve_static(&mesh, &prob_pin),
+        Err(VoigtError::SingularMatrix(_))
+    ));
+}

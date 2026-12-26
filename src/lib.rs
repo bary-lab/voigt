@@ -6,5 +6,6 @@ pub mod math;
 pub mod mesh;
 pub mod parallel;
 pub mod sparse;
+pub mod structural;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
