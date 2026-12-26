@@ -7,9 +7,10 @@ use crate::error::{Result, VoigtError};
 use crate::material::Material;
 use crate::math::Vec3;
 use crate::mesh::{Element, VolumeMesh};
+use crate::mesher::fair_organic_hex_mesh;
+use crate::parallel::parallel_range_map;
 use crate::sparse::{
-    BlockJacobi3Preconditioner, Ic0Preconditioner, PcgConfig, SkylineLdlt, TripletBuilder,
-    pcg_solve,
+    BlockJacobi3Preconditioner, CsrMatrix, Ic0Preconditioner, PcgConfig, SkylineLdlt, pcg_solve,
 };
 use crate::structural::{
     NodeConstraint, StaticProblem, StaticResult, StructuralLoad, assemble_structural_rhs,
@@ -98,23 +99,81 @@ pub fn run_topology_optimization(
     base_prob.loads = loads.to_vec();
     let baseline_static = solve_static(mesh, &base_prob)?;
 
-    // 2. Precompute unit element stiffness matrices K_e0, volumes, and centroids ONCE!
+    // 2. Precompute unit element stiffness matrices K_e0, volumes, and centroids ONCE in parallel!
     let d_mat = material.elasticity_matrix_voigt();
+    type KeItem = Result<Vec<(Vec<f64>, f64, Vec3)>>;
+    let ke_chunks: Vec<KeItem> = parallel_range_map(n_elem, 64, |lo, hi| {
+        let mut out = Vec::with_capacity(hi - lo);
+        for ei in lo..hi {
+            let elem = &mesh.elements[ei];
+            let est = element_structural_stiffness(elem, &mesh.nodes, &d_mat, true)?;
+            let en = elem.nodes();
+            let mut c = Vec3::ZERO;
+            for &ni in en {
+                c += mesh.nodes[ni];
+            }
+            out.push((est.ke, est.volume, c * (1.0 / en.len() as f64)));
+        }
+        Ok(out)
+    });
     let mut ke_list = Vec::with_capacity(n_elem);
     let mut elem_vols = Vec::with_capacity(n_elem);
     let mut centroids = Vec::with_capacity(n_elem);
     let mut total_vol = 0.0;
-    for elem in &mesh.elements {
-        let est = element_structural_stiffness(elem, &mesh.nodes, &d_mat, true)?;
-        total_vol += est.volume;
-        elem_vols.push(est.volume);
-        ke_list.push(est.ke);
-        let en = elem.nodes();
-        let mut c = Vec3::ZERO;
-        for &ni in en {
-            c += mesh.nodes[ni];
+    for ch in ke_chunks {
+        for (ke, vol, c) in ch? {
+            total_vol += vol;
+            elem_vols.push(vol);
+            ke_list.push(ke);
+            centroids.push(c);
         }
-        centroids.push(c * (1.0 / en.len() as f64));
+    }
+
+    // Pre-build reusable nodal CSR sparsity graph ONCE (eliminates per-iteration TripletBuilder allocation!)
+    let mut node_nbrs: Vec<Vec<usize>> = vec![Vec::new(); n_nodes];
+    for elem in &mesh.elements {
+        let en = elem.nodes();
+        for &a in en {
+            node_nbrs[a].extend_from_slice(en);
+        }
+    }
+    for nbrs in &mut node_nbrs {
+        nbrs.sort_unstable();
+        nbrs.dedup();
+    }
+    let mut base_row_ptr = Vec::with_capacity(n_dof + 1);
+    base_row_ptr.push(0usize);
+    for nbrs in &node_nbrs {
+        let rlen = nbrs.len() * 3;
+        for _ in 0..3 {
+            base_row_ptr.push(*base_row_ptr.last().unwrap() + rlen);
+        }
+    }
+    let nnz = *base_row_ptr.last().unwrap();
+    let mut base_col_idx = Vec::with_capacity(nnz);
+    for nbrs in &node_nbrs {
+        for _ in 0..3 {
+            for &nb in nbrs {
+                base_col_idx.push(3 * nb);
+                base_col_idx.push(3 * nb + 1);
+                base_col_idx.push(3 * nb + 2);
+            }
+        }
+    }
+    // Precompute CSR value-index scatter offsets for every element's (a, b) nodal pair!
+    let mut elem_scatter: Vec<Vec<usize>> = Vec::with_capacity(n_elem);
+    for elem in &mesh.elements {
+        let en = elem.nodes();
+        let m = en.len();
+        let mut offsets = Vec::with_capacity(m * m);
+        for &na in en {
+            let nbrs_a = &node_nbrs[na];
+            for &nb in en {
+                let pos = nbrs_a.binary_search(&nb).expect("node in sparsity pattern");
+                offsets.push(3 * pos);
+            }
+        }
+        elem_scatter.push(offsets);
     }
 
     // 3. Identify passive solid elements (touching constrained nodes or loaded faces/nodes)
@@ -159,6 +218,8 @@ pub fn run_topology_optimization(
     let avg_h = (total_vol / n_elem.max(1) as f64).cbrt();
     let r_min = if cfg.filter_radius > 0.0 {
         cfg.filter_radius
+    } else if n_elem > 2500 {
+        1.75 * avg_h
     } else {
         1.45 * avg_h
     };
@@ -248,28 +309,43 @@ pub fn run_topology_optimization(
             }
         }
 
-        // Assemble scaled stiffness K(rho_phys)
-        let mut tb = TripletBuilder::with_capacity(n_dof, n_dof, n_elem * 256);
+        // Assemble scaled stiffness K(rho_phys) directly into pre-built CSR pattern (zero triplet overhead!)
+        let mut values = vec![0.0_f64; nnz];
         for (ei, elem) in mesh.elements.iter().enumerate() {
             let scale = e_min_ratio + rho_phys[ei].powf(p) * (1.0 - e_min_ratio);
             let ke = &ke_list[ei];
             let en = elem.nodes();
-            let dim = 3 * en.len();
+            let m = en.len();
+            let dim = 3 * m;
+            let sc = &elem_scatter[ei];
             for (a, &na) in en.iter().enumerate() {
-                for (b, &nb) in en.iter().enumerate() {
-                    for ia in 0..3 {
-                        let lr = 3 * a + ia;
-                        for ib in 0..3 {
-                            let val = ke[lr * dim + (3 * b + ib)] * scale;
-                            if val != 0.0 {
-                                tb.add(3 * na + ia, 3 * nb + ib, val);
-                            }
-                        }
-                    }
+                let r0_base = base_row_ptr[3 * na];
+                let r1_base = base_row_ptr[3 * na + 1];
+                let r2_base = base_row_ptr[3 * na + 2];
+                for b in 0..m {
+                    let c_off = sc[a * m + b];
+                    let k0 = (3 * a) * dim + 3 * b;
+                    let k1 = (3 * a + 1) * dim + 3 * b;
+                    let k2 = (3 * a + 2) * dim + 3 * b;
+                    values[r0_base + c_off] += ke[k0] * scale;
+                    values[r0_base + c_off + 1] += ke[k0 + 1] * scale;
+                    values[r0_base + c_off + 2] += ke[k0 + 2] * scale;
+                    values[r1_base + c_off] += ke[k1] * scale;
+                    values[r1_base + c_off + 1] += ke[k1 + 1] * scale;
+                    values[r1_base + c_off + 2] += ke[k1 + 2] * scale;
+                    values[r2_base + c_off] += ke[k2] * scale;
+                    values[r2_base + c_off + 1] += ke[k2 + 1] * scale;
+                    values[r2_base + c_off + 2] += ke[k2 + 2] * scale;
                 }
             }
         }
-        let mut k = tb.build_csr();
+        let mut k = CsrMatrix {
+            nrows: n_dof,
+            ncols: n_dof,
+            row_ptr: base_row_ptr.clone(),
+            col_idx: base_col_idx.clone(),
+            values,
+        };
         let mut rhs = f_orig.clone();
         k.apply_dirichlet(&mut rhs, &fixed_pairs);
 
@@ -277,10 +353,10 @@ pub fn run_topology_optimization(
         if n_dof <= 1800 {
             let fac = SkylineLdlt::factorize(&k)?;
             u = fac.solve(&rhs);
-        } else if n_dof <= 9000 {
+        } else if n_dof <= 7500 {
             let pcg_cfg = PcgConfig {
-                tol: 1e-6,
-                max_iters: 4000,
+                tol: 1e-5,
+                max_iters: 3000,
             };
             if let Some(ic0) = Ic0Preconditioner::build(&k) {
                 let _ = pcg_solve(&k, &rhs, &mut u, &ic0, pcg_cfg)?;
@@ -296,37 +372,46 @@ pub fn run_topology_optimization(
                 &mut u,
                 &amg,
                 PcgConfig {
-                    tol: 1e-6,
-                    max_iters: 1500,
+                    tol: 1e-5,
+                    max_iters: 800,
                 },
             )?;
         }
 
-        // Compute compliance and physical sensitivities dc/drho_phys
-        let mut compliance = 0.0;
-        let mut dc_phys = vec![0.0; n_elem];
-        for (ei, elem) in mesh.elements.iter().enumerate() {
-            let en = elem.nodes();
-            let dim = 3 * en.len();
-            let mut ue = vec![0.0; dim];
-            for (a, &na) in en.iter().enumerate() {
-                ue[3 * a] = u[3 * na];
-                ue[3 * a + 1] = u[3 * na + 1];
-                ue[3 * a + 2] = u[3 * na + 2];
-            }
-            let ke = &ke_list[ei];
-            let mut ce = 0.0;
-            for r in 0..dim {
-                let ur = ue[r];
-                let mut row_dot = 0.0;
-                for (c, &uc) in ue.iter().enumerate() {
-                    row_dot += ke[r * dim + c] * uc;
+        // Compute compliance and physical sensitivities dc/drho_phys in parallel
+        let comp_chunks: Vec<(f64, Vec<f64>)> = parallel_range_map(n_elem, 128, |lo, hi| {
+            let mut local_c = 0.0;
+            let mut local_dc = Vec::with_capacity(hi - lo);
+            for ei in lo..hi {
+                let en = mesh.elements[ei].nodes();
+                let dim = 3 * en.len();
+                let mut ue = [0.0_f64; 30];
+                for (a, &na) in en.iter().enumerate() {
+                    ue[3 * a] = u[3 * na];
+                    ue[3 * a + 1] = u[3 * na + 1];
+                    ue[3 * a + 2] = u[3 * na + 2];
                 }
-                ce += ur * row_dot;
+                let ke = &ke_list[ei];
+                let mut ce = 0.0;
+                for r in 0..dim {
+                    let ur = ue[r];
+                    let mut row_dot = 0.0;
+                    for (c, &uc) in ue.iter().enumerate().take(dim) {
+                        row_dot += ke[r * dim + c] * uc;
+                    }
+                    ce += ur * row_dot;
+                }
+                let scale = e_min_ratio + rho_phys[ei].powf(p) * (1.0 - e_min_ratio);
+                local_c += scale * ce;
+                local_dc.push(-p * rho_phys[ei].powf(p - 1.0) * (1.0 - e_min_ratio) * ce);
             }
-            let scale = e_min_ratio + rho_phys[ei].powf(p) * (1.0 - e_min_ratio);
-            compliance += scale * ce;
-            dc_phys[ei] = -p * rho_phys[ei].powf(p - 1.0) * (1.0 - e_min_ratio) * ce;
+            (local_c, local_dc)
+        });
+        let mut compliance = 0.0;
+        let mut dc_phys = Vec::with_capacity(n_elem);
+        for (lc, ldc) in comp_chunks {
+            compliance += lc;
+            dc_phys.extend(ldc);
         }
 
         // Exact chain rule through Heaviside + density filter
@@ -408,8 +493,41 @@ pub fn run_topology_optimization(
     }
 
     // 7. Extract clean hollowed solid mesh from smooth physical densities `rho_phys`
-    let (opt_mesh, old_to_new_node) =
+    let (mut opt_mesh, old_to_new_node) =
         extract_thresholded_mesh(mesh, &rho_phys, &elem_vols, &passive_solid, cfg.volume_fraction)?;
+
+    // 7b. Apply Jacobian-guarded Taubin organic surface fairing to melt away voxel staircases
+    //     on carved struts & cavities while pinning support/load BC nodes!
+    let mut pinned = vec![false; opt_mesh.num_nodes()];
+    for c in constraints {
+        if let Some(&new_n) = old_to_new_node.get(&c.node) {
+            pinned[new_n] = true;
+        }
+    }
+    for l in loads {
+        match l {
+            StructuralLoad::PointForce { node, .. } => {
+                if let Some(&new_n) = old_to_new_node.get(node) {
+                    pinned[new_n] = true;
+                }
+            }
+            StructuralLoad::TotalFaceForce { face_indices, .. }
+            | StructuralLoad::SurfaceTraction { face_indices, .. }
+            | StructuralLoad::SurfacePressure { face_indices, .. } => {
+                for &fi in face_indices {
+                    if let Some(f) = mesh.surface_faces.get(fi) {
+                        for &ni in &f.nodes {
+                            if let Some(&new_n) = old_to_new_node.get(&ni) {
+                                pinned[new_n] = true;
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    fair_organic_hex_mesh(&mut opt_mesh, &pinned, mesh.bbox(), 6);
 
     // 8. Re-map constraints & loads onto the extracted hollowed lightweight mesh and run TRUE FEA!
     let mut opt_prob = StaticProblem::new(material.clone());

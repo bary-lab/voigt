@@ -636,7 +636,7 @@ pub fn fair_organic_hex_mesh(
     };
 
     for _ in 0..iters {
-        // Step 1: Taubin smoothing (lambda = +0.50) on boundary nodes
+        // Step 1: Taubin smoothing (lambda = +0.45) on boundary nodes
         let snap1 = mesh.nodes.clone();
         for (ni, &bnd) in is_boundary.iter().enumerate() {
             if !bnd || pinned_nodes.get(ni).copied().unwrap_or(false) {
@@ -651,11 +651,11 @@ pub fn fair_organic_hex_mesh(
                 }
             }
             if cnt >= 2.0 {
-                let cand = constrain_planes(ni, snap1[ni].lerp(avg * (1.0 / cnt), 0.50));
+                let cand = constrain_planes(ni, snap1[ni].lerp(avg * (1.0 / cnt), 0.45));
                 try_move(&mut mesh.nodes, ni, cand);
             }
         }
-        // Step 2: Taubin anti-shrinkage (mu = -0.46) on boundary nodes
+        // Step 2: Taubin exact shrinkage-free anti-shrinkage (mu = -0.48, |mu| > lambda!)
         let snap2 = mesh.nodes.clone();
         for (ni, &bnd) in is_boundary.iter().enumerate() {
             if !bnd || pinned_nodes.get(ni).copied().unwrap_or(false) {
@@ -670,7 +670,7 @@ pub fn fair_organic_hex_mesh(
                 }
             }
             if cnt >= 2.0 {
-                let inflated = snap2[ni] + (snap2[ni] - avg * (1.0 / cnt)) * 0.44;
+                let inflated = snap2[ni] + (snap2[ni] - avg * (1.0 / cnt)) * 0.48;
                 let cand = constrain_planes(ni, inflated);
                 try_move(&mut mesh.nodes, ni, cand);
             }
