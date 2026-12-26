@@ -10,8 +10,7 @@ use crate::math::{StressTensor, Vec3};
 use crate::mesh::{Element, VolumeMesh};
 use crate::parallel::parallel_range_map;
 use crate::sparse::{
-    BlockJacobi3Preconditioner, CsrMatrix, Ic0Preconditioner, PcgConfig, SkylineLdlt,
-    TripletBuilder, pcg_solve,
+    BlockJacobi3Preconditioner, CsrMatrix, Ic0Preconditioner, PcgConfig, SkylineLdlt, pcg_solve,
 };
 
 /// Dirichlet displacement constraint on a node.
@@ -166,7 +165,9 @@ pub struct StaticResult {
     pub solver_name: String,
 }
 
-/// Assemble global structural stiffness matrix K (in CSR) and element volumes in parallel.
+/// Assemble global structural stiffness matrix K (in CSR) and element volumes with low memory footprint.
+/// Pre-builds the exact nodal CSR sparsity graph first (eliminating tens of millions of duplicate triplets
+/// on 50k-200k+ DOF meshes!), then scatters parallel-computed element stiffness blocks directly into CSR!
 pub fn assemble_structural_stiffness(
     mesh: &VolumeMesh,
     mat: &Material,
@@ -181,52 +182,107 @@ pub fn assemble_structural_stiffness(
         return Err(VoigtError::Mesh("Cannot assemble stiffness for empty mesh".into()));
     }
 
-    type AsmChunk = Result<(Vec<(usize, usize, f64)>, f64)>;
-    let partials: Vec<AsmChunk> = parallel_range_map(n_elem, 64, |lo, hi| {
-        let mut triplets = Vec::with_capacity((hi - lo) * 256);
-        let mut vol_sum = 0.0;
-        for ei in lo..hi {
-            let elem = &mesh.elements[ei];
-            let scale = scale_per_elem.map(|s| s[ei]).unwrap_or(1.0);
-            let est = element_structural_stiffness(elem, &mesh.nodes, &d_mat, incompatible_modes)?;
-            vol_sum += est.volume;
-            let enodes = elem.nodes();
-            let dim = est.dim;
-            for (a, &na) in enodes.iter().enumerate() {
-                let ga = 3 * na;
-                for (b, &nb) in enodes.iter().enumerate() {
-                    let gb = 3 * nb;
-                    for ia in 0..3 {
-                        let row = ga + ia;
-                        let lr = 3 * a + ia;
-                        for ib in 0..3 {
-                            let val = est.ke[lr * dim + (3 * b + ib)] * scale;
-                            if val != 0.0 {
-                                triplets.push((row, gb + ib, val));
-                            }
-                        }
+    // 1. Build nodal adjacency pattern directly from element connectivity (O(elems * m^2) tiny integers!)
+    let mut node_nbrs: Vec<Vec<usize>> = vec![Vec::new(); n_nodes];
+    for elem in &mesh.elements {
+        let en = elem.nodes();
+        for &a in en {
+            node_nbrs[a].extend_from_slice(en);
+        }
+    }
+    for nbrs in &mut node_nbrs {
+        nbrs.sort_unstable();
+        nbrs.dedup();
+    }
+
+    // Expand nodal graph into 3-DOF CSR structure
+    let mut row_ptr = Vec::with_capacity(n_dof + 1);
+    row_ptr.push(0usize);
+    for nbrs in &node_nbrs {
+        let row_len = nbrs.len() * 3;
+        for _ in 0..3 {
+            row_ptr.push(*row_ptr.last().unwrap() + row_len);
+        }
+    }
+    let nnz = *row_ptr.last().unwrap();
+    let mut col_idx = Vec::with_capacity(nnz);
+    for nbrs in &node_nbrs {
+        for _ in 0..3 {
+            for &nb in nbrs {
+                col_idx.push(3 * nb);
+                col_idx.push(3 * nb + 1);
+                col_idx.push(3 * nb + 2);
+            }
+        }
+    }
+    let mut values = vec![0.0_f64; nnz];
+
+    // 2. Compute element stiffness matrices in parallel chunks, then scatter directly into pre-allocated CSR!
+    // Process in bounded batches so peak temporary memory stays tiny even at 200k+ DOF.
+    let batch_size = 4096usize;
+    let mut total_vol = 0.0;
+    let mut batch_start = 0usize;
+    while batch_start < n_elem {
+        let batch_end = (batch_start + batch_size).min(n_elem);
+        let batch_len = batch_end - batch_start;
+        type BatchChunk = Result<(Vec<(usize, Vec<f64>, usize)>, f64)>;
+        let chunks: Vec<BatchChunk> = parallel_range_map(batch_len, 64, |lo, hi| {
+            let mut local = Vec::with_capacity(hi - lo);
+            let mut v_sum = 0.0;
+            for off in lo..hi {
+                let ei = batch_start + off;
+                let elem = &mesh.elements[ei];
+                let est =
+                    element_structural_stiffness(elem, &mesh.nodes, &d_mat, incompatible_modes)?;
+                v_sum += est.volume;
+                local.push((ei, est.ke, est.dim));
+            }
+            Ok((local, v_sum))
+        });
+
+        for ch in chunks {
+            let (elem_mats, v_sum) = ch?;
+            total_vol += v_sum;
+            for (ei, ke, dim) in elem_mats {
+                let scale = scale_per_elem.map(|s| s[ei]).unwrap_or(1.0);
+                let enodes = mesh.elements[ei].nodes();
+                for (a, &na) in enodes.iter().enumerate() {
+                    let nbrs_a = &node_nbrs[na];
+                    let base_row0 = row_ptr[3 * na];
+                    let base_row1 = row_ptr[3 * na + 1];
+                    let base_row2 = row_ptr[3 * na + 2];
+                    for (b, &nb) in enodes.iter().enumerate() {
+                        let pos = nbrs_a.binary_search(&nb).expect("node in sparsity pattern");
+                        let c_off = 3 * pos;
+                        let r0 = (3 * a) * dim + 3 * b;
+                        let r1 = (3 * a + 1) * dim + 3 * b;
+                        let r2 = (3 * a + 2) * dim + 3 * b;
+                        values[base_row0 + c_off] += ke[r0] * scale;
+                        values[base_row0 + c_off + 1] += ke[r0 + 1] * scale;
+                        values[base_row0 + c_off + 2] += ke[r0 + 2] * scale;
+                        values[base_row1 + c_off] += ke[r1] * scale;
+                        values[base_row1 + c_off + 1] += ke[r1 + 1] * scale;
+                        values[base_row1 + c_off + 2] += ke[r1 + 2] * scale;
+                        values[base_row2 + c_off] += ke[r2] * scale;
+                        values[base_row2 + c_off + 1] += ke[r2 + 1] * scale;
+                        values[base_row2 + c_off + 2] += ke[r2 + 2] * scale;
                     }
                 }
             }
         }
-        Ok((triplets, vol_sum))
-    });
-
-    let mut total_triplets = 0usize;
-    let mut total_vol = 0.0;
-    let mut unwrapped = Vec::with_capacity(partials.len());
-    for part in partials {
-        let (t, v) = part?;
-        total_triplets += t.len();
-        total_vol += v;
-        unwrapped.push(t);
+        batch_start = batch_end;
     }
 
-    let mut builder = TripletBuilder::with_capacity(n_dof, n_dof, total_triplets);
-    for t in unwrapped {
-        builder.extend_from(t);
-    }
-    Ok((builder.build_csr(), total_vol))
+    Ok((
+        CsrMatrix {
+            nrows: n_dof,
+            ncols: n_dof,
+            row_ptr,
+            col_idx,
+            values,
+        },
+        total_vol,
+    ))
 }
 
 /// Assemble the global external structural load vector F [N] and optional nodal delta-T [K].

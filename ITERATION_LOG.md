@@ -126,3 +126,12 @@
 - 渲染器精修（`src/report_gfx.rs`、`src/render.rs`）：标题栏状态徽章与热点标注卡片改为动态宽度自适应排版；提高变形前幽灵线框对比度（alpha `0.48`）；共形光滑迭代提升至 4 轮。
 - 物理细节升级（`src/modal.rs`、`examples/03_finned_heatsink_thermal.vgt`）：新增横截面反对称角动量扭转模态识别器（精准识别无人机机臂 Mode 4 为 `[Torsion]`）；散热片网格加密至 2 mm（12,360 HEX8 单元 / 54,219 结构自由度，全部 7 片翅片完美呈现）。
 - 重新生成并肉眼复审全部高清 PNG 报告，确认色标、网格、应力/温度热点、变形方向与图例排版均达出版级水准。
+
+## v2.3.0 — 10k / 50k / 200k DOF 性能与内存压测 + 零重复直接稀疏图组装优化
+- 重构 `src/structural.rs` 的 `assemble_structural_stiffness` 为两阶段「预建节点稀疏图 → 分批并行计算单元刚度直写 CSR」，消除 200k DOF 下的 3,600 万条重复 Triplet 内存尖峰；优化 `src/amg.rs` 为 1-Sweep 对称块状 Gauss-Seidel 光滑子。
+- 新增 `voigt bench [10k|50k|200k|all]` 命令行基准测试，在 8 核 Apple Silicon 上实测：
+  - `release-lite` 体积 **719 KB**，`release` 体积 **975 KB**（双双 `< 1.0 MB`）。
+  - 10k DOF（9,990）：组装 `38 ms` + 求解 `0.63 s`，RSS `83 MB`，误差 `1.232%`。
+  - 50k DOF（49,920）：组装 `139 ms` + 求解 `2.69 s`，RSS `386 MB`，误差 `1.009%`。
+  - 200k DOF（204,828）：组装 `472 ms` + 求解 `11.63 s`（提速 4.5×），RSS `1,587 MB`（内存减半），误差 `0.925%`。
+- 产出完整实测报告 `BENCHMARK_REPORT.md`。

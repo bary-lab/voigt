@@ -12,14 +12,17 @@ use voigt::export::{
     vtu_fields_from_modal, vtu_fields_from_static, vtu_fields_from_thermal, write_vtu,
 };
 use voigt::geometry::{TriMesh, builtin_part};
-use voigt::material::builtin_materials;
+use voigt::material::{builtin_materials, lookup_material};
+use voigt::math::Vec3;
 use voigt::mcp::run_mcp_stdio;
+use voigt::mesh::VolumeMesh;
 use voigt::mesher::volume_mesh_to_trimesh;
 use voigt::render::Colormap;
 use voigt::report_gfx::{
     ViewAngle, render_modal_gallery_png, render_static_report_png, render_thermal_coupled_png,
     render_topopt_comparison_png,
 };
+use voigt::structural::{LinearSolverChoice, StaticProblem, StructuralLoad, solve_static};
 
 fn main() {
     if let Err(e) = run_cli() {
@@ -335,6 +338,10 @@ fn run_cli() -> Result<()> {
                 }
             }
         }
+        "bench" => {
+            let scale = args.get(2).map(String::as_str).unwrap_or("all");
+            run_scale_benchmarks(scale)?;
+        }
         "help" | "--help" | "-h" => {
             println!("Voigt {} — Pure-Rust AI-Native Headless 3D FEA Engine", voigt::VERSION);
             println!("Usage: voigt <command> [options]\n");
@@ -342,6 +349,7 @@ fn run_cli() -> Result<()> {
             println!("  run <file.vgt>      Run DSL simulation (--out-png, --out-vtu, --out-json, --out-stl)");
             println!("  eval <file.vgt>     Run deterministic AI structural audit & redesign advisor (--json)");
             println!("  inspect <target>    Inspect STL/OBJ/bary file or built-in parametric part");
+            println!("  bench [10k|50k|200k|all]  Run 10k/50k/200k DOF scaling & analytical accuracy benchmarks");
             println!("  materials           List 11 built-in engineering materials (SI units)");
             println!("  mcp                 Start Slim 5-Tool JSON-RPC 2.0 MCP server on stdio");
             println!("  version             Print Voigt version");
@@ -356,4 +364,62 @@ fn run_cli() -> Result<()> {
 
 fn flag_value(args: &[String], flag: &str) -> Option<String> {
     args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
+}
+
+fn run_scale_benchmarks(scale: &str) -> Result<()> {
+    let mat = lookup_material("Al6061_T6")?;
+    let l: f64 = 1.0;
+    let h: f64 = 0.12;
+    let b: f64 = 0.10;
+    let p_load: f64 = 2000.0;
+    let i_zz = b * h.powi(3) / 12.0;
+    let area = b * h;
+    let delta_eb = p_load * l.powi(3) / (3.0 * mat.youngs_modulus * i_zz);
+    let kappa = 10.0 * (1.0 + mat.poissons_ratio) / (12.0 + 11.0 * mat.poissons_ratio);
+    let delta_tim = delta_eb + p_load * l / (kappa * mat.shear_modulus() * area);
+
+    let cases: Vec<(&str, usize, usize, usize)> = match scale {
+        "10k" => vec![("10k", 36, 9, 8)],
+        "50k" => vec![("50k", 64, 15, 15)],
+        "200k" => vec![("200k", 100, 25, 25)],
+        _ => vec![("10k", 36, 9, 8), ("50k", 64, 15, 15), ("200k", 100, 25, 25)],
+    };
+
+    println!(
+        "{:<6} {:>9} {:>9} {:>10} {:>10} {:>7} {:>9} {:>26}",
+        "Scale", "Elems", "DOFs", "Asm(ms)", "Solve(ms)", "Iters", "Err(%)", "Solver"
+    );
+    for (tag, nx, ny, nz) in cases {
+        let mesh = VolumeMesh::structured_hex8_box(Vec3::ZERO, Vec3::new(l, h, b), nx, ny, nz);
+        let mut prob = StaticProblem::new(mat.clone());
+        prob.solver = LinearSolverChoice::PcgAmg;
+        prob.pcg_tol = 1e-7;
+        let fixed = mesh.select_nodes(|_, p| p.x.abs() < 1e-9);
+        prob.fix_nodes(&fixed);
+        let tip_faces = mesh.select_faces(|f| (f.centroid.x - l).abs() < 1e-6);
+        prob.loads.push(StructuralLoad::TotalFaceForce {
+            face_indices: tip_faces,
+            total_force: Vec3::new(0.0, -p_load, 0.0),
+        });
+        let res = solve_static(&mesh, &prob)?;
+        let tip_nodes = mesh.select_nodes(|_, p| (p.x - l).abs() < 1e-9);
+        let avg_uy: f64 = tip_nodes
+            .iter()
+            .map(|&ni| -res.displacements[ni].y)
+            .sum::<f64>()
+            / tip_nodes.len() as f64;
+        let err_pct = (avg_uy - delta_tim).abs() / delta_tim * 100.0;
+        println!(
+            "{:<6} {:>9} {:>9} {:>10.1} {:>10.1} {:>7} {:>8.3}% {:>26}",
+            tag,
+            mesh.num_elements(),
+            mesh.num_nodes() * 3,
+            res.assembly_time_ms,
+            res.solve_time_ms,
+            res.iterations,
+            err_pct,
+            res.solver_name
+        );
+    }
+    Ok(())
 }

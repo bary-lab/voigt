@@ -82,7 +82,7 @@ impl AmgPreconditioner {
             coarse_solver,
             coarse_matrix: current,
             coarse_diag,
-            smooth_sweeps: 2,
+            smooth_sweeps: 1,
         }
     }
 
