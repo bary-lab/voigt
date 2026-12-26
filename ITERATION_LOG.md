@@ -38,3 +38,9 @@
   - 二进制/ASCII `.stl` 自动识别读写与空间容差顶点焊接、Wavefront `.obj`（含四边形/多边形扇形三角化）、以及 `bary.scene.v1` JSON 内联网格直接导入。
   - 水密性/流形性与闭合体积审计（`SurfaceAudit`），以及基于 BVH 加速的三方向无退化投票射线内外判定与最近表面点投影（`TriMeshOracle`）。
   - 精确参数化 CSG / SDF 实体建模器（含光滑圆角融合 `SmoothUnion`、楔形加强筋 `TriPrismZ`、渐变悬臂梁 `TaperedBeamX`、通孔布尔减法），内置四大工程零件参数化模型（CNC 伺服电机悬臂支架、L 型承重角码、7 翅片铝合金散热器、四轴碳纤维无人机机臂）。
+
+## v0.7.0 — 3D 自适应共形体网格生成器（HEX8 / TET4 / TET10）与 STL 全链路闭环
+- 新增 `src/mesher.rs`：
+  - 支持从任意水密 `.stl` / `.obj` / `bary.scene.v1` 表面网格或参数化 CSG/SDF 实体自动生成高质量 3D 体网格。
+  - 实现多线程体素采样、6 邻域 BFS 孤岛剥离（消除悬浮奇异碎片）、基于雅可比二分回退保护的精确 CAD 表面共形贴体投影（`surface_snap` + 平直外包围面保真）、雅可比安全 Laplacian 光滑，以及奇偶一致 5-四面体剖分 + TET10 曲面中点升阶。
+  - 实现 `volume_mesh_to_trimesh` 水密外表面提取与二进制 STL 导出；通过全部 4 大工程零件体网格零退化验证与「参数化 → STL 导出 → 重读 STL → TET10 体网格」闭环单测。

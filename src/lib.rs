@@ -5,6 +5,7 @@ pub mod json;
 pub mod material;
 pub mod math;
 pub mod mesh;
+pub mod mesher;
 pub mod parallel;
 pub mod sparse;
 pub mod structural;

@@ -1,0 +1,786 @@
+use std::collections::{HashMap, VecDeque};
+
+use crate::element::{HEX8_CORNERS, audit_mesh_quality, hex8_shape};
+use crate::error::{Result, VoigtError};
+use crate::geometry::{ParametricPart, SdfNode, TriMesh, TriMeshOracle};
+use crate::math::{GAUSS_2_PTS, Mat3, Vec3};
+use crate::mesh::{BBox, Element, ElementKind, VolumeMesh, hex_to_5_tets, orient_tet_positive};
+use crate::parallel::parallel_range_map;
+
+/// Volumetric mesher configuration.
+#[derive(Debug, Clone)]
+pub struct MesherConfig {
+    pub element_kind: ElementKind,
+    /// Target cell edge length [m]. If <= 0, auto-computed from bounding box.
+    pub cell_size: f64,
+    /// Enable conformal surface snapping onto exact CAD/STL boundary.
+    pub surface_snap: bool,
+    /// Number of Jacobian-guarded smoothing passes (0..5).
+    pub smooth_iters: usize,
+    /// Minimum allowed scaled Jacobian during snapping/smoothing.
+    pub min_scaled_jacobian: f64,
+    /// Keep only the largest connected voxel component (prevents floating singular islands).
+    pub prune_islands: bool,
+}
+
+impl Default for MesherConfig {
+    fn default() -> Self {
+        Self {
+            element_kind: ElementKind::Hex8,
+            cell_size: 0.0,
+            surface_snap: true,
+            smooth_iters: 2,
+            min_scaled_jacobian: 0.25,
+            prune_islands: true,
+        }
+    }
+}
+
+/// Abstract volumetric geometry oracle supporting both analytic SDF solids and arbitrary STL/OBJ meshes.
+pub trait SolidOracle: Sync {
+    fn bbox(&self) -> BBox;
+    fn contains(&self, p: Vec3) -> bool;
+    fn project_surface(&self, p: Vec3, max_step: f64) -> Vec3;
+    /// Signed distance estimate (<= 0 inside) for sub-cell boundary awareness.
+    fn signed_distance(&self, p: Vec3) -> f64;
+}
+
+pub struct SdfOracle<'a> {
+    pub sdf: &'a SdfNode,
+    pub bounds: BBox,
+}
+
+impl<'a> SolidOracle for SdfOracle<'a> {
+    fn bbox(&self) -> BBox {
+        self.bounds
+    }
+
+    fn contains(&self, p: Vec3) -> bool {
+        self.sdf.eval(p) <= 1e-9
+    }
+
+    fn project_surface(&self, p: Vec3, max_step: f64) -> Vec3 {
+        let eps = (max_step * 0.01).max(1e-7);
+        self.sdf.project_to_surface(p, eps, max_step)
+    }
+
+    fn signed_distance(&self, p: Vec3) -> f64 {
+        self.sdf.eval(p)
+    }
+}
+
+pub struct MeshSurfaceOracle<'a> {
+    oracle: TriMeshOracle<'a>,
+    bounds: BBox,
+}
+
+impl<'a> MeshSurfaceOracle<'a> {
+    pub fn new(tri_mesh: &'a TriMesh) -> Self {
+        Self {
+            bounds: tri_mesh.bbox(),
+            oracle: TriMeshOracle::build(tri_mesh),
+        }
+    }
+}
+
+impl<'a> SolidOracle for MeshSurfaceOracle<'a> {
+    fn bbox(&self) -> BBox {
+        self.bounds
+    }
+
+    fn contains(&self, p: Vec3) -> bool {
+        self.oracle.contains(p)
+    }
+
+    fn project_surface(&self, p: Vec3, max_step: f64) -> Vec3 {
+        let (q, dist) = self.oracle.closest_point(p);
+        if dist <= max_step {
+            q
+        } else {
+            p + (q - p).normalized() * max_step
+        }
+    }
+
+    fn signed_distance(&self, p: Vec3) -> f64 {
+        let (_, dist) = self.oracle.closest_point(p);
+        if self.oracle.contains(p) { -dist } else { dist }
+    }
+}
+
+/// Generate a high-quality conformal 3D volumetric mesh from a `ParametricPart`.
+pub fn mesh_parametric_part(part: &ParametricPart, cfg: &MesherConfig) -> Result<VolumeMesh> {
+    let oracle = SdfOracle {
+        sdf: &part.sdf,
+        bounds: part.bbox,
+    };
+    mesh_solid(&oracle, cfg)
+}
+
+/// Generate a high-quality conformal 3D volumetric mesh from a watertight `TriMesh` (STL/OBJ/bary).
+pub fn mesh_trimesh(tri_mesh: &TriMesh, cfg: &MesherConfig) -> Result<VolumeMesh> {
+    if tri_mesh.triangles.is_empty() {
+        return Err(VoigtError::Mesh("Cannot mesh empty surface TriMesh".into()));
+    }
+    let oracle = MeshSurfaceOracle::new(tri_mesh);
+    mesh_solid(&oracle, cfg)
+}
+
+/// Core 3D Conformal Voxel-Hex / Parity-Tet4 / Curved-Tet10 Volume Mesher.
+pub fn mesh_solid<O: SolidOracle>(oracle: &O, cfg: &MesherConfig) -> Result<VolumeMesh> {
+    let bb = oracle.bbox();
+    let size = bb.size();
+    let max_dim = size.x.max(size.y).max(size.z);
+    if max_dim <= 1e-12 || !max_dim.is_finite() {
+        return Err(VoigtError::Mesh(
+            "Solid has degenerate zero-size bounding box".into(),
+        ));
+    }
+
+    let h = if cfg.cell_size > 0.0 {
+        cfg.cell_size
+    } else {
+        max_dim / 24.0
+    };
+    if !h.is_finite() || h <= 0.0 {
+        return Err(VoigtError::InvalidInput("Mesher cell_size must be positive".into()));
+    }
+
+    // Snap grid resolution cleanly onto exact bounding box so flat outer faces align perfectly!
+    let nx = ((size.x / h).round() as usize).max(1);
+    let ny = ((size.y / h).round() as usize).max(1);
+    let nz = ((size.z / h).round() as usize).max(1);
+
+    let dx = size.x / nx as f64;
+    let dy = size.y / ny as f64;
+    let dz = size.z / nz as f64;
+    let min_h = dx.min(dy).min(dz);
+
+    // Parallel voxel occupancy sampling (center + slight negative SDF tolerance to preserve thin walls)
+    let slice_active: Vec<Vec<(usize, usize, usize)>> = parallel_range_map(nz, 2, |kz_lo, kz_hi| {
+        let mut cells = Vec::new();
+        for kz in kz_lo..kz_hi {
+            let cz = bb.min.z + (kz as f64 + 0.5) * dz;
+            for ky in 0..ny {
+                let cy = bb.min.y + (ky as f64 + 0.5) * dy;
+                for kx in 0..nx {
+                    let cx = bb.min.x + (kx as f64 + 0.5) * dx;
+                    let p = Vec3::new(cx, cy, cz);
+                    if oracle.contains(p) {
+                        cells.push((kx, ky, kz));
+                    }
+                }
+            }
+        }
+        cells
+    });
+
+    let mut grid = vec![false; nx * ny * nz];
+    let gidx = |x: usize, y: usize, z: usize| -> usize { z * ny * nx + y * nx + x };
+    let mut active_count = 0usize;
+    for part in slice_active {
+        for (x, y, z) in part {
+            grid[gidx(x, y, z)] = true;
+            active_count += 1;
+        }
+    }
+
+    if active_count == 0 {
+        return Err(VoigtError::Mesh(
+            "No solid interior voxels found — decrease cell_size or verify geometry is watertight"
+                .into(),
+        ));
+    }
+
+    // Prune disconnected floating islands via 6-neighbor BFS
+    if cfg.prune_islands {
+        let mut comp_id = vec![0usize; nx * ny * nz];
+        let mut cur_comp = 0usize;
+        let mut best_comp = 0usize;
+        let mut best_size = 0usize;
+        let mut queue = VecDeque::new();
+
+        for z in 0..nz {
+            for y in 0..ny {
+                for x in 0..nx {
+                    let id = gidx(x, y, z);
+                    if !grid[id] || comp_id[id] != 0 {
+                        continue;
+                    }
+                    cur_comp += 1;
+                    comp_id[id] = cur_comp;
+                    queue.push_back((x, y, z));
+                    let mut cnt = 0usize;
+                    while let Some((cx, cy, cz)) = queue.pop_front() {
+                        cnt += 1;
+                        let dirs: [(isize, isize, isize); 6] = [
+                            (-1, 0, 0),
+                            (1, 0, 0),
+                            (0, -1, 0),
+                            (0, 1, 0),
+                            (0, 0, -1),
+                            (0, 0, 1),
+                        ];
+                        for (ox, oy, oz) in dirs {
+                            let nx_i = cx as isize + ox;
+                            let ny_i = cy as isize + oy;
+                            let nz_i = cz as isize + oz;
+                            if nx_i >= 0
+                                && nx_i < nx as isize
+                                && ny_i >= 0
+                                && ny_i < ny as isize
+                                && nz_i >= 0
+                                && nz_i < nz as isize
+                            {
+                                let nid = gidx(nx_i as usize, ny_i as usize, nz_i as usize);
+                                if grid[nid] && comp_id[nid] == 0 {
+                                    comp_id[nid] = cur_comp;
+                                    queue.push_back((nx_i as usize, ny_i as usize, nz_i as usize));
+                                }
+                            }
+                        }
+                    }
+                    if cnt > best_size {
+                        best_size = cnt;
+                        best_comp = cur_comp;
+                    }
+                }
+            }
+        }
+        for i in 0..grid.len() {
+            if comp_id[i] != best_comp {
+                grid[i] = false;
+            }
+        }
+    }
+
+    // Materialize active nodes & HEX8 elements
+    let mut node_map: HashMap<(usize, usize, usize), usize> = HashMap::new();
+    let mut nodes: Vec<Vec3> = Vec::new();
+    let mut hex_elems: Vec<[usize; 8]> = Vec::new();
+    let mut hex_coords: Vec<(usize, usize, usize)> = Vec::new();
+
+    let mut get_node = |ix: usize, iy: usize, iz: usize| -> usize {
+        if let Some(&id) = node_map.get(&(ix, iy, iz)) {
+            id
+        } else {
+            let id = nodes.len();
+            nodes.push(Vec3::new(
+                bb.min.x + ix as f64 * dx,
+                bb.min.y + iy as f64 * dy,
+                bb.min.z + iz as f64 * dz,
+            ));
+            node_map.insert((ix, iy, iz), id);
+            id
+        }
+    };
+
+    for z in 0..nz {
+        for y in 0..ny {
+            for x in 0..nx {
+                if !grid[gidx(x, y, z)] {
+                    continue;
+                }
+                let c = [
+                    get_node(x, y, z),
+                    get_node(x + 1, y, z),
+                    get_node(x + 1, y + 1, z),
+                    get_node(x, y + 1, z),
+                    get_node(x, y, z + 1),
+                    get_node(x + 1, y, z + 1),
+                    get_node(x + 1, y + 1, z + 1),
+                    get_node(x, y + 1, z + 1),
+                ];
+                hex_elems.push(c);
+                hex_coords.push((x, y, z));
+            }
+        }
+    }
+
+    let mut hex_mesh = VolumeMesh::new(
+        nodes,
+        hex_elems.iter().map(|&c| Element::Hex8(c)).collect(),
+    );
+
+    // Conformal boundary snapping & Jacobian-safe smoothing (preserves exact bbox planar faces!)
+    if cfg.surface_snap || cfg.smooth_iters > 0 {
+        snap_and_smooth_hex_mesh(
+            &mut hex_mesh,
+            &hex_elems,
+            oracle,
+            bb,
+            min_h,
+            cfg.surface_snap,
+            cfg.smooth_iters,
+            cfg.min_scaled_jacobian,
+        );
+    }
+
+    // Convert to requested element kind
+    let final_mesh = match cfg.element_kind {
+        ElementKind::Hex8 => hex_mesh,
+        ElementKind::Tet4 => {
+            let mut tets = Vec::with_capacity(hex_elems.len() * 5);
+            for (&c, &(x, y, z)) in hex_elems.iter().zip(hex_coords.iter()) {
+                let parity = (x + y + z) % 2 == 0;
+                for t in hex_to_5_tets(c, parity) {
+                    tets.push(Element::Tet4(orient_tet_positive(&hex_mesh.nodes, t)));
+                }
+            }
+            VolumeMesh::new(hex_mesh.nodes, tets)
+        }
+        ElementKind::Tet10 => {
+            let mut tets = Vec::with_capacity(hex_elems.len() * 5);
+            for (&c, &(x, y, z)) in hex_elems.iter().zip(hex_coords.iter()) {
+                let parity = (x + y + z) % 2 == 0;
+                for t in hex_to_5_tets(c, parity) {
+                    tets.push(Element::Tet4(orient_tet_positive(&hex_mesh.nodes, t)));
+                }
+            }
+            let tet4_mesh = VolumeMesh::new(hex_mesh.nodes, tets);
+            let mut tet10 = tet4_mesh.elevate_tet4_to_tet10::<fn(Vec3) -> Vec3>(None)?;
+            if cfg.surface_snap {
+                snap_tet10_midedges_guarded(&mut tet10, &tet4_mesh, oracle, min_h * 0.20);
+            }
+            tet10
+        }
+    };
+
+    let q = audit_mesh_quality(&final_mesh);
+    if q.degenerate_elements > 0 {
+        return Err(VoigtError::Mesh(format!(
+            "Generated mesh has {} degenerate/inverted elements (min_jac={:.3e})",
+            q.degenerate_elements, q.min_jacobian
+        )));
+    }
+    Ok(final_mesh)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn snap_and_smooth_hex_mesh<O: SolidOracle>(
+    mesh: &mut VolumeMesh,
+    hex_elems: &[[usize; 8]],
+    oracle: &O,
+    bb: BBox,
+    min_h: f64,
+    surface_snap: bool,
+    smooth_iters: usize,
+    min_sj: f64,
+) {
+    let n_nodes = mesh.nodes.len();
+    let mut is_boundary = vec![false; n_nodes];
+    for f in &mesh.surface_faces {
+        for &ni in &f.nodes {
+            is_boundary[ni] = true;
+        }
+    }
+
+    // Build node -> incident elements and node -> neighbor nodes adjacency
+    let mut node_elems: Vec<Vec<usize>> = vec![Vec::new(); n_nodes];
+    let mut node_nbrs: Vec<Vec<usize>> = vec![Vec::new(); n_nodes];
+    let hex_edges: [(usize, usize); 12] = [
+        (0, 1), (1, 2), (2, 3), (3, 0),
+        (4, 5), (5, 6), (6, 7), (7, 4),
+        (0, 4), (1, 5), (2, 6), (3, 7),
+    ];
+    for (ei, c) in hex_elems.iter().enumerate() {
+        for &ni in c {
+            node_elems[ni].push(ei);
+        }
+        for &(a, b) in &hex_edges {
+            let u = c[a];
+            let v = c[b];
+            if !node_nbrs[u].contains(&v) {
+                node_nbrs[u].push(v);
+            }
+            if !node_nbrs[v].contains(&u) {
+                node_nbrs[v].push(u);
+            }
+        }
+    }
+
+    // Helper: check if candidate position for node `ni` keeps all incident hexes healthy
+    let check_node_move = |nodes: &[Vec3], ni: usize, cand: Vec3| -> bool {
+        for &ei in &node_elems[ni] {
+            let c = hex_elems[ei];
+            let p: [Vec3; 8] = std::array::from_fn(|k| if c[k] == ni { cand } else { nodes[c[k]] });
+            if hex8_min_scaled_jacobian(&p) < min_sj {
+                return false;
+            }
+        }
+        true
+    };
+
+    // Pin nodes lying flush on outer bounding-box planes along their plane coordinate so flat mounting faces stay razor-flat!
+    let plane_tol = min_h * 0.02;
+    let clamp_to_bbox_planes = |orig: Vec3, mut target: Vec3| -> Vec3 {
+        if (orig.x - bb.min.x).abs() < plane_tol {
+            target.x = bb.min.x;
+        } else if (orig.x - bb.max.x).abs() < plane_tol {
+            target.x = bb.max.x;
+        }
+        if (orig.y - bb.min.y).abs() < plane_tol {
+            target.y = bb.min.y;
+        } else if (orig.y - bb.max.y).abs() < plane_tol {
+            target.y = bb.max.y;
+        }
+        if (orig.z - bb.min.z).abs() < plane_tol {
+            target.z = bb.min.z;
+        } else if (orig.z - bb.max.z).abs() < plane_tol {
+            target.z = bb.max.z;
+        }
+        target
+    };
+
+    // Step 1: Conformal surface snapping with binary backtracking for guaranteed positive Jacobian
+    if surface_snap {
+        let max_step = min_h * 0.42;
+        for (ni, &bnd) in is_boundary.iter().enumerate() {
+            if !bnd {
+                continue;
+            }
+            let orig = mesh.nodes[ni];
+            let d = oracle.signed_distance(orig);
+            if d.abs() < min_h * 0.015 {
+                continue;
+            }
+            let proj = clamp_to_bbox_planes(orig, oracle.project_surface(orig, max_step));
+            let delta = proj - orig;
+            if delta.norm() < 1e-12 {
+                continue;
+            }
+            let mut alpha = 1.0;
+            for _ in 0..5 {
+                let cand = orig + delta * alpha;
+                if check_node_move(&mesh.nodes, ni, cand) {
+                    mesh.nodes[ni] = cand;
+                    break;
+                }
+                alpha *= 0.5;
+            }
+        }
+    }
+
+    // Step 2: Jacobian-guarded Laplacian smoothing (interior + re-projected boundary)
+    let max_step = min_h * 0.30;
+    for _ in 0..smooth_iters {
+        let snapshot = mesh.nodes.clone();
+        for ni in 0..n_nodes {
+            let nbrs = &node_nbrs[ni];
+            if nbrs.is_empty() {
+                continue;
+            }
+            let orig = snapshot[ni];
+            let mut avg = Vec3::ZERO;
+            let mut cnt = 0.0;
+            if is_boundary[ni] {
+                // Smooth boundary node only toward neighboring boundary nodes, then re-project onto CAD surface
+                for &nb in nbrs {
+                    if is_boundary[nb] {
+                        avg += snapshot[nb];
+                        cnt += 1.0;
+                    }
+                }
+                if cnt < 2.0 {
+                    continue;
+                }
+                let target = orig.lerp(avg * (1.0 / cnt), 0.35);
+                let snapped = if surface_snap {
+                    clamp_to_bbox_planes(orig, oracle.project_surface(target, max_step))
+                } else {
+                    clamp_to_bbox_planes(orig, target)
+                };
+                if check_node_move(&mesh.nodes, ni, snapped) {
+                    mesh.nodes[ni] = snapped;
+                }
+            } else {
+                for &nb in nbrs {
+                    avg += snapshot[nb];
+                    cnt += 1.0;
+                }
+                let cand = orig.lerp(avg * (1.0 / cnt), 0.5);
+                if check_node_move(&mesh.nodes, ni, cand) {
+                    mesh.nodes[ni] = cand;
+                }
+            }
+        }
+    }
+
+    // Recompute exact surface normals/areas/centroids after snapping & smoothing
+    mesh.rebuild_surface_faces();
+}
+
+fn snap_tet10_midedges_guarded<O: SolidOracle>(
+    tet10: &mut VolumeMesh,
+    tet4: &VolumeMesh,
+    oracle: &O,
+    snap_limit: f64,
+) {
+    let n_corner = tet4.num_nodes();
+    let n_total = tet10.num_nodes();
+    if n_total <= n_corner {
+        return;
+    }
+
+    // Find boundary edges from tet4 surface faces
+    let mut boundary_edges: HashMap<(usize, usize), bool> = HashMap::new();
+    for f in &tet4.surface_faces {
+        for i in 0..3 {
+            let a = f.nodes[i];
+            let b = f.nodes[(i + 1) % 3];
+            boundary_edges.insert(if a < b { (a, b) } else { (b, a) }, true);
+        }
+    }
+
+    let mut is_boundary_mid = vec![false; n_total];
+    let mut node_elems: Vec<Vec<usize>> = vec![Vec::new(); n_total];
+    let local_edges = [(0, 1, 4), (1, 2, 5), (2, 0, 6), (0, 3, 7), (1, 3, 8), (2, 3, 9)];
+    for (ei, elem) in tet10.elements.iter().enumerate() {
+        if let Element::Tet10(n) = *elem {
+            for &(ea, eb, mid_slot) in &local_edges {
+                let mid_id = n[mid_slot];
+                node_elems[mid_id].push(ei);
+                let key = if n[ea] < n[eb] {
+                    (n[ea], n[eb])
+                } else {
+                    (n[eb], n[ea])
+                };
+                if boundary_edges.contains_key(&key) {
+                    is_boundary_mid[mid_id] = true;
+                }
+            }
+        }
+    }
+
+    let q4 = crate::math::tet_gauss_4();
+    let tet10_min_det = |nodes: &[Vec3], n: [usize; 10], replace_id: usize, cand: Vec3| -> f64 {
+        let p: [Vec3; 10] = std::array::from_fn(|k| {
+            if n[k] == replace_id {
+                cand
+            } else {
+                nodes[n[k]]
+            }
+        });
+        let mut min_d = f64::INFINITY;
+        for (gp, _) in q4 {
+            let (_, dn) = crate::element::tet10_shape(gp[0], gp[1], gp[2]);
+            let mut j = [[0.0; 3]; 3];
+            for (pt, d) in p.iter().zip(dn.iter()) {
+                j[0][0] += d[0] * pt.x;
+                j[0][1] += d[0] * pt.y;
+                j[0][2] += d[0] * pt.z;
+                j[1][0] += d[1] * pt.x;
+                j[1][1] += d[1] * pt.y;
+                j[1][2] += d[1] * pt.z;
+                j[2][0] += d[2] * pt.x;
+                j[2][1] += d[2] * pt.y;
+                j[2][2] += d[2] * pt.z;
+            }
+            min_d = min_d.min(Mat3(j).det());
+        }
+        min_d
+    };
+
+    for mid_id in n_corner..n_total {
+        if !is_boundary_mid[mid_id] {
+            continue;
+        }
+        let orig = tet10.nodes[mid_id];
+        let d = oracle.signed_distance(orig).abs();
+        if d < snap_limit * 0.05 || d > snap_limit * 1.5 {
+            continue;
+        }
+        let target = oracle.project_surface(orig, snap_limit);
+        let delta = target - orig;
+        if delta.norm() < 1e-12 {
+            continue;
+        }
+        // Baseline min Jacobian across incident TET10 elements
+        let mut orig_min_det = f64::INFINITY;
+        for &ei in &node_elems[mid_id] {
+            if let Element::Tet10(n) = tet10.elements[ei] {
+                orig_min_det = orig_min_det.min(tet10_min_det(&tet10.nodes, n, mid_id, orig));
+            }
+        }
+        let thresh = (orig_min_det * 0.35).max(1e-20);
+        let mut alpha = 1.0;
+        for _ in 0..5 {
+            let cand = orig + delta * alpha;
+            let mut ok = true;
+            for &ei in &node_elems[mid_id] {
+                if let Element::Tet10(n) = tet10.elements[ei] {
+                    if tet10_min_det(&tet10.nodes, n, mid_id, cand) < thresh {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok {
+                tet10.nodes[mid_id] = cand;
+                break;
+            }
+            alpha *= 0.5;
+        }
+    }
+}
+
+fn hex8_min_scaled_jacobian(p: &[Vec3; 8]) -> f64 {
+    let mut min_sj = 1.0_f64;
+    for &xi in &GAUSS_2_PTS {
+        for &eta in &GAUSS_2_PTS {
+            for &zeta in &GAUSS_2_PTS {
+                let (_, dn) = hex8_shape(xi, eta, zeta);
+                let mut j = [[0.0; 3]; 3];
+                for (pt, d) in p.iter().zip(dn.iter()) {
+                    j[0][0] += d[0] * pt.x;
+                    j[0][1] += d[0] * pt.y;
+                    j[0][2] += d[0] * pt.z;
+                    j[1][0] += d[1] * pt.x;
+                    j[1][1] += d[1] * pt.y;
+                    j[1][2] += d[1] * pt.z;
+                    j[2][0] += d[2] * pt.x;
+                    j[2][1] += d[2] * pt.y;
+                    j[2][2] += d[2] * pt.z;
+                }
+                let det = Mat3(j).det();
+                if det <= 0.0 || !det.is_finite() {
+                    return -1.0;
+                }
+                let r0 = Vec3::from_array(j[0]).norm();
+                let r1 = Vec3::from_array(j[1]).norm();
+                let r2 = Vec3::from_array(j[2]).norm();
+                let denom = (r0 * r1 * r2).max(1e-30);
+                min_sj = min_sj.min((det / denom).clamp(-1.0, 1.0));
+            }
+        }
+    }
+    // Also check all 8 corners to prevent corner inversion
+    for &[xi, eta, zeta] in &HEX8_CORNERS {
+        let (_, dn) = hex8_shape(xi, eta, zeta);
+        let mut j = [[0.0; 3]; 3];
+        for (pt, d) in p.iter().zip(dn.iter()) {
+            j[0][0] += d[0] * pt.x;
+            j[0][1] += d[0] * pt.y;
+            j[0][2] += d[0] * pt.z;
+            j[1][0] += d[1] * pt.x;
+            j[1][1] += d[1] * pt.y;
+            j[1][2] += d[1] * pt.z;
+            j[2][0] += d[2] * pt.x;
+            j[2][1] += d[2] * pt.y;
+            j[2][2] += d[2] * pt.z;
+        }
+        if Mat3(j).det() <= 0.0 {
+            return -1.0;
+        }
+    }
+    min_sj
+}
+
+/// Extract the exterior surface of a `VolumeMesh` as a watertight `TriMesh` (for STL export).
+pub fn volume_mesh_to_trimesh(mesh: &VolumeMesh, displacement_scale: Option<(&[Vec3], f64)>) -> TriMesh {
+    let mut node_remap: HashMap<usize, usize> = HashMap::new();
+    let mut vertices = Vec::new();
+    let mut triangles = Vec::new();
+
+    let mut get_v = |ni: usize| -> usize {
+        if let Some(&id) = node_remap.get(&ni) {
+            id
+        } else {
+            let mut p = mesh.nodes[ni];
+            if let Some((disp, scale)) = displacement_scale {
+                p += disp[ni] * scale;
+            }
+            let id = vertices.len();
+            vertices.push(p);
+            node_remap.insert(ni, id);
+            id
+        }
+    };
+
+    for f in &mesh.surface_faces {
+        if f.nodes.len() == 3 {
+            let a = get_v(f.nodes[0]);
+            let b = get_v(f.nodes[1]);
+            let c = get_v(f.nodes[2]);
+            triangles.push([a, b, c]);
+        } else if f.nodes.len() == 4 {
+            let a = get_v(f.nodes[0]);
+            let b = get_v(f.nodes[1]);
+            let c = get_v(f.nodes[2]);
+            let d = get_v(f.nodes[3]);
+            triangles.push([a, b, c]);
+            triangles.push([a, c, d]);
+        }
+    }
+    TriMesh {
+        vertices,
+        triangles,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::geometry::{
+        part_cnc_servo_bracket, part_drone_arm, part_finned_heatsink, part_l_bracket,
+    };
+
+    #[test]
+    fn test_mesh_all_four_parametric_parts_zero_degenerates() {
+        let cases = [
+            (part_cnc_servo_bracket(), 0.005, ElementKind::Hex8),
+            (part_l_bracket(), 0.006, ElementKind::Hex8),
+            (part_finned_heatsink(), 0.004, ElementKind::Hex8),
+            (part_drone_arm(), 0.005, ElementKind::Hex8),
+        ];
+        for (part, h, kind) in cases {
+            let cfg = MesherConfig {
+                element_kind: kind,
+                cell_size: h,
+                ..Default::default()
+            };
+            let mesh = mesh_parametric_part(&part, &cfg).expect(&part.name);
+            let q = audit_mesh_quality(&mesh);
+            assert!(q.num_elements > 50, "{} too few elements", part.name);
+            assert_eq!(q.degenerate_elements, 0, "{} had degenerate elements", part.name);
+            assert!(
+                q.min_scaled_jacobian >= 0.20,
+                "{} min_scaled_jac too low: {}",
+                part.name,
+                q.min_scaled_jacobian
+            );
+        }
+    }
+
+    #[test]
+    fn test_mesh_from_stl_roundtrip_and_tet10() {
+        // Export CNC servo bracket to binary STL, re-import STL, then volume-mesh into TET10!
+        let part = part_cnc_servo_bracket();
+        let hex = mesh_parametric_part(
+            &part,
+            &MesherConfig {
+                cell_size: 0.008,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let stl_tri = volume_mesh_to_trimesh(&hex, None);
+        assert!(stl_tri.audit().is_watertight);
+        let stl_bytes = stl_tri.to_binary_stl_bytes();
+        let loaded_stl = TriMesh::from_stl_bytes(&stl_bytes).unwrap();
+
+        let tet10 = mesh_trimesh(
+            &loaded_stl,
+            &MesherConfig {
+                element_kind: ElementKind::Tet10,
+                cell_size: 0.010,
+                surface_snap: true,
+                smooth_iters: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let q = audit_mesh_quality(&tet10);
+        assert_eq!(q.degenerate_elements, 0);
+        assert!(q.num_elements > 100);
+    }
+}
