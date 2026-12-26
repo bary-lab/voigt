@@ -1,0 +1,11 @@
+// Showcase 3: 7-Fin Extruded Aluminum 6061-T6 CPU/MOSFET Heatsink
+// Steady-state conduction + forced convection (Robin BC) + coupled thermo-elastic stress
+model "finned_heatsink_thermal" {
+  geometry: part("finned_heatsink")
+  mesh: hex8(size=3.0mm, snap=false)
+  material: Al6061_T6
+  heat_power(face="bottom", power=85W)
+  convection(face="fins", h=65W/m2K, ambient=25C)
+  fix(face="bottom")
+  solve: thermo_elastic(ref_temp=25C, safety_factor=2.0)
+}
