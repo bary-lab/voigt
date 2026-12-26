@@ -1,7 +1,9 @@
+pub mod element;
 pub mod error;
 pub mod json;
 pub mod material;
 pub mod math;
+pub mod mesh;
 pub mod parallel;
 pub mod sparse;
 

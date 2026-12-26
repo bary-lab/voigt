@@ -17,3 +17,10 @@
 - 新增 `src/sparse.rs`：
   - 支持 `CsrMatrix` / `CscMatrix` 双向格式与多线程分桶排序 `TripletBuilder::build_csr`、多线程并行 SpMV、对称 Dirichlet 边界条件消去、图连通分量与刚体欠约束奇异检测。
   - 实现 3 种预条件器与求解器：标量 Jacobi、3×3 节点分块 Block-Jacobi、带自动 Manteuffel 对角位移稳定化的不完全 Cholesky `IC(0)`、以及带 Reverse Cuthill-McKee (RCM) 带宽最小化重排的直接天际线 `SkylineLdlt` 求解器。
+
+## v0.4.0 — 3D 实体有限元单元内核（TET4 / TET10 / HEX8 C3D8I）与网格质量审计
+- 新增 `src/mesh.rs`：`VolumeMesh`、自动外表面边界拓扑提取、保持共享对角面严格协调的奇偶交替 5-四面体剖分、TET4 → TET10 二阶中点升阶（支持曲面投影）、以及带径向加密的圆孔平板贴体 O-grid 网格生成器。
+- 新增 `src/element.rs`：
+  - **TET4**（精确解析常数应变矩阵）、**TET10**（4点精确刚度积分 + 11点一致质量 + HRZ 正定集中质量）、**HEX8**（实现 **Wilson-Taylor-Beresford C3D8I 非协调模态**，单元级静态凝聚 9 个内部气泡自由度，彻底消除弯曲剪切锁死并严格通过 3D 斑块测试）。
+  - 完整实现热传导矩阵 $K_{th}$、热容矩阵 $C_{th}$、热膨胀等效载荷 $f_{th}$、屈曲几何刚度矩阵 $K_G$、以及含非协调模态内部位移恢复与 $\sqrt{3}$ 超收敛高斯点外推的节点应力恢复。
+  - 实现 `audit_mesh_quality` 雅可比行列式、缩放雅可比、纵横比与退化/反转单元严格校验。
