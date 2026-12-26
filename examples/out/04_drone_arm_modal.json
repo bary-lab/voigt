@@ -6,31 +6,31 @@
   "modes": [
     {
       "dominant_axis": "Y-Bending",
-      "frequency_hz": 172.1571,
+      "frequency_hz": 169.6971,
       "mode": 1,
-      "participation_xyz": [0, 0.5756, 0]
+      "participation_xyz": [0, 0.5743, 0]
     },
     {
       "dominant_axis": "Z-Bending",
-      "frequency_hz": 401.7245,
+      "frequency_hz": 399.7956,
       "mode": 2,
-      "participation_xyz": [0, 0, 0.593]
+      "participation_xyz": [0, 0, 0.5922]
     },
     {
       "dominant_axis": "Y-Bending",
-      "frequency_hz": 1592.0593,
+      "frequency_hz": 1573.6226,
       "mode": 3,
-      "participation_xyz": [0, 0.1295, 0]
+      "participation_xyz": [0, 0.1281, 0]
     },
     {
-      "dominant_axis": "Y-Bending",
-      "frequency_hz": 1806.6329,
+      "dominant_axis": "Torsion",
+      "frequency_hz": 1788.7967,
       "mode": 4,
       "participation_xyz": [0, 0, 0]
     }
   ],
   "nodes": 2390,
   "schema": "voigt.report.v1",
-  "solve_time_ms": 805.1116,
-  "total_mass_kg": 0.150912
+  "solve_time_ms": 755.0284,
+  "total_mass_kg": 0.150149
 }

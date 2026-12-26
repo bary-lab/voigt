@@ -546,7 +546,7 @@ pub fn render_mesh_contour(
         for (a, b) in orig_edges {
             let p0 = cam.project(mesh.nodes[a]);
             let p1 = cam.project(mesh.nodes[b]);
-            canvas.draw_line_aa(p0[0], p0[1], p1[0], p1[1], 1.15, [148, 163, 184], 0.34);
+            canvas.draw_line_aa(p0[0], p0[1], p1[0], p1[1], 1.25, [176, 198, 226], 0.48);
         }
     }
 

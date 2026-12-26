@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use crate::error::Result;
-use crate::font::{draw_text, draw_text_centered, draw_text_right};
+use crate::font::{draw_text, draw_text_centered, draw_text_right, measure_text_width};
 use crate::material::Material;
 use crate::math::Vec3;
 use crate::mesh::VolumeMesh;
@@ -61,8 +61,9 @@ fn draw_header(
     draw_text(canvas, title, 154.0, 17.0, 18.0, 2.0, TEXT_PRIMARY);
     draw_text(canvas, subtitle, 154.0, 45.0, 12.0, 1.35, TEXT_MUTED);
 
-    // Right status pill
-    let bw = 240usize;
+    // Right status pill (dynamically sized for generous typography breathing room)
+    let text_w = measure_text_width(badge_text, 14.0);
+    let bw = ((text_w + 40.0).ceil() as usize).clamp(220, 400);
     let bx = canvas.width - bw - 24;
     canvas.fill_rect(bx, 18, bw, 38, badge_color);
     draw_text_centered(
@@ -188,7 +189,9 @@ fn draw_hotspot_callout(
     accent: [u8; 3],
 ) {
     // Place callout box in the quadrant away from the target so it never obscures the peak!
-    let box_w = 248.0;
+    let w1 = measure_text_width(line1, 12.0);
+    let w2 = measure_text_width(line2, 10.5);
+    let box_w = (w1.max(w2) + 26.0).max(220.0);
     let box_h = 48.0;
     let place_right = tx < (vp.x as f64 + vp.w as f64 * 0.58);
     let place_above = ty > (vp.y as f64 + vp.h as f64 * 0.36);

@@ -542,7 +542,27 @@ pub fn solve_modal(mesh: &VolumeMesh, problem: &ModalProblem) -> Result<ModalRes
             }
         }
         let tot_e = (sum_sq[0] + sum_sq[1] + sum_sq[2]).max(1e-30);
-        let dominant_axis = if sum_sq[0] / tot_e > 0.65 {
+        // Detect torsional twist around X/Y/Z axis via antisymmetric cross-section angular momentum
+        let bb = mesh.bbox();
+        let center = bb.center();
+        let mut twist_x = 0.0;
+        let mut bend_y_net = 0.0;
+        let mut abs_y_sum = 0.0;
+        let mut twist_denom = 0.0;
+        for (p, d) in mesh.nodes.iter().zip(disp.iter()) {
+            let dz = p.z - center.z;
+            let dy = p.y - center.y;
+            let r_yz = (dy * dy + dz * dz).sqrt();
+            twist_x += dz * d.y - dy * d.z;
+            twist_denom += r_yz * (d.y * d.y + d.z * d.z).sqrt();
+            bend_y_net += d.y;
+            abs_y_sum += d.y.abs();
+        }
+        let twist_ratio = twist_x.abs() / twist_denom.max(1e-30);
+        let y_antisym = bend_y_net.abs() / abs_y_sum.max(1e-30);
+        let dominant_axis = if twist_ratio > 0.45 && y_antisym < 0.25 {
+            "Torsion".to_string()
+        } else if sum_sq[0] / tot_e > 0.65 {
             "X-Bending/Axial".to_string()
         } else if sum_sq[1] / tot_e > 0.65 {
             "Y-Bending".to_string()

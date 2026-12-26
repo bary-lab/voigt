@@ -1,17 +1,17 @@
 {
   "analysis": "thermo_elastic",
-  "avg_temp_c": 59.7485,
-  "elements": 3780,
+  "avg_temp_c": 59.1207,
+  "elements": 12360,
   "heat_convected_w": 85,
   "heat_in_w": 85,
   "material": "Al6061_T6",
-  "max_temp_c": 63.1755,
-  "min_temp_c": 55.177,
+  "max_temp_c": 62.4588,
+  "min_temp_c": 55.6026,
   "model": "finned_heatsink_thermal",
-  "nodes": 6384,
+  "nodes": 18073,
   "schema": "voigt.report.v1",
-  "solve_time_ms": 69.9519,
-  "thermal_max_expansion_mm": 0.061205,
-  "thermal_stress_max_vm_mpa": 141.2832,
-  "thermal_stress_min_fos": 1.9535
+  "solve_time_ms": 235.161,
+  "thermal_max_expansion_mm": 0.058688,
+  "thermal_stress_max_vm_mpa": 147.7745,
+  "thermal_stress_min_fos": 1.8677
 }

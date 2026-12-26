@@ -300,7 +300,7 @@ pub fn execute_spec(spec: SimulationSpec, base_dir: Option<&Path>) -> Result<Exe
         element_kind: spec.element_kind,
         cell_size: spec.cell_size_m,
         surface_snap: spec.surface_snap,
-        smooth_iters: if spec.surface_snap { 2 } else { 0 },
+        smooth_iters: if spec.surface_snap { 4 } else { 0 },
         ..Default::default()
     };
 
