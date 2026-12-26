@@ -277,3 +277,143 @@ fn guard_unconstrained_rigid_body_singularity() {
         Err(VoigtError::SingularMatrix(_))
     ));
 }
+
+/// Golden Benchmark 4: 1D Steady-State Heat Conduction + Convection (Robin BC) & 2D Analytical Harmonic Plate.
+#[test]
+fn golden_thermal_1d_and_2d_exact() {
+    use voigt::thermal::{ThermalBC, ThermalProblem, solve_thermal_steady, solve_thermal_transient};
+
+    let mat = lookup_material("Al6061_T6").unwrap();
+
+    // 4a. 1D Conduction + Convection bar: x in [0, L], q'' at x=0, convection (h, T_inf) at x=L
+    let l = 0.20;
+    let q_flux = 5000.0; // W/m^2
+    let h_conv = 100.0; // W/(m^2*K)
+    let t_inf = 25.0; // deg C
+    let bar = VolumeMesh::structured_hex8_box(Vec3::ZERO, Vec3::new(l, 0.04, 0.04), 10, 2, 2);
+    let mut th1 = ThermalProblem::new(mat.clone());
+    let left_faces = bar.select_faces(|f| f.centroid.x.abs() < 1e-6);
+    let right_faces = bar.select_faces(|f| (f.centroid.x - l).abs() < 1e-6);
+    th1.bcs.push(ThermalBC::HeatFlux {
+        face_indices: left_faces,
+        flux_w_m2: q_flux,
+    });
+    th1.bcs.push(ThermalBC::Convection {
+        face_indices: right_faces,
+        h_w_m2k: h_conv,
+        ambient_c: t_inf,
+    });
+    let res1 = solve_thermal_steady(&bar, &th1).unwrap();
+    let exact_t_right = t_inf + q_flux / h_conv; // 75.0 C
+    let exact_t_left = exact_t_right + q_flux * l / mat.thermal_conductivity;
+    assert!(
+        (res1.min_temp_c - exact_t_right).abs() / exact_t_right < 1e-4,
+        "1D Robin T_right={} vs exact={}",
+        res1.min_temp_c,
+        exact_t_right
+    );
+    assert!(
+        (res1.max_temp_c - exact_t_left).abs() / exact_t_left < 1e-4,
+        "1D Robin T_left={} vs exact={}",
+        res1.max_temp_c,
+        exact_t_left
+    );
+    // Exact energy conservation: heat in == heat convected out
+    assert!(
+        (res1.total_heat_in_w - res1.total_heat_convected_w).abs() / res1.total_heat_in_w < 1e-4
+    );
+
+    // 4b. 2D Steady-State Harmonic Plate: [0,1]x[0,1], T=0 on x=0, x=1, y=0; T=100*sin(pi*x) on y=1
+    let plate = VolumeMesh::structured_hex8_box(Vec3::ZERO, Vec3::new(1.0, 1.0, 0.05), 16, 16, 1);
+    let mut th2 = ThermalProblem::new(mat.clone());
+    let zero_nodes = plate.select_nodes(|_, p| {
+        p.x.abs() < 1e-9 || (p.x - 1.0).abs() < 1e-9 || p.y.abs() < 1e-9
+    });
+    th2.bcs.push(ThermalBC::FixedTemp {
+        nodes: zero_nodes,
+        temp_c: 0.0,
+    });
+    for (i, p) in plate.nodes.iter().enumerate() {
+        if (p.y - 1.0).abs() < 1e-9 && p.x > 1e-9 && (1.0 - p.x) > 1e-9 {
+            th2.bcs.push(ThermalBC::FixedTemp {
+                nodes: vec![i],
+                temp_c: 100.0 * (std::f64::consts::PI * p.x).sin(),
+            });
+        }
+    }
+    let res2 = solve_thermal_steady(&plate, &th2).unwrap();
+    // Exact center temperature at (0.5, 0.5): 100 * sinh(pi/2) / sinh(pi)
+    let t_exact_mid = 100.0 * (std::f64::consts::FRAC_PI_2).sinh() / (std::f64::consts::PI).sinh();
+    let mid_nodes =
+        plate.select_nodes(|_, p| (p.x - 0.5).abs() < 1e-6 && (p.y - 0.5).abs() < 1e-6);
+    let t_num_mid: f64 = mid_nodes
+        .iter()
+        .map(|&ni| res2.temperatures_c[ni])
+        .sum::<f64>()
+        / mid_nodes.len() as f64;
+    let err_2d = (t_num_mid - t_exact_mid).abs() / t_exact_mid;
+    assert!(
+        err_2d < 0.01,
+        "2D thermal exact={t_exact_mid:.4} C vs FEM={t_num_mid:.4} C (err={:.2}%)",
+        err_2d * 100.0
+    );
+
+    // 4c. Transient cooling of low-Biot aluminum cube (lumped capacitance exact exponential)
+    let cube = VolumeMesh::structured_hex8_box(Vec3::ZERO, Vec3::new(0.02, 0.02, 0.02), 2, 2, 2);
+    let mut th_tr = ThermalProblem::new(mat.clone());
+    let all_faces: Vec<usize> = (0..cube.surface_faces.len()).collect();
+    let h_cool = 50.0; // Biot = h*L_c/k = 50*(0.02/6)/167 = 0.001 << 0.1!
+    th_tr.bcs.push(ThermalBC::Convection {
+        face_indices: all_faces,
+        h_w_m2k: h_cool,
+        ambient_c: 20.0,
+    });
+    let tr_res = solve_thermal_transient(&cube, &th_tr, 120.0, 2.0, 20, 0.5).unwrap();
+    let t_end = 40.0; // seconds
+    let vol = 0.02_f64.powi(3);
+    let area = 6.0 * 0.02_f64.powi(2);
+    let tau = mat.density * mat.specific_heat * vol / (h_cool * area);
+    let t_exact_end = 20.0 + (120.0 - 20.0) * (-t_end / tau).exp();
+    let err_tr = (tr_res.final_result.avg_temp_c - t_exact_end).abs() / t_exact_end;
+    assert!(
+        err_tr < 0.01,
+        "Transient thermal exact={t_exact_end:.3} C vs FEM={:.3} C (err={:.2}%)",
+        tr_res.final_result.avg_temp_c,
+        err_tr * 100.0
+    );
+}
+
+/// Golden Benchmark 5: Constrained Thermo-Elastic Expansion Exact Stress (sigma_xx = -E * alpha * dT).
+#[test]
+fn golden_thermo_elastic_constrained_bar_exact() {
+    let mat = lookup_material("Steel_304").unwrap();
+    let mesh = VolumeMesh::structured_hex8_box(Vec3::ZERO, Vec3::new(0.5, 0.05, 0.05), 5, 2, 2);
+    let dt = 100.0; // +100 K uniform heating
+    let mut prob = StaticProblem::new(mat.clone());
+    // Constrain X at BOTH ends (x=0 and x=0.5), leave Y & Z free to expand transversely (roller on y=0, z=0)
+    for (i, p) in mesh.nodes.iter().enumerate() {
+        if p.x.abs() < 1e-9 || (p.x - 0.5).abs() < 1e-9 {
+            prob.constraints.push(NodeConstraint::roller_x(i));
+        }
+        if p.y.abs() < 1e-9 {
+            prob.constraints.push(NodeConstraint::roller_y(i));
+        }
+        if p.z.abs() < 1e-9 {
+            prob.constraints.push(NodeConstraint::roller_z(i));
+        }
+    }
+    prob.loads.push(StructuralLoad::ThermalField {
+        nodal_temp_c: vec![20.0 + dt; mesh.num_nodes()],
+        ref_temp_c: 20.0,
+    });
+    let res = solve_static(&mesh, &prob).unwrap();
+    let expected_sxx = -mat.youngs_modulus * mat.thermal_expansion * dt;
+    let expected_vm = expected_sxx.abs();
+    let err_vm = (res.max_von_mises - expected_vm).abs() / expected_vm;
+    assert!(
+        err_vm < 1e-4,
+        "Thermo-elastic bar VM={:.3e} vs exact={:.3e} (err={err_vm:.3e})",
+        res.max_von_mises,
+        expected_vm
+    );
+}

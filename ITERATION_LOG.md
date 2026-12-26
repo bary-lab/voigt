@@ -48,3 +48,13 @@
 ## v0.8.0 — 多层代数多重网格（AMG）预条件器与大规模求解加速
 - 新增 `src/amg.rs`：面向 3D 弹性力学（3-DOF 节点块）与标量热传导（1-DOF）的多层聚合型代数多重网格 V-Cycle 预条件器（`AmgPreconditioner`），结合强连接贪心节点聚合、$O(\text{nnz})$ Galerkin 粗网格算子 $A_c = P^T A P$、对称前后 3×3 分块 Gauss-Seidel 光滑子与最粗层精确 `SkylineLdlt` 求解，严格保持对称正定性以稳定加速外层 PCG。
 - 接入 `structural.rs` 的 `LinearSolverChoice::PcgAmg` 与自动求解器路由（> 8,000 DOF 自动启用多级 AMG-PCG），并通过与 `IC(0)` 的精确对比单测（验证 AMG 迭代步显著少于 IC(0) 且位移精度一致）。
+
+## v0.9.0 — 稳态/瞬态热传导与热-力耦合求解器（含热学黄金解析解验证）
+- 新增 `src/thermal.rs`：
+  - 支持固定温度（Dirichlet）、表面热通量（Neumann）、总功率面分配、精确一致面积分对流散热（Robin 边界）、内热源。
+  - 实现稳态热传导、无条件稳定 $\theta$-法瞬态热传导（Backward Euler / Crank-Nicolson）与单向热-力耦合（将温度场自动注入 3D 结构静力学计算热膨胀变形与热应力）。
+- 扩展 `tests/analytical_benchmarks.rs`：
+  - 1D 传导+对流 Robin 边界解析解（误差 `< 1e-4`，能量守恒闭合）。
+  - 2D 调和稳态热传导分离变量精确解（中心点误差 `< 1%`）。
+  - 低 Biot 数瞬态对流冷却集总电容指数解析解（误差 `< 1%`）。
+  - 单向约束热膨胀热应力精确解 $\sigma_{xx} = -E \alpha \Delta T$（误差 `< 1e-4`）。
