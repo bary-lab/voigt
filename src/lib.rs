@@ -12,5 +12,6 @@ pub mod parallel;
 pub mod sparse;
 pub mod structural;
 pub mod thermal;
+pub mod topopt;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
