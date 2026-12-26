@@ -143,3 +143,7 @@
   - 双悬浮非连通体刚体奇异检测、单轴欠约束自由漂移机制检测。
   - 1 Teranewton（$10^{12}\,\text{N}$）极端超大载荷有限性与反力平衡校验、零载荷零迭代校验、近不可压缩材料（$\nu=0.495$）稳定求解、非法材料参数拦截。
   - 无边界热传导奇异拦截、负对流系数拦截、全固支零自由度模态拦截、非法 DSL 单位/锚点与畸形 MCP JSON-RPC 消息对抗测试。
+
+## v2.5.0 — 中英文双语文档、MCP 管道实测与全红线终版验收（第 25 个本地版本）
+- 新增中英文双语 `README.md` 与 `README.zh-CN.md`，完整呈现四大真实工程案例原图、10 项黄金解析解精度表、10k/50k/200k DOF 性能内存压测表、紧凑 DSL 示例与 Slim 5 工具 MCP 协议。
+- 全量终版验收：`RUSTFLAGS="-D warnings" cargo test`（39/39 全绿）、`cargo clippy --all-targets -- -D warnings` 全绿、`release-lite` 单文件体积 `719 KB`（严格 `<= 3.0 MB`）、`voigt mcp` 真实 stdio JSON-RPC 2.0 管道冒烟通过、`git remote -v` 确认零远程仓库 / 仅保留本地。
