@@ -1,0 +1,757 @@
+use std::time::Instant;
+
+use crate::amg::AmgPreconditioner;
+use crate::element::{element_geometric_stiffness, element_structural_mass};
+use crate::error::{Result, VoigtError};
+use crate::material::Material;
+use crate::math::{Vec3, dense_symmetric_eigen};
+use crate::mesh::VolumeMesh;
+use crate::parallel::parallel_range_map;
+use crate::sparse::{
+    CsrMatrix, Ic0Preconditioner, PcgConfig, SkylineLdlt, TripletBuilder, pcg_solve,
+};
+use crate::structural::{
+    NodeConstraint, StaticProblem, StructuralLoad, assemble_structural_stiffness, solve_static,
+};
+
+/// Optional lumped point mass attached to a node (e.g., drone brushless motor, sensor payload).
+#[derive(Debug, Clone, Copy)]
+pub struct PointMass {
+    pub node: usize,
+    pub mass_kg: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct ModalProblem {
+    pub material: Material,
+    pub constraints: Vec<NodeConstraint>,
+    pub point_masses: Vec<PointMass>,
+    pub num_modes: usize,
+    pub incompatible_modes: bool,
+    pub lumped_mass: bool,
+    pub tol: f64,
+    pub max_iters: usize,
+}
+
+impl ModalProblem {
+    pub fn new(material: Material, num_modes: usize) -> Self {
+        Self {
+            material,
+            constraints: Vec::new(),
+            point_masses: Vec::new(),
+            num_modes: num_modes.max(1),
+            incompatible_modes: true,
+            lumped_mass: false,
+            tol: 1e-6,
+            max_iters: 40,
+        }
+    }
+
+    pub fn fix_nodes(&mut self, nodes: &[usize]) {
+        for &n in nodes {
+            self.constraints.push(NodeConstraint::fixed_all(n));
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ModeShape {
+    pub mode_index: usize,
+    /// Natural frequency f [Hz].
+    pub frequency_hz: f64,
+    /// Circular frequency omega [rad/s].
+    pub omega_rad_s: f64,
+    /// Eigenvalue lambda = omega^2.
+    pub eigenvalue: f64,
+    /// Normalized nodal displacement mode shape (max magnitude = 1.0).
+    pub displacements: Vec<Vec3>,
+    /// Dominant motion axis ("X", "Y", "Z", or "Torsion/Coupled").
+    pub dominant_axis: String,
+    /// Modal effective mass participation ratios [rx, ry, rz] (fraction of total mass).
+    pub participation_ratios: [f64; 3],
+}
+
+#[derive(Debug, Clone)]
+pub struct ModalResult {
+    pub modes: Vec<ModeShape>,
+    pub total_mass_kg: f64,
+    pub assembly_time_ms: f64,
+    pub solve_time_ms: f64,
+    pub subspace_iters: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct BucklingMode {
+    pub mode_index: usize,
+    /// Critical load multiplier lambda_cr (buckling occurs at lambda_cr * applied_load).
+    pub load_factor: f64,
+    pub displacements: Vec<Vec3>,
+}
+
+#[derive(Debug, Clone)]
+pub struct BucklingResult {
+    pub modes: Vec<BucklingMode>,
+    pub solve_time_ms: f64,
+}
+
+/// Extract the reduced free-DOF submatrix A_ff from full CSR matrix A.
+fn extract_free_submatrix(a: &CsrMatrix, dof_to_free: &[Option<usize>], n_free: usize) -> CsrMatrix {
+    let mut tb = TripletBuilder::with_capacity(n_free, n_free, a.nnz());
+    for (r, slot_r) in dof_to_free.iter().enumerate() {
+        let Some(fr) = *slot_r else { continue };
+        for idx in a.row_ptr[r]..a.row_ptr[r + 1] {
+            let c = a.col_idx[idx];
+            if let Some(fc) = dof_to_free[c] {
+                let v = a.values[idx];
+                if v != 0.0 {
+                    tb.add(fr, fc, v);
+                }
+            }
+        }
+    }
+    tb.build_csr()
+}
+
+/// Assemble global structural mass matrix M (consistent or lumped) plus optional point masses.
+pub fn assemble_structural_mass(
+    mesh: &VolumeMesh,
+    mat: &Material,
+    lumped: bool,
+    point_masses: &[PointMass],
+) -> Result<(CsrMatrix, f64)> {
+    let n_nodes = mesh.num_nodes();
+    let n_dof = 3 * n_nodes;
+    let n_elem = mesh.num_elements();
+
+    type MassChunk = Result<(Vec<(usize, usize, f64)>, f64)>;
+    let chunks: Vec<MassChunk> = parallel_range_map(n_elem, 64, |lo, hi| {
+        let mut triplets = Vec::with_capacity((hi - lo) * if lumped { 30 } else { 192 });
+        let mut vol_sum = 0.0;
+        for ei in lo..hi {
+            let elem = &mesh.elements[ei];
+            let (me, vol) = element_structural_mass(elem, &mesh.nodes, mat.density, lumped)?;
+            vol_sum += vol;
+            let en = elem.nodes();
+            let m = en.len();
+            if lumped {
+                for (a, &na) in en.iter().enumerate() {
+                    let val = me[3 * a];
+                    if val != 0.0 {
+                        triplets.push((3 * na, 3 * na, val));
+                        triplets.push((3 * na + 1, 3 * na + 1, val));
+                        triplets.push((3 * na + 2, 3 * na + 2, val));
+                    }
+                }
+            } else {
+                let dim = 3 * m;
+                for (a, &na) in en.iter().enumerate() {
+                    for (b, &nb) in en.iter().enumerate() {
+                        let val = me[(3 * a) * dim + (3 * b)];
+                        if val != 0.0 {
+                            triplets.push((3 * na, 3 * nb, val));
+                            triplets.push((3 * na + 1, 3 * nb + 1, val));
+                            triplets.push((3 * na + 2, 3 * nb + 2, val));
+                        }
+                    }
+                }
+            }
+        }
+        Ok((triplets, vol_sum))
+    });
+
+    let mut builder = TripletBuilder::with_capacity(n_dof, n_dof, n_elem * 64);
+    let mut total_vol = 0.0;
+    for ch in chunks {
+        let (t, v) = ch?;
+        total_vol += v;
+        builder.extend_from(t);
+    }
+    let mut extra_mass = 0.0;
+    for pm in point_masses {
+        if pm.node >= n_nodes || !pm.mass_kg.is_finite() || pm.mass_kg < 0.0 {
+            return Err(VoigtError::InvalidInput(format!(
+                "Invalid point mass at node {} ({} kg)",
+                pm.node, pm.mass_kg
+            )));
+        }
+        extra_mass += pm.mass_kg;
+        for d in 0..3 {
+            builder.add(3 * pm.node + d, 3 * pm.node + d, pm.mass_kg);
+        }
+    }
+    let total_mass = total_vol * mat.density + extra_mass;
+    Ok((builder.build_csr(), total_mass))
+}
+
+/// Reusable solver operator for K_ff^{-1} * y during subspace iteration.
+enum LinearOperator {
+    Direct(SkylineLdlt),
+    AmgPcg(CsrMatrix, AmgPreconditioner),
+    Ic0Pcg(CsrMatrix, Ic0Preconditioner),
+}
+
+impl LinearOperator {
+    fn build(k_ff: &CsrMatrix) -> Result<Self> {
+        if k_ff.nrows <= 3200 {
+            Ok(Self::Direct(SkylineLdlt::factorize(k_ff)?))
+        } else if k_ff.nrows <= 9000 {
+            if let Some(ic0) = Ic0Preconditioner::build(k_ff) {
+                Ok(Self::Ic0Pcg(k_ff.clone(), ic0))
+            } else {
+                let amg = AmgPreconditioner::build(k_ff, 1);
+                Ok(Self::AmgPcg(k_ff.clone(), amg))
+            }
+        } else {
+            let amg = AmgPreconditioner::build(k_ff, 1);
+            Ok(Self::AmgPcg(k_ff.clone(), amg))
+        }
+    }
+
+    fn solve(&self, rhs: &[f64]) -> Result<Vec<f64>> {
+        match self {
+            LinearOperator::Direct(fac) => Ok(fac.solve(rhs)),
+            LinearOperator::Ic0Pcg(k, pre) => {
+                let mut x = vec![0.0; k.nrows];
+                pcg_solve(
+                    k,
+                    rhs,
+                    &mut x,
+                    pre,
+                    PcgConfig {
+                        tol: 1e-10,
+                        max_iters: 8000,
+                    },
+                )?;
+                Ok(x)
+            }
+            LinearOperator::AmgPcg(k, pre) => {
+                let mut x = vec![0.0; k.nrows];
+                pcg_solve(
+                    k,
+                    rhs,
+                    &mut x,
+                    pre,
+                    PcgConfig {
+                        tol: 1e-10,
+                        max_iters: 4000,
+                    },
+                )?;
+                Ok(x)
+            }
+        }
+    }
+}
+
+/// Solve small p x p SPD generalized eigenproblem K_sub * Z = M_sub * Z * Lambda.
+/// Returns eigenvalues sorted ascending and M_sub-orthonormal eigenvectors (col-major flat p x p).
+fn solve_reduced_spd_eigen(p: usize, k_sub: &[f64], m_sub: &[f64]) -> Result<(Vec<f64>, Vec<f64>)> {
+    // Cholesky factorize M_sub = L * L^T (with tiny Tikhonov guard if subspace is near-dependent)
+    let mut l = vec![0.0; p * p];
+    let mut reg = 0.0;
+    for attempt in 0..5 {
+        l.fill(0.0);
+        let mut ok = true;
+        for i in 0..p {
+            for j in 0..=i {
+                let mut sum = m_sub[i * p + j];
+                if i == j {
+                    sum += reg;
+                }
+                for k in 0..j {
+                    sum -= l[i * p + k] * l[j * p + k];
+                }
+                if i == j {
+                    if sum <= 1e-22 || !sum.is_finite() {
+                        ok = false;
+                        break;
+                    }
+                    l[i * p + j] = sum.sqrt();
+                } else {
+                    l[i * p + j] = sum / l[j * p + j];
+                }
+            }
+            if !ok {
+                break;
+            }
+        }
+        if ok {
+            break;
+        }
+        reg = if attempt == 0 { 1e-14 } else { reg * 100.0 };
+        if attempt == 4 {
+            return Err(VoigtError::SingularMatrix(
+                "Reduced mass matrix became singular during modal subspace iteration".into(),
+            ));
+        }
+    }
+
+    // Compute L^{-1} (lower triangular)
+    let mut l_inv = vec![0.0; p * p];
+    for col in 0..p {
+        for row in col..p {
+            let mut sum = if row == col { 1.0 } else { 0.0 };
+            for k in col..row {
+                sum -= l[row * p + k] * l_inv[k * p + col];
+            }
+            l_inv[row * p + col] = sum / l[row * p + row];
+        }
+    }
+
+    // Standard symmetric matrix S = L^{-1} * K_sub * L^{-T}
+    let mut tmp = vec![0.0; p * p];
+    for i in 0..p {
+        for j in 0..p {
+            let mut sum = 0.0;
+            for k in 0..=i {
+                sum += l_inv[i * p + k] * k_sub[k * p + j];
+            }
+            tmp[i * p + j] = sum;
+        }
+    }
+    let mut s = vec![0.0; p * p];
+    for i in 0..p {
+        for j in i..p {
+            let mut sum = 0.0;
+            for k in 0..=j {
+                sum += tmp[i * p + k] * l_inv[j * p + k];
+            }
+            s[i * p + j] = sum;
+            s[j * p + i] = sum;
+        }
+    }
+
+    let (evals, w_vecs) = dense_symmetric_eigen(p, s);
+    // Back-transform Z = L^{-T} * W
+    let mut z = vec![0.0; p * p];
+    for col in 0..p {
+        for row in 0..p {
+            let mut sum = 0.0;
+            for k in row..p {
+                sum += l_inv[k * p + row] * w_vecs[k * p + col];
+            }
+            z[row * p + col] = sum;
+        }
+    }
+    Ok((evals, z))
+}
+
+/// Deterministic LCG pseudo-random subspace initializer (reproducible across runs).
+fn init_subspace_vectors(n_free: usize, p: usize, m_diag: &[f64]) -> Vec<Vec<f64>> {
+    let mut state: u64 = 0x5EED_CAFE_1234_5678;
+    let mut next_f64 = || -> f64 {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let bits = (state >> 11) as f64 / ((1u64 << 53) as f64);
+        bits * 2.0 - 1.0
+    };
+
+    let mut q = Vec::with_capacity(p);
+    for col in 0..p {
+        let mut v = vec![0.0; n_free];
+        for (i, slot) in v.iter_mut().enumerate() {
+            let scale = if m_diag[i] > 1e-24 {
+                1.0 / m_diag[i].sqrt()
+            } else {
+                1.0
+            };
+            // Mix low-frequency trigonometric waves + deterministic random perturbation
+            let wave = if col < 6 {
+                let phase = std::f64::consts::PI * ((col + 1) as f64) * (i as f64 + 1.0)
+                    / (n_free as f64 + 1.0);
+                phase.sin()
+            } else {
+                0.0
+            };
+            *slot = (wave + 0.35 * next_f64()) * scale;
+        }
+        // Normalize L2
+        let norm = v.iter().map(|x| x * x).sum::<f64>().sqrt().max(1e-30);
+        for x in &mut v {
+            *x /= norm;
+        }
+        q.push(v);
+    }
+    q
+}
+
+/// Solve 3D Modal Eigenvalue problem K * phi = omega^2 * M * phi using Bathe's Inverse Subspace Iteration.
+pub fn solve_modal(mesh: &VolumeMesh, problem: &ModalProblem) -> Result<ModalResult> {
+    problem.material.validate()?;
+    let n_nodes = mesh.num_nodes();
+    let n_dof = 3 * n_nodes;
+
+    let t0 = Instant::now();
+    let (k_full, _vol) =
+        assemble_structural_stiffness(mesh, &problem.material, problem.incompatible_modes, None)?;
+    let (m_full, total_mass) = assemble_structural_mass(
+        mesh,
+        &problem.material,
+        problem.lumped_mass,
+        &problem.point_masses,
+    )?;
+
+    let mut is_fixed = vec![false; n_dof];
+    for c in &problem.constraints {
+        if c.node >= n_nodes {
+            return Err(VoigtError::InvalidInput("Constraint node out of range".into()));
+        }
+        for axis in 0..3 {
+            if c.mask[axis] {
+                is_fixed[3 * c.node + axis] = true;
+            }
+        }
+    }
+    let fixed_dofs: Vec<usize> = is_fixed
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &f)| if f { Some(i) } else { None })
+        .collect();
+    k_full.check_constraint_sufficiency(3, &fixed_dofs)?;
+
+    let mut free_to_dof = Vec::new();
+    let mut dof_to_free = vec![None; n_dof];
+    for (dof, &fix) in is_fixed.iter().enumerate() {
+        if !fix {
+            dof_to_free[dof] = Some(free_to_dof.len());
+            free_to_dof.push(dof);
+        }
+    }
+    let n_free = free_to_dof.len();
+    if n_free == 0 {
+        return Err(VoigtError::InvalidInput(
+            "All DOFs are constrained; no free vibration modes exist".into(),
+        ));
+    }
+
+    let k_ff = extract_free_submatrix(&k_full, &dof_to_free, n_free);
+    let m_ff = extract_free_submatrix(&m_full, &dof_to_free, n_free);
+    let assembly_time_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+    let t1 = Instant::now();
+    let req_modes = problem.num_modes.min(n_free);
+    let p = (req_modes + 6).max(2 * req_modes).min(n_free);
+
+    let k_op = LinearOperator::build(&k_ff)?;
+    let m_diag = m_ff.diagonal();
+    let mut q = init_subspace_vectors(n_free, p, &m_diag);
+    let mut prev_evals = vec![0.0; req_modes];
+    let mut evals = vec![0.0; p];
+    let mut iters_done = 0usize;
+
+    for iter in 1..=problem.max_iters {
+        iters_done = iter;
+        // 1. Y_j = M_ff * q_j and solve K_ff * x_j = Y_j
+        let mut y_cols = Vec::with_capacity(p);
+        let mut x_cols = Vec::with_capacity(p);
+        for q_col in &q {
+            let y = m_ff.mul_vec(q_col);
+            let x = k_op.solve(&y)?;
+            y_cols.push(y);
+            x_cols.push(x);
+        }
+
+        // 2. Project K_sub = X^T * K * X = X^T * Y and M_sub = X^T * M * X
+        let mx_cols: Vec<Vec<f64>> = x_cols.iter().map(|x| m_ff.mul_vec(x)).collect();
+        let mut k_sub = vec![0.0; p * p];
+        let mut m_sub = vec![0.0; p * p];
+        for i in 0..p {
+            for j in i..p {
+                let mut kij = 0.0;
+                let mut mij = 0.0;
+                for row in 0..n_free {
+                    kij += x_cols[i][row] * y_cols[j][row];
+                    mij += x_cols[i][row] * mx_cols[j][row];
+                }
+                k_sub[i * p + j] = kij;
+                k_sub[j * p + i] = kij;
+                m_sub[i * p + j] = mij;
+                m_sub[j * p + i] = mij;
+            }
+        }
+
+        // 3. Solve reduced p x p eigenproblem
+        let (new_evals, z) = solve_reduced_spd_eigen(p, &k_sub, &m_sub)?;
+        evals = new_evals;
+
+        // 4. Update Q = X * Z
+        let mut next_q = vec![vec![0.0; n_free]; p];
+        for col in 0..p {
+            for k in 0..p {
+                let z_kc = z[k * p + col];
+                for row in 0..n_free {
+                    next_q[col][row] += x_cols[k][row] * z_kc;
+                }
+            }
+        }
+        q = next_q;
+
+        // 5. Check convergence on lowest `req_modes` eigenvalues
+        if iter >= 2 {
+            let mut max_rel = 0.0_f64;
+            for i in 0..req_modes {
+                let denom = evals[i].abs().max(1e-12);
+                max_rel = max_rel.max((evals[i] - prev_evals[i]).abs() / denom);
+            }
+            if max_rel < problem.tol {
+                break;
+            }
+        }
+        prev_evals.copy_from_slice(&evals[..req_modes]);
+    }
+    let solve_time_ms = t1.elapsed().as_secs_f64() * 1e3;
+
+    // Build rigid-body unit translation vectors (r_x, r_y, r_z) in free DOF space for modal participation
+    let mut rigid_vecs = [vec![0.0; n_free], vec![0.0; n_free], vec![0.0; n_free]];
+    for (fi, &dof) in free_to_dof.iter().enumerate() {
+        rigid_vecs[dof % 3][fi] = 1.0;
+    }
+    let m_rigid: [Vec<f64>; 3] = [
+        m_ff.mul_vec(&rigid_vecs[0]),
+        m_ff.mul_vec(&rigid_vecs[1]),
+        m_ff.mul_vec(&rigid_vecs[2]),
+    ];
+
+    let mut modes = Vec::with_capacity(req_modes);
+    for m_idx in 0..req_modes {
+        let lam = evals[m_idx].max(0.0);
+        let omega = lam.sqrt();
+        let freq = omega / (2.0 * std::f64::consts::PI);
+
+        // Modal effective mass participation: (phi^T M r_dir)^2 / total_mass (since phi^T M phi = 1)
+        let phi = &q[m_idx];
+        let mut ratios = [0.0; 3];
+        for dir in 0..3 {
+            let gamma: f64 = phi
+                .iter()
+                .zip(m_rigid[dir].iter())
+                .map(|(&a, &b)| a * b)
+                .sum();
+            ratios[dir] = (gamma * gamma) / total_mass.max(1e-30);
+        }
+
+        // Expand to nodal Vec3 and normalize max displacement magnitude to 1.0
+        let mut disp = vec![Vec3::ZERO; n_nodes];
+        let mut max_mag = 0.0_f64;
+        let mut sum_sq = [0.0_f64; 3];
+        for (&val, &dof) in phi.iter().zip(free_to_dof.iter()) {
+            let node = dof / 3;
+            let axis = dof % 3;
+            match axis {
+                0 => disp[node].x = val,
+                1 => disp[node].y = val,
+                _ => disp[node].z = val,
+            }
+            sum_sq[axis] += val * val;
+        }
+        for d in &disp {
+            max_mag = max_mag.max(d.norm());
+        }
+        if max_mag > 1e-30 {
+            for d in &mut disp {
+                *d = *d * (1.0 / max_mag);
+            }
+        }
+        let tot_e = (sum_sq[0] + sum_sq[1] + sum_sq[2]).max(1e-30);
+        let dominant_axis = if sum_sq[0] / tot_e > 0.65 {
+            "X-Bending/Axial".to_string()
+        } else if sum_sq[1] / tot_e > 0.65 {
+            "Y-Bending".to_string()
+        } else if sum_sq[2] / tot_e > 0.65 {
+            "Z-Bending".to_string()
+        } else {
+            "Torsion/Coupled".to_string()
+        };
+
+        modes.push(ModeShape {
+            mode_index: m_idx + 1,
+            frequency_hz: freq,
+            omega_rad_s: omega,
+            eigenvalue: lam,
+            displacements: disp,
+            dominant_axis,
+            participation_ratios: ratios,
+        });
+    }
+
+    Ok(ModalResult {
+        modes,
+        total_mass_kg: total_mass,
+        assembly_time_ms,
+        solve_time_ms,
+        subspace_iters: iters_done,
+    })
+}
+
+/// Linear Elastic Buckling analysis: solves static preload K*u0 = F, builds geometric stiffness K_G(sigma0),
+/// then extracts the lowest positive critical buckling load multipliers of K * phi = lambda * (-K_G) * phi.
+pub fn solve_buckling(
+    mesh: &VolumeMesh,
+    material: Material,
+    constraints: Vec<NodeConstraint>,
+    loads: Vec<StructuralLoad>,
+    num_modes: usize,
+) -> Result<BucklingResult> {
+    let t0 = Instant::now();
+    let mut static_prob = StaticProblem::new(material.clone());
+    static_prob.constraints = constraints.clone();
+    static_prob.loads = loads;
+    let preload = solve_static(mesh, &static_prob)?;
+
+    let n_nodes = mesh.num_nodes();
+    let n_dof = 3 * n_nodes;
+    let (k_full, _) = assemble_structural_stiffness(mesh, &material, true, None)?;
+
+    // Assemble geometric stiffness S_G = -K_G so compressive stresses produce positive eigenvalues!
+    let mut sg_builder = TripletBuilder::with_capacity(n_dof, n_dof, mesh.num_elements() * 128);
+    for (ei, elem) in mesh.elements.iter().enumerate() {
+        let kg = element_geometric_stiffness(elem, &mesh.nodes, &preload.element_stresses[ei])?;
+        let en = elem.nodes();
+        let dim = 3 * en.len();
+        for (a, &na) in en.iter().enumerate() {
+            for (b, &nb) in en.iter().enumerate() {
+                for ia in 0..3 {
+                    for ib in 0..3 {
+                        let v = -kg[(3 * a + ia) * dim + (3 * b + ib)];
+                        if v != 0.0 {
+                            sg_builder.add(3 * na + ia, 3 * nb + ib, v);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let sg_full = sg_builder.build_csr();
+
+    let mut is_fixed = vec![false; n_dof];
+    for c in &constraints {
+        for axis in 0..3 {
+            if c.mask[axis] {
+                is_fixed[3 * c.node + axis] = true;
+            }
+        }
+    }
+    let mut free_to_dof = Vec::new();
+    let mut dof_to_free = vec![None; n_dof];
+    for (dof, &fix) in is_fixed.iter().enumerate() {
+        if !fix {
+            dof_to_free[dof] = Some(free_to_dof.len());
+            free_to_dof.push(dof);
+        }
+    }
+    let n_free = free_to_dof.len();
+    let k_ff = extract_free_submatrix(&k_full, &dof_to_free, n_free);
+    let sg_ff = extract_free_submatrix(&sg_full, &dof_to_free, n_free);
+    let k_op = LinearOperator::build(&k_ff)?;
+
+    // Subspace iteration on symmetric operator A = K^{-1} (-K_G) with K-inner product:
+    // K-orthonormal basis V: V^T K V = I, H = V^T (-K_G) V -> largest positive eigenvalues of H are 1/lambda_cr!
+    let req = num_modes.max(1).min(n_free);
+    let p = (req + 6).max(2 * req).min(n_free);
+    let mut q = init_subspace_vectors(n_free, p, &vec![1.0; n_free]);
+    let mut mu_vals = vec![0.0; p];
+
+    for _iter in 0..25 {
+        // X_j = K^{-1} (S_G * q_j)
+        let mut x_cols = Vec::with_capacity(p);
+        for q_col in &q {
+            let y = sg_ff.mul_vec(q_col);
+            x_cols.push(k_op.solve(&y)?);
+        }
+        // Orthonormalize X with respect to K (Modified Gram-Schmidt in K-inner product)
+        let mut v_cols: Vec<Vec<f64>> = Vec::with_capacity(p);
+        let mut kv_cols: Vec<Vec<f64>> = Vec::with_capacity(p);
+        for mut x in x_cols {
+            for (v, kv) in v_cols.iter().zip(kv_cols.iter()) {
+                let proj: f64 = x.iter().zip(kv.iter()).map(|(&a, &b)| a * b).sum();
+                for (xi, &vi) in x.iter_mut().zip(v.iter()) {
+                    *xi -= proj * vi;
+                }
+            }
+            let kx = k_ff.mul_vec(&x);
+            let k_norm_sq: f64 = x.iter().zip(kx.iter()).map(|(&a, &b)| a * b).sum();
+            if k_norm_sq > 1e-24 {
+                let inv = 1.0 / k_norm_sq.sqrt();
+                for xi in &mut x {
+                    *xi *= inv;
+                }
+                let mut kx_s = kx;
+                for kxi in &mut kx_s {
+                    *kxi *= inv;
+                }
+                v_cols.push(x);
+                kv_cols.push(kx_s);
+            }
+        }
+        let m = v_cols.len();
+        if m == 0 {
+            return Err(VoigtError::InvalidInput(
+                "No compressive buckling modes exist under current load state".into(),
+            ));
+        }
+        // Projected symmetric matrix H = V^T * S_G * V (eigenvalues are mu = 1/lambda_cr)
+        let sg_v: Vec<Vec<f64>> = v_cols.iter().map(|v| sg_ff.mul_vec(v)).collect();
+        let mut h = vec![0.0; m * m];
+        for i in 0..m {
+            for j in i..m {
+                let val: f64 = v_cols[i]
+                    .iter()
+                    .zip(sg_v[j].iter())
+                    .map(|(&a, &b)| a * b)
+                    .sum();
+                h[i * m + j] = val;
+                h[j * m + i] = val;
+            }
+        }
+        let (evals, evecs) = dense_symmetric_eigen(m, h);
+        // Sort descending by mu (largest positive mu = smallest positive buckling load factor lambda_cr = 1/mu)
+        let mut next_q = Vec::with_capacity(m);
+        let mut next_mu = Vec::with_capacity(m);
+        for col in (0..m).rev() {
+            next_mu.push(evals[col]);
+            let mut vec_c = vec![0.0; n_free];
+            for k in 0..m {
+                let w = evecs[k * m + col];
+                for row in 0..n_free {
+                    vec_c[row] += v_cols[k][row] * w;
+                }
+            }
+            next_q.push(vec_c);
+        }
+        q = next_q;
+        mu_vals = next_mu;
+    }
+
+    let mut modes = Vec::new();
+    for (idx, &mu) in mu_vals.iter().enumerate() {
+        if mu <= 1e-12 || modes.len() >= req {
+            continue;
+        }
+        let mut disp = vec![Vec3::ZERO; n_nodes];
+        let mut max_mag = 0.0_f64;
+        for (&val, &dof) in q[idx].iter().zip(free_to_dof.iter()) {
+            let node = dof / 3;
+            match dof % 3 {
+                0 => disp[node].x = val,
+                1 => disp[node].y = val,
+                _ => disp[node].z = val,
+            }
+        }
+        for d in &disp {
+            max_mag = max_mag.max(d.norm());
+        }
+        if max_mag > 1e-30 {
+            for d in &mut disp {
+                *d = *d * (1.0 / max_mag);
+            }
+        }
+        modes.push(BucklingMode {
+            mode_index: modes.len() + 1,
+            load_factor: 1.0 / mu,
+            displacements: disp,
+        });
+    }
+
+    Ok(BucklingResult {
+        modes,
+        solve_time_ms: t0.elapsed().as_secs_f64() * 1e3,
+    })
+}

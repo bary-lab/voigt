@@ -7,6 +7,7 @@ pub mod material;
 pub mod math;
 pub mod mesh;
 pub mod mesher;
+pub mod modal;
 pub mod parallel;
 pub mod sparse;
 pub mod structural;

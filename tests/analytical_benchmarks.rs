@@ -417,3 +417,85 @@ fn golden_thermo_elastic_constrained_bar_exact() {
         expected_vm
     );
 }
+
+/// Golden Benchmark 6: Cantilever Beam Natural Frequencies (1st & 2nd Bending Modes vs Euler-Bernoulli Exact).
+#[test]
+fn golden_cantilever_modal_frequencies_exact() {
+    use voigt::modal::{ModalProblem, solve_modal};
+
+    let mat = lookup_material("Al6061_T6").unwrap();
+    let l: f64 = 1.0;
+    let h: f64 = 0.04; // slender L/h = 25 (Euler-Bernoulli matches 3D continuum very tightly!)
+    let b: f64 = 0.06; // b != h so Y-bending (f1) and Z-bending (f2) are distinct!
+    let area = b * h;
+    let i_y_bend = b * h.powi(3) / 12.0; // weaker axis (bending in Y)
+    let i_z_bend = h * b.powi(3) / 12.0; // stiffer axis (bending in Z)
+
+    let beta1: f64 = 1.875_104_07;
+    let beta2: f64 = 4.694_091_13;
+    let f1_exact = (beta1 * beta1) / (2.0 * std::f64::consts::PI * l * l)
+        * (mat.youngs_modulus * i_y_bend / (mat.density * area)).sqrt();
+    let f2_z_exact = (beta1 * beta1) / (2.0 * std::f64::consts::PI * l * l)
+        * (mat.youngs_modulus * i_z_bend / (mat.density * area)).sqrt();
+    let f3_y2_exact = (beta2 * beta2) / (2.0 * std::f64::consts::PI * l * l)
+        * (mat.youngs_modulus * i_y_bend / (mat.density * area)).sqrt();
+
+    let mesh = VolumeMesh::structured_hex8_box(Vec3::ZERO, Vec3::new(l, h, b), 20, 2, 2);
+    let mut prob = ModalProblem::new(mat, 4);
+    let fixed = mesh.select_nodes(|_, p| p.x.abs() < 1e-9);
+    prob.fix_nodes(&fixed);
+
+    let res = solve_modal(&mesh, &prob).unwrap();
+    let f1_num = res.modes[0].frequency_hz;
+    let f2_num = res.modes[1].frequency_hz;
+    let f3_num = res.modes[2].frequency_hz;
+
+    let err1 = (f1_num - f1_exact).abs() / f1_exact;
+    let err2 = (f2_num - f2_z_exact).abs() / f2_z_exact;
+    let err3 = (f3_num - f3_y2_exact).abs() / f3_y2_exact;
+    println!(
+        "[Modal] Mode1={f1_num:.2}Hz (exact {f1_exact:.2}Hz, err={:.2}%) | Mode2={f2_num:.2}Hz (exact {f2_z_exact:.2}Hz, err={:.2}%) | Mode3={f3_num:.2}Hz (exact {f3_y2_exact:.2}Hz, err={:.2}%)",
+        err1 * 100.0,
+        err2 * 100.0,
+        err3 * 100.0
+    );
+    assert!(err1 < 0.02, "Mode 1 freq error {:.2}% >= 2%", err1 * 100.0);
+    assert!(err2 < 0.02, "Mode 2 freq error {:.2}% >= 2%", err2 * 100.0);
+    assert!(err3 < 0.03, "Mode 3 freq error {:.2}% >= 3%", err3 * 100.0);
+}
+
+/// Golden Benchmark 7: Euler Column Linear Buckling Exact Critical Load P_cr = pi^2 * E * I / (4 * L^2).
+#[test]
+fn golden_euler_column_linear_buckling() {
+    use voigt::modal::solve_buckling;
+
+    let mat = lookup_material("Steel_304").unwrap();
+    let l: f64 = 1.0;
+    let h: f64 = 0.04;
+    let b: f64 = 0.06;
+    let i_min = b * h.powi(3) / 12.0;
+    let p_cr_exact = std::f64::consts::PI.powi(2) * mat.youngs_modulus * i_min / (4.0 * l * l);
+
+    let mesh = VolumeMesh::structured_hex8_box(Vec3::ZERO, Vec3::new(l, h, b), 16, 2, 2);
+    let fixed: Vec<NodeConstraint> = mesh
+        .select_nodes(|_, p| p.x.abs() < 1e-9)
+        .into_iter()
+        .map(NodeConstraint::fixed_all)
+        .collect();
+    let tip_faces = mesh.select_faces(|f| (f.centroid.x - l).abs() < 1e-6);
+    let p_ref = 1000.0; // 1 kN reference compressive load
+    let loads = vec![StructuralLoad::TotalFaceForce {
+        face_indices: tip_faces,
+        total_force: Vec3::new(-p_ref, 0.0, 0.0),
+    }];
+
+    let res = solve_buckling(&mesh, mat, fixed, loads, 2).unwrap();
+    assert!(!res.modes.is_empty());
+    let p_cr_num = res.modes[0].load_factor * p_ref;
+    let err = (p_cr_num - p_cr_exact).abs() / p_cr_exact;
+    println!(
+        "[Buckling] P_cr_num={p_cr_num:.1} N vs Euler P_cr_exact={p_cr_exact:.1} N (err={:.2}%)",
+        err * 100.0
+    );
+    assert!(err < 0.03, "Euler buckling error {:.2}% >= 3%", err * 100.0);
+}
