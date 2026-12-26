@@ -90,3 +90,9 @@
   2. SIMP 拓扑优化前后并排对比图（共享统一应力色标尺、减重前后质量与安全系数复算卡片）；
   3. 稳态热传导（Inferno 温度云图）+ 热力耦合热膨胀应力（Turbo 云图）双物理场联排报告；
   4. 2×2 四阶模态振型共振图谱与电机转速谐波规避审计报告。
+
+## v1.5.0 — AI 原生紧凑仿真 DSL（`.vgt`）与语义面/螺栓孔锚点定位
+- 新增 `src/dsl.rs`：
+  - 支持声明式 `.vgt` 语法（`geometry: part/stl/obj/bary/box`、`mesh: hex8/tet4/tet10`、`material`、`fix(face="left")`、`load(face="top_hole", force=[0, -500N, 0])`、`gravity`、`heat_power`、`convection`、`point_mass`、`solve: static/thermal/thermo_elastic/modal/topopt`）。
+  - 支持完整工程 SI 单位后缀自动换算（`mm`/`cm`/`m`、`N`/`kN`、`Pa`/`MPa`/`GPa`、`W`/`W/m2`/`W/m2K`、`C`/`K`、`kg`/`g`/`Hz`）。
+  - 实现语义面与命名孔洞自动锚点解析器（支持 `left/right/top/bottom/front/back/fins/all/top_hole/mount_holes/motor_bore`），通过伺服支架端到端 DSL 执行单测。
