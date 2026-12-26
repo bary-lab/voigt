@@ -942,92 +942,164 @@ pub struct NamedHole {
     pub length: f64,
 }
 
-/// Showcase 1: CNC 6061-T6 Servo Motor Cantilever Bracket (120 x 70 x 50 mm).
-/// Features: vertical mounting flange with 2 M6 bolt holes, horizontal arm with top servo bore,
-/// twin triangular stiffening gusset ribs, and smooth stress-relieving fillet.
+/// Showcase 1: Aerospace 5-Axis CNC 6061-T6 Servo Actuator Cantilever Bracket (130 x 76 x 56 mm).
+/// Features: rounded-nose horizontal arm with raised bearing boss collar, main servo bore + 4 M3 mount holes,
+/// twin aerospace concave-scalloped gusset ribs with smooth stress-relief fillets, and vertical mounting flange
+/// with 4 M6 corner bolt holes + central weight-saving lightening bore!
 pub fn part_cnc_servo_bracket() -> ParametricPart {
-    // Dimensions in meters
-    let flange = SdfNode::Box {
+    // Vertical mounting flange (x: 0..14mm, y: 0..76mm, z: 0..56mm)
+    let flange = SdfNode::RoundedBox {
         min: Vec3::new(0.0, 0.0, 0.0),
-        max: Vec3::new(0.014, 0.072, 0.052),
+        max: Vec3::new(0.015, 0.076, 0.056),
+        radius: 0.0025,
     };
-    let arm = SdfNode::Box {
+    // Horizontal cantilever arm ending in a sleek semicircular nose centered at x=102mm, z=28mm (R=28mm -> reaches x=130mm)
+    let arm_rect = SdfNode::Box {
         min: Vec3::new(0.0, 0.0, 0.0),
-        max: Vec3::new(0.120, 0.014, 0.052),
+        max: Vec3::new(0.102, 0.013, 0.056),
     };
-    let gusset_front = SdfNode::TriPrismZ {
-        a: [0.012, 0.012],
-        b: [0.076, 0.012],
-        c: [0.012, 0.062],
-        z_range: [0.0, 0.008],
+    let arm_nose = SdfNode::CylinderY {
+        center_xz: [0.102, 0.028],
+        y_range: [0.0, 0.013],
+        radius: 0.028,
     };
-    let gusset_back = SdfNode::TriPrismZ {
-        a: [0.012, 0.012],
-        b: [0.076, 0.012],
-        c: [0.012, 0.062],
-        z_range: [0.044, 0.052],
+    // Raised reinforced circular bearing boss collar around the servo output bore
+    let boss_collar = SdfNode::CylinderY {
+        center_xz: [0.102, 0.028],
+        y_range: [0.0, 0.018],
+        radius: 0.0175,
     };
-    // Servo output bore on outer arm top (center x=0.098, z=0.026, radius=0.010)
-    let top_hole = SdfNode::CylinderY {
-        center_xz: [0.098, 0.026],
-        y_range: [-0.01, 0.03],
-        radius: 0.010,
+    let arm = arm_rect.union(arm_nose).smooth_union(boss_collar, 0.0025);
+
+    // Twin stiffening gusset ribs with aerospace concave-arc scallop cutout!
+    let gusset_front_raw = SdfNode::TriPrismZ {
+        a: [0.012, 0.010],
+        b: [0.088, 0.010],
+        c: [0.012, 0.070],
+        z_range: [0.0, 0.0085],
     };
-    // Two M6 mounting bolt holes through vertical flange along X
-    let mount_hole_1 = SdfNode::CylinderX {
-        center_yz: [0.052, 0.014],
-        x_range: [-0.01, 0.03],
-        radius: 0.0045,
+    let gusset_back_raw = SdfNode::TriPrismZ {
+        a: [0.012, 0.010],
+        b: [0.088, 0.010],
+        c: [0.012, 0.070],
+        z_range: [0.0475, 0.056],
     };
-    let mount_hole_2 = SdfNode::CylinderX {
-        center_yz: [0.052, 0.038],
-        x_range: [-0.01, 0.03],
-        radius: 0.0045,
+    // Concave cylindrical scallop trimming the outer hypotenuse of both gusset ribs
+    let rib_scallop = SdfNode::CylinderZ {
+        center_xy: [0.074, 0.068],
+        z_range: [-0.01, 0.07],
+        radius: 0.036,
+    };
+    let gusset_front = gusset_front_raw.subtract(rib_scallop.clone());
+    let gusset_back = gusset_back_raw.subtract(rib_scallop);
+
+    // Central weight-saving lightening hole in the vertical flange
+    let flange_pocket = SdfNode::CylinderX {
+        center_yz: [0.044, 0.028],
+        x_range: [-0.01, 0.025],
+        radius: 0.011,
+    };
+    // 4 M6 mounting bolt holes in the vertical flange corners
+    let mh1 = SdfNode::CylinderX {
+        center_yz: [0.062, 0.014],
+        x_range: [-0.01, 0.025],
+        radius: 0.004,
+    };
+    let mh2 = SdfNode::CylinderX {
+        center_yz: [0.062, 0.042],
+        x_range: [-0.01, 0.025],
+        radius: 0.004,
+    };
+    let mh3 = SdfNode::CylinderX {
+        center_yz: [0.024, 0.014],
+        x_range: [-0.01, 0.025],
+        radius: 0.004,
+    };
+    let mh4 = SdfNode::CylinderX {
+        center_yz: [0.024, 0.042],
+        x_range: [-0.01, 0.025],
+        radius: 0.004,
     };
 
-    let body = flange
-        .smooth_union(arm, 0.004)
-        .union(gusset_front)
-        .union(gusset_back)
-        .subtract(top_hole)
-        .subtract(mount_hole_1)
-        .subtract(mount_hole_2);
+    // Main servo output bore (R=10.5mm) + 4 M3 servo mounting bolt holes on R=21mm pitch circle
+    let top_hole = SdfNode::CylinderY {
+        center_xz: [0.102, 0.028],
+        y_range: [-0.01, 0.03],
+        radius: 0.0105,
+    };
+    let mut body = flange
+        .smooth_union(arm, 0.0045)
+        .smooth_union(gusset_front, 0.0025)
+        .smooth_union(gusset_back, 0.0025)
+        .subtract(flange_pocket)
+        .subtract(mh1)
+        .subtract(mh2)
+        .subtract(mh3)
+        .subtract(mh4)
+        .subtract(top_hole);
+
+    let r_pcd = 0.0205;
+    for k in 0..4 {
+        let ang = (k as f64) * std::f64::consts::FRAC_PI_2 + std::f64::consts::FRAC_PI_4;
+        let hx = 0.102 + r_pcd * ang.cos();
+        let hz = 0.028 + r_pcd * ang.sin();
+        let m3 = SdfNode::CylinderY {
+            center_xz: [hx, hz],
+            y_range: [-0.01, 0.03],
+            radius: 0.0028,
+        };
+        body = body.subtract(m3);
+    }
 
     ParametricPart {
         name: "cnc_servo_bracket".into(),
         sdf: body,
         bbox: BBox {
             min: Vec3::new(0.0, 0.0, 0.0),
-            max: Vec3::new(0.120, 0.072, 0.052),
+            max: Vec3::new(0.130, 0.076, 0.056),
         },
         holes: vec![
             NamedHole {
                 name: "top_hole".into(),
                 axis: 'y',
-                center: Vec3::new(0.098, 0.007, 0.026),
-                radius: 0.010,
-                length: 0.014,
+                center: Vec3::new(0.102, 0.009, 0.028),
+                radius: 0.0105,
+                length: 0.018,
             },
             NamedHole {
                 name: "mount_hole_1".into(),
                 axis: 'x',
-                center: Vec3::new(0.007, 0.052, 0.014),
-                radius: 0.0045,
-                length: 0.014,
+                center: Vec3::new(0.007, 0.062, 0.014),
+                radius: 0.004,
+                length: 0.015,
             },
             NamedHole {
                 name: "mount_hole_2".into(),
                 axis: 'x',
-                center: Vec3::new(0.007, 0.052, 0.038),
-                radius: 0.0045,
-                length: 0.014,
+                center: Vec3::new(0.007, 0.062, 0.042),
+                radius: 0.004,
+                length: 0.015,
+            },
+            NamedHole {
+                name: "mount_hole_3".into(),
+                axis: 'x',
+                center: Vec3::new(0.007, 0.024, 0.014),
+                radius: 0.004,
+                length: 0.015,
+            },
+            NamedHole {
+                name: "mount_hole_4".into(),
+                axis: 'x',
+                center: Vec3::new(0.007, 0.024, 0.042),
+                radius: 0.004,
+                length: 0.015,
             },
         ],
     }
 }
 
 /// Showcase 2: L-Bracket Load-Bearing Structural Design Domain (100 x 100 x 20 mm)
-/// Ideal for SIMP Topology Optimization (45% weight reduction).
+/// Ideal for high-resolution 3D SIMP Topology Optimization (-45% mass organic generative truss).
 pub fn part_l_bracket() -> ParametricPart {
     let vert = SdfNode::Box {
         min: Vec3::new(0.0, 0.0, 0.0),
@@ -1048,89 +1120,161 @@ pub fn part_l_bracket() -> ParametricPart {
     }
 }
 
-/// Showcase 3: Finned Aluminum 6061-T6 Extruded Heatsink (80 x 44 x 60 mm, 7 vertical fins).
+/// Showcase 3: Precision 11-Fin Bolted CNC Vapor-Chamber CPU Heatsink (96 x 46 x 68 mm).
+/// Features: stepped mounting baseplate with 4 M4 corner bolt holes, 11 thin skived aluminum fins
+/// following an aerodynamic arched profile (tallest above the central CPU die), and a central
+/// 36x36 mm die heat-source zone for vivid 3D radial heat spreading & realistic bolt-ring thermal stress!
 pub fn part_finned_heatsink() -> ParametricPart {
+    // Wide mounting baseplate (96 x 8 x 68 mm)
     let base = SdfNode::Box {
         min: Vec3::new(0.0, 0.0, 0.0),
-        max: Vec3::new(0.080, 0.008, 0.060),
+        max: Vec3::new(0.096, 0.008, 0.068),
     };
+    // 11 precision cooling fins arrayed inside the bolt-hole mounting margins (x in [14mm, 82mm])
     let mut solid = base;
-    let n_fins = 7usize;
-    let fin_w = 0.004;
-    let pitch = (0.080 - fin_w) / (n_fins - 1) as f64;
+    let n_fins = 11usize;
+    let fin_w = 0.003;
+    let x_start = 0.013;
+    let x_end = 0.083 - fin_w;
+    let pitch = (x_end - x_start) / (n_fins - 1) as f64;
     for i in 0..n_fins {
-        let x0 = i as f64 * pitch;
+        let x0 = x_start + i as f64 * pitch;
+        let u = (i as f64) / ((n_fins - 1) as f64) * 2.0 - 1.0; // -1..+1
+        // Swept aerodynamic domed height profile: 46mm center fins tapering smoothly to 34mm outer fins
+        let fin_top = 0.046 - 0.012 * u * u;
         let fin = SdfNode::Box {
-            min: Vec3::new(x0, 0.006, 0.0),
-            max: Vec3::new(x0 + fin_w, 0.044, 0.060),
+            min: Vec3::new(x0, 0.006, 0.004),
+            max: Vec3::new(x0 + fin_w, fin_top, 0.064),
         };
         solid = solid.union(fin);
     }
+
+    // 4 M4 corner mounting bolt holes in the protruding base flanges
+    let bolt_coords = [
+        (0.0065, 0.008),
+        (0.0065, 0.060),
+        (0.0895, 0.008),
+        (0.0895, 0.060),
+    ];
+    let mut holes = Vec::new();
+    for (idx, &(bx, bz)) in bolt_coords.iter().enumerate() {
+        let bolt = SdfNode::CylinderY {
+            center_xz: [bx, bz],
+            y_range: [-0.005, 0.016],
+            radius: 0.0028,
+        };
+        solid = solid.subtract(bolt);
+        holes.push(NamedHole {
+            name: format!("bolt_{}", idx + 1),
+            axis: 'y',
+            center: Vec3::new(bx, 0.004, bz),
+            radius: 0.0028,
+            length: 0.008,
+        });
+    }
+
     ParametricPart {
         name: "finned_heatsink".into(),
         sdf: solid,
         bbox: BBox {
             min: Vec3::new(0.0, 0.0, 0.0),
-            max: Vec3::new(0.080, 0.044, 0.060),
+            max: Vec3::new(0.096, 0.046, 0.068),
         },
-        holes: Vec::new(),
+        holes,
     }
 }
 
-/// Showcase 4: Quadcopter Carbon-Fiber Drone Arm (220 mm span, tapered box beam + motor mount ring + lightening slots).
+/// Showcase 4: Precision Carbon-Fiber Quadcopter Arm (228 mm span).
+/// Features: chamfered aerodynamic tapered beam, 3 graduated truss lightening pockets,
+/// 2 root frame-clamp bolt holes, reinforced brushless motor mount pad with central shaft bore
+/// and 4 M3 motor mounting holes on a 19 mm pitch circle!
 pub fn part_drone_arm() -> ParametricPart {
-    let root_hub = SdfNode::Box {
-        min: Vec3::new(0.0, -0.008, -0.018),
-        max: Vec3::new(0.032, 0.008, 0.018),
+    let root_hub = SdfNode::RoundedBox {
+        min: Vec3::new(0.0, -0.008, -0.020),
+        max: Vec3::new(0.036, 0.008, 0.020),
+        radius: 0.002,
     };
     let tapered = SdfNode::TaperedBeamX {
-        x0: 0.024,
-        x1: 0.200,
+        x0: 0.028,
+        x1: 0.204,
         y0_half: 0.007,
         y1_half: 0.0045,
-        z0_half: 0.015,
-        z1_half: 0.009,
+        z0_half: 0.017,
+        z1_half: 0.010,
         center_yz: [0.0, 0.0],
     };
     let motor_pad = SdfNode::CylinderY {
-        center_xz: [0.206, 0.0],
+        center_xz: [0.209, 0.0],
         y_range: [-0.0055, 0.0055],
-        radius: 0.017,
+        radius: 0.019,
     };
     let motor_bore = SdfNode::CylinderY {
-        center_xz: [0.206, 0.0],
-        y_range: [-0.01, 0.01],
-        radius: 0.006,
+        center_xz: [0.209, 0.0],
+        y_range: [-0.012, 0.012],
+        radius: 0.0055,
     };
-    // Two aerodynamic lightening pockets along the arm
-    let slot1 = SdfNode::Box {
-        min: Vec3::new(0.056, -0.012, -0.0055),
-        max: Vec3::new(0.098, 0.012, 0.0055),
+    // 2 root frame-clamp bolt holes
+    let root_b1 = SdfNode::CylinderY {
+        center_xz: [0.015, -0.010],
+        y_range: [-0.015, 0.015],
+        radius: 0.0026,
     };
-    let slot2 = SdfNode::Box {
-        min: Vec3::new(0.118, -0.012, -0.0042),
-        max: Vec3::new(0.160, 0.012, 0.0042),
+    let root_b2 = SdfNode::CylinderY {
+        center_xz: [0.015, 0.010],
+        y_range: [-0.015, 0.015],
+        radius: 0.0026,
+    };
+    // 3 graduated stadium/rounded aerodynamic truss lightening pockets along the arm span
+    let slot1 = SdfNode::RoundedBox {
+        min: Vec3::new(0.048, -0.015, -0.0072),
+        max: Vec3::new(0.086, 0.015, 0.0072),
+        radius: 0.003,
+    };
+    let slot2 = SdfNode::RoundedBox {
+        min: Vec3::new(0.098, -0.015, -0.0058),
+        max: Vec3::new(0.136, 0.015, 0.0058),
+        radius: 0.0025,
+    };
+    let slot3 = SdfNode::RoundedBox {
+        min: Vec3::new(0.148, -0.015, -0.0044),
+        max: Vec3::new(0.180, 0.015, 0.0044),
+        radius: 0.002,
     };
 
-    let solid = root_hub
-        .union(tapered)
-        .union(motor_pad)
+    let mut solid = root_hub
+        .smooth_union(tapered, 0.003)
+        .smooth_union(motor_pad, 0.003)
         .subtract(motor_bore)
+        .subtract(root_b1)
+        .subtract(root_b2)
         .subtract(slot1)
-        .subtract(slot2);
+        .subtract(slot2)
+        .subtract(slot3);
+
+    // 4 M3 brushless motor mounting holes on 19mm diameter pitch circle (R=9.5mm)
+    for k in 0..4 {
+        let ang = (k as f64) * std::f64::consts::FRAC_PI_2 + std::f64::consts::FRAC_PI_4;
+        let mx = 0.209 + 0.0115 * ang.cos();
+        let mz = 0.0115 * ang.sin();
+        solid = solid.subtract(SdfNode::CylinderY {
+            center_xz: [mx, mz],
+            y_range: [-0.012, 0.012],
+            radius: 0.0022,
+        });
+    }
 
     ParametricPart {
         name: "drone_arm".into(),
         sdf: solid,
         bbox: BBox {
-            min: Vec3::new(0.0, -0.008, -0.018),
-            max: Vec3::new(0.223, 0.008, 0.018),
+            min: Vec3::new(0.0, -0.008, -0.020),
+            max: Vec3::new(0.228, 0.008, 0.020),
         },
         holes: vec![NamedHole {
             name: "motor_bore".into(),
             axis: 'y',
-            center: Vec3::new(0.206, 0.0, 0.0),
-            radius: 0.006,
+            center: Vec3::new(0.209, 0.0, 0.0),
+            radius: 0.0055,
             length: 0.011,
         }],
     }
@@ -1203,16 +1347,16 @@ mod tests {
     fn test_parametric_parts_sdf() {
         let bracket = part_cnc_servo_bracket();
         // Inside flange
-        assert!(bracket.sdf.eval(Vec3::new(0.006, 0.020, 0.026)) < 0.0);
+        assert!(bracket.sdf.eval(Vec3::new(0.006, 0.016, 0.028)) < 0.0);
         // Inside top servo bore hole -> outside solid (> 0)
-        assert!(bracket.sdf.eval(Vec3::new(0.098, 0.007, 0.026)) > 0.0);
+        assert!(bracket.sdf.eval(Vec3::new(0.102, 0.009, 0.028)) > 0.0);
         // Empty corner away from arm & flange -> outside (> 0)
-        assert!(bracket.sdf.eval(Vec3::new(0.100, 0.060, 0.026)) > 0.0);
+        assert!(bracket.sdf.eval(Vec3::new(0.100, 0.060, 0.028)) > 0.0);
 
         let hs = part_finned_heatsink();
-        assert!(hs.sdf.eval(Vec3::new(0.040, 0.004, 0.030)) < 0.0);
+        assert!(hs.sdf.eval(Vec3::new(0.048, 0.004, 0.034)) < 0.0);
         let arm = part_drone_arm();
-        assert!(arm.sdf.eval(Vec3::new(0.010, 0.0, 0.0)) < 0.0);
-        assert!(arm.sdf.eval(Vec3::new(0.206, 0.0, 0.0)) > 0.0); // motor bore hole
+        assert!(arm.sdf.eval(Vec3::new(0.005, 0.0, 0.0)) < 0.0);
+        assert!(arm.sdf.eval(Vec3::new(0.209, 0.0, 0.0)) > 0.0); // motor bore hole
     }
 }

@@ -300,7 +300,7 @@ pub fn execute_spec(spec: SimulationSpec, base_dir: Option<&Path>) -> Result<Exe
         element_kind: spec.element_kind,
         cell_size: spec.cell_size_m,
         surface_snap: spec.surface_snap,
-        smooth_iters: if spec.surface_snap { 4 } else { 0 },
+        smooth_iters: if spec.surface_snap { 6 } else { 0 },
         ..Default::default()
     };
 
@@ -555,12 +555,34 @@ pub fn resolve_anchor_faces(
             mesh.select_faces(|f| (f.centroid.x - bb.max.x).abs() <= sz.x * 0.08 && f.normal.x > 0.5)
         }
         "mount_holes" => {
-            // Collect all holes whose name contains "mount"
             let mut all = Vec::new();
             for h in holes.iter().filter(|h| h.name.contains("mount")) {
                 all.extend(resolve_anchor_faces(mesh, holes, &h.name)?);
             }
             all
+        }
+        "bolt_holes" | "bolts" => {
+            let mut all = Vec::new();
+            for h in holes
+                .iter()
+                .filter(|h| h.name.contains("bolt") || h.name.contains("mount"))
+            {
+                if let Ok(fs) = resolve_anchor_faces(mesh, holes, &h.name) {
+                    all.extend(fs);
+                }
+            }
+            all
+        }
+        "cpu_die" | "center_bottom" => {
+            let c = bb.center();
+            let rx = sz.x * 0.20;
+            let rz = sz.z * 0.26;
+            mesh.select_faces(|f| {
+                (f.centroid.y - bb.min.y).abs() <= tol_y
+                    && f.normal.y < -0.5
+                    && (f.centroid.x - c.x).abs() <= rx
+                    && (f.centroid.z - c.z).abs() <= rz
+            })
         }
         _ => {
             return Err(VoigtError::InvalidInput(format!(
