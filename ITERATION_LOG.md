@@ -32,3 +32,9 @@
   2. **悬臂梁端部受力弯曲**（HEX8 C3D8I 与 TET10）：相对 Euler-Bernoulli 与 Timoshenko 解析挠度误差 `< 2%`，且节点反力平衡精确闭合。
   3. **圆孔平板 Kirsch 应力集中**：通过贴体径向加密网格精确复现孔顶应力集中系数 $K_t \approx 3.03$（误差 `< 3%`）及孔侧 $-1.0p$ 压应力。
   4. **无约束/欠约束刚体奇异检测**：自由浮体与单点铰支均精准拦截并报 `SingularMatrix`。
+
+## v0.6.0 — 几何导入引擎（STL/OBJ/bary.scene.v1）、BVH 射线内外判定与参数化 CSG/SDF
+- 新增 `src/geometry.rs`：
+  - 二进制/ASCII `.stl` 自动识别读写与空间容差顶点焊接、Wavefront `.obj`（含四边形/多边形扇形三角化）、以及 `bary.scene.v1` JSON 内联网格直接导入。
+  - 水密性/流形性与闭合体积审计（`SurfaceAudit`），以及基于 BVH 加速的三方向无退化投票射线内外判定与最近表面点投影（`TriMeshOracle`）。
+  - 精确参数化 CSG / SDF 实体建模器（含光滑圆角融合 `SmoothUnion`、楔形加强筋 `TriPrismZ`、渐变悬臂梁 `TaperedBeamX`、通孔布尔减法），内置四大工程零件参数化模型（CNC 伺服电机悬臂支架、L 型承重角码、7 翅片铝合金散热器、四轴碳纤维无人机机臂）。

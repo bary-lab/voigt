@@ -1,5 +1,6 @@
 pub mod element;
 pub mod error;
+pub mod geometry;
 pub mod json;
 pub mod material;
 pub mod math;
