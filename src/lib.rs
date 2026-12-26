@@ -10,6 +10,7 @@ pub mod mesh;
 pub mod mesher;
 pub mod modal;
 pub mod parallel;
+pub mod render;
 pub mod sparse;
 pub mod structural;
 pub mod thermal;

@@ -77,3 +77,8 @@
 - 新增 `src/export.rs`：
   - 严格符合 ParaView VTK UnstructuredGrid XML 规范的 `.vtu` 导出器，支持 `VTK_TETRA (10)`、`VTK_QUADRATIC_TETRA (24)` 与 `VTK_HEXAHEDRON (12)` 单元类型，附带节点标量场（Von Mises 应力、第一主应力、位移幅值、温度、模态振型幅值）、节点矢量场（3D 位移与振型向量）与单元标量场。
   - 输出统一 `voigt.report.v1` JSON 结构化仿真报告（覆盖静力学、热传导/热力耦合、模态与 SIMP 拓扑优化）。
+
+## v1.3.0 — 纯 Rust 科学级 3D 软件渲染器与 PNG 编码器
+- 新增 `src/render.rs`：
+  - 内置 4 种科学色标（Google Turbo、Viridis、Inferno、Jet），采用**像素级标量插值查表**（避免顶点 RGB 插值导致的色彩浑浊与带状伪影），配合双光源工作室 Phong 着色、等值线微纹、网格线与特征折痕轮廓线，以及变形前透明幽灵线框对比层。
+  - 纯 Rust 零外部图像库 PNG 编码器（`flate2` Zlib 压缩 + 标准 IEEE CRC-32）。
