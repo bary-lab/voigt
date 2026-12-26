@@ -96,3 +96,8 @@
   - 支持声明式 `.vgt` 语法（`geometry: part/stl/obj/bary/box`、`mesh: hex8/tet4/tet10`、`material`、`fix(face="left")`、`load(face="top_hole", force=[0, -500N, 0])`、`gravity`、`heat_power`、`convection`、`point_mass`、`solve: static/thermal/thermo_elastic/modal/topopt`）。
   - 支持完整工程 SI 单位后缀自动换算（`mm`/`cm`/`m`、`N`/`kN`、`Pa`/`MPa`/`GPa`、`W`/`W/m2`/`W/m2K`、`C`/`K`、`kg`/`g`/`Hz`）。
   - 实现语义面与命名孔洞自动锚点解析器（支持 `left/right/top/bottom/front/back/fins/all/top_hole/mount_holes/motor_bore`），通过伺服支架端到端 DSL 执行单测。
+
+## v1.6.0 — AI 工程结构审计引擎（`eval` 定量失效诊断与加厚/倒角/换材建议）
+- 新增 `src/audit.rs`：
+  - 面向静力学、热传导/热力耦合与模态分析的确定性工程审计器（输出 `voigt.audit.v1` JSON）：自动判定 `PASS/WARNING/FAIL`、工程评分、安全系数与屈服比、空间聚类的 Top-3 薄弱热区 3D 坐标、以及局部应力集中系数估算 $K_{t,est}$。
+  - 基于真实材料力学缩放公式自动生成**定量修复建议**：弯曲/拉压壁厚增量（$t_{new}/t_{old} = \sqrt{FoS_{target}/FoS}$ 与毫米增量）、圆角减集中半径建议、强迫对流面积/换热系数增益、模态避频刚度提升倍数，以及遍历 11 种内置材料的“免改模换材替代方案表”（含预测安全系数、质量增减 %、成本倍率）。

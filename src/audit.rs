@@ -1,0 +1,665 @@
+use std::collections::BTreeMap;
+
+use crate::dsl::{ExecutedSimulation, SimulationOutcome, SolveSpec};
+use crate::json::JsonValue;
+use crate::material::{Material, builtin_materials};
+use crate::math::Vec3;
+use crate::mesh::VolumeMesh;
+use crate::modal::ModalResult;
+use crate::structural::StaticResult;
+use crate::thermal::ThermalResult;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuditVerdict {
+    Pass,
+    Warning,
+    Fail,
+}
+
+impl AuditVerdict {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            AuditVerdict::Pass => "PASS",
+            AuditVerdict::Warning => "WARNING",
+            AuditVerdict::Fail => "FAIL",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct HotspotInfo {
+    pub rank: usize,
+    pub value: f64,
+    pub unit: String,
+    pub position_mm: [f64; 3],
+}
+
+#[derive(Debug, Clone)]
+pub struct MaterialAlternative {
+    pub material_id: String,
+    pub name: String,
+    pub predicted_fos: f64,
+    pub mass_delta_pct: f64,
+    pub cost_ratio: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct RedesignAction {
+    pub category: String, // "THICKEN", "FILLET", "MATERIAL_SWAP", "COOLING", "STIFFEN_MODAL"
+    pub priority: String, // "CRITICAL", "RECOMMENDED", "OPTIMIZATION"
+    pub summary: String,
+    pub quantitative_detail: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct EngineeringAudit {
+    pub model_name: String,
+    pub analysis: String,
+    pub verdict: AuditVerdict,
+    pub score_0_100: u32,
+    pub target_safety_factor: f64,
+    pub min_safety_factor: Option<f64>,
+    pub yield_ratio: Option<f64>,
+    pub max_von_mises_mpa: Option<f64>,
+    pub max_displacement_mm: Option<f64>,
+    pub stress_concentration_est: Option<f64>,
+    pub max_temp_c: Option<f64>,
+    pub thermal_margin_c: Option<f64>,
+    pub first_natural_freq_hz: Option<f64>,
+    pub hotspots: Vec<HotspotInfo>,
+    pub recommendations: Vec<RedesignAction>,
+    pub material_alternatives: Vec<MaterialAlternative>,
+}
+
+impl EngineeringAudit {
+    pub fn to_json(&self) -> JsonValue {
+        let mut m = BTreeMap::new();
+        m.insert("schema".into(), JsonValue::String("voigt.audit.v1".into()));
+        m.insert("model".into(), JsonValue::String(self.model_name.clone()));
+        m.insert("analysis".into(), JsonValue::String(self.analysis.clone()));
+        m.insert(
+            "verdict".into(),
+            JsonValue::String(self.verdict.as_str().into()),
+        );
+        m.insert("score".into(), JsonValue::Number(self.score_0_100 as f64));
+        m.insert(
+            "target_safety_factor".into(),
+            JsonValue::Number(self.target_safety_factor),
+        );
+        if let Some(v) = self.min_safety_factor {
+            m.insert("min_safety_factor".into(), JsonValue::Number(r4(v)));
+        }
+        if let Some(v) = self.yield_ratio {
+            m.insert("yield_ratio".into(), JsonValue::Number(r4(v)));
+        }
+        if let Some(v) = self.max_von_mises_mpa {
+            m.insert("max_von_mises_mpa".into(), JsonValue::Number(r4(v)));
+        }
+        if let Some(v) = self.max_displacement_mm {
+            m.insert("max_displacement_mm".into(), JsonValue::Number(r4(v)));
+        }
+        if let Some(v) = self.stress_concentration_est {
+            m.insert("stress_concentration_kt_est".into(), JsonValue::Number(r4(v)));
+        }
+        if let Some(v) = self.max_temp_c {
+            m.insert("max_temp_c".into(), JsonValue::Number(r4(v)));
+        }
+        if let Some(v) = self.thermal_margin_c {
+            m.insert("thermal_margin_c".into(), JsonValue::Number(r4(v)));
+        }
+        if let Some(v) = self.first_natural_freq_hz {
+            m.insert("first_natural_freq_hz".into(), JsonValue::Number(r4(v)));
+        }
+
+        let hs: Vec<JsonValue> = self
+            .hotspots
+            .iter()
+            .map(|h| {
+                let mut hm = BTreeMap::new();
+                hm.insert("rank".into(), JsonValue::Number(h.rank as f64));
+                hm.insert("value".into(), JsonValue::Number(r4(h.value)));
+                hm.insert("unit".into(), JsonValue::String(h.unit.clone()));
+                hm.insert(
+                    "position_mm".into(),
+                    JsonValue::Array(
+                        h.position_mm
+                            .iter()
+                            .map(|&c| JsonValue::Number(r2(c)))
+                            .collect(),
+                    ),
+                );
+                JsonValue::Object(hm)
+            })
+            .collect();
+        m.insert("hotspots".into(), JsonValue::Array(hs));
+
+        let recs: Vec<JsonValue> = self
+            .recommendations
+            .iter()
+            .map(|r| {
+                let mut rm = BTreeMap::new();
+                rm.insert("category".into(), JsonValue::String(r.category.clone()));
+                rm.insert("priority".into(), JsonValue::String(r.priority.clone()));
+                rm.insert("summary".into(), JsonValue::String(r.summary.clone()));
+                rm.insert(
+                    "quantitative_detail".into(),
+                    JsonValue::String(r.quantitative_detail.clone()),
+                );
+                JsonValue::Object(rm)
+            })
+            .collect();
+        m.insert("recommendations".into(), JsonValue::Array(recs));
+
+        let alts: Vec<JsonValue> = self
+            .material_alternatives
+            .iter()
+            .map(|a| {
+                let mut am = BTreeMap::new();
+                am.insert("material".into(), JsonValue::String(a.material_id.clone()));
+                am.insert("name".into(), JsonValue::String(a.name.clone()));
+                am.insert("predicted_fos".into(), JsonValue::Number(r2(a.predicted_fos)));
+                am.insert(
+                    "mass_delta_pct".into(),
+                    JsonValue::Number(r2(a.mass_delta_pct)),
+                );
+                am.insert("cost_ratio".into(), JsonValue::Number(r2(a.cost_ratio)));
+                JsonValue::Object(am)
+            })
+            .collect();
+        m.insert("material_alternatives".into(), JsonValue::Array(alts));
+
+        JsonValue::Object(m)
+    }
+}
+
+/// Run comprehensive engineering audit on an executed DSL simulation.
+pub fn audit_executed_simulation(exec: &ExecutedSimulation) -> EngineeringAudit {
+    match &exec.outcome {
+        SimulationOutcome::Static(res) => {
+            let target = match exec.spec.solve {
+                SolveSpec::Static { target_fos } => target_fos,
+                _ => 2.0,
+            };
+            audit_static(&exec.spec.name, &exec.mesh, &exec.material, res, target)
+        }
+        SimulationOutcome::Thermal(th) => {
+            audit_thermal(&exec.spec.name, &exec.mesh, &exec.material, th, None, 2.0)
+        }
+        SimulationOutcome::ThermoElastic(th, st) => {
+            let target = match exec.spec.solve {
+                SolveSpec::ThermoElastic { target_fos, .. } => target_fos,
+                _ => 2.0,
+            };
+            audit_thermal(&exec.spec.name, &exec.mesh, &exec.material, th, Some(st), target)
+        }
+        SimulationOutcome::Modal(modal) => {
+            let ex = match exec.spec.solve {
+                SolveSpec::Modal { excitation_hz, .. } => excitation_hz,
+                _ => None,
+            };
+            audit_modal(&exec.spec.name, &exec.material, modal, ex)
+        }
+        SimulationOutcome::TopOpt(top) => audit_static(
+            &format!("{}_topopt", exec.spec.name),
+            &top.optimized_mesh,
+            &exec.material,
+            &top.optimized_static,
+            2.0,
+        ),
+    }
+}
+
+/// Deterministic AI structural engineering audit with quantitative thickness/fillet/material-swap advice!
+pub fn audit_static(
+    model_name: &str,
+    mesh: &VolumeMesh,
+    mat: &Material,
+    res: &StaticResult,
+    target_fos: f64,
+) -> EngineeringAudit {
+    let target_fos = target_fos.max(1.0);
+    let max_vm_mpa = res.max_von_mises * 1e-6;
+    let yield_mpa = mat.yield_strength * 1e-6;
+    let fos = res.min_safety_factor;
+    let yield_ratio = res.yield_ratio;
+    let max_disp_mm = res.max_displacement * 1e3;
+
+    // Spatial clustering for top-3 distinct stress hotspots
+    let diag = mesh.bbox().diagonal().max(1e-6);
+    let hotspots = extract_top_hotspots(&mesh.nodes, &res.nodal_von_mises, 1e-6, "MPa", diag * 0.14, 3);
+
+    // Estimate local stress concentration Kt = max_vm / 85th_percentile_vm
+    let mut sorted_vm = res.nodal_von_mises.clone();
+    sorted_vm.sort_by(|a, b| a.total_cmp(b));
+    let p85 = sorted_vm[(sorted_vm.len() * 85 / 100).min(sorted_vm.len().saturating_sub(1))]
+        .max(1e-3);
+    let kt_est = (res.max_von_mises / p85).clamp(1.0, 20.0);
+
+    let verdict = if fos >= target_fos {
+        AuditVerdict::Pass
+    } else if fos >= 1.15 {
+        AuditVerdict::Warning
+    } else {
+        AuditVerdict::Fail
+    };
+
+    let score = if fos >= target_fos * 1.25 {
+        100
+    } else if fos >= target_fos {
+        92
+    } else if fos >= 1.0 {
+        (50.0 + 40.0 * (fos - 1.0) / (target_fos - 1.0).max(0.1)).round() as u32
+    } else {
+        (45.0 * fos).round().clamp(5.0, 45.0) as u32
+    };
+
+    let mut recs = Vec::new();
+    let sz = mesh.bbox().size();
+    let char_thick_mm = sz.x.min(sz.y).min(sz.z) * 1e3;
+    let hot_mm = [
+        res.max_von_mises_pos.x * 1e3,
+        res.max_von_mises_pos.y * 1e3,
+        res.max_von_mises_pos.z * 1e3,
+    ];
+
+    if fos < target_fos {
+        // 1. Quantitative section thickening (bending modulus scaling: sigma ~ 1/t^2)
+        let ratio = (target_fos / fos.max(1e-6)).max(1.0);
+        let bend_mult = ratio.sqrt();
+        let axial_mult = ratio;
+        let delta_bend_mm = (bend_mult - 1.0) * char_thick_mm * 0.35;
+        recs.push(RedesignAction {
+            category: "THICKEN".into(),
+            priority: if fos < 1.15 { "CRITICAL" } else { "RECOMMENDED" }.into(),
+            summary: format!(
+                "Increase local cross-section thickness near ({:.1}, {:.1}, {:.1}) mm by +{:.0}% (~+{:.1} mm)",
+                hot_mm[0],
+                hot_mm[1],
+                hot_mm[2],
+                (bend_mult - 1.0) * 100.0,
+                delta_bend_mm.max(0.5)
+            ),
+            quantitative_detail: format!(
+                "Bending-dominated scaling requires t_new/t_old >= sqrt({target_fos:.2}/{fos:.2}) = {bend_mult:.2}x \
+                 (pure membrane/axial requires {axial_mult:.2}x) to drop Von Mises from {max_vm_mpa:.1} MPa to <= {:.1} MPa.",
+                yield_mpa / target_fos
+            ),
+        });
+    }
+
+    if kt_est > 2.1 {
+        let r_fillet = (char_thick_mm * 0.18).clamp(2.0, 12.0);
+        recs.push(RedesignAction {
+            category: "FILLET".into(),
+            priority: if fos < target_fos {
+                "CRITICAL"
+            } else {
+                "RECOMMENDED"
+            }
+            .into(),
+            summary: format!(
+                "Add R{:.1} mm stress-relief fillet or gusset rib at hotspot ({:.1}, {:.1}, {:.1}) mm",
+                r_fillet, hot_mm[0], hot_mm[1], hot_mm[2]
+            ),
+            quantitative_detail: format!(
+                "Local stress concentration ratio Kt_est = {kt_est:.2}x (peak {max_vm_mpa:.1} MPa vs P85 {:.1} MPa). \
+                 A smooth R{r_fillet:.1} mm fillet typically reduces peak notch stress by 25%-40% with < 2% mass penalty.",
+                p85 * 1e-6
+            ),
+        });
+    }
+
+    // Stiffness / precision deflection check
+    let span_mm = sz.x.max(sz.y).max(sz.z) * 1e3;
+    if max_disp_mm > span_mm / 250.0 {
+        recs.push(RedesignAction {
+            category: "STIFFEN".into(),
+            priority: "RECOMMENDED".into(),
+            summary: format!(
+                "High elastic deflection ({max_disp_mm:.3} mm = L/{:.0}); add triangular stiffening gussets",
+                span_mm / max_disp_mm.max(1e-6)
+            ),
+            quantitative_detail: format!(
+                "Deflection exceeds L/250 precision CNC threshold ({:.3} mm). Switching to higher-modulus alloy or adding ribs raises EI directly.",
+                span_mm / 250.0
+            ),
+        });
+    }
+
+    // Over-engineered weight reduction opportunity!
+    if fos > target_fos * 2.5 {
+        let save_pct = ((1.0 - (target_fos * 1.5 / fos).sqrt()) * 100.0).clamp(15.0, 50.0);
+        recs.push(RedesignAction {
+            category: "LIGHTWEIGHT".into(),
+            priority: "OPTIMIZATION".into(),
+            summary: format!(
+                "Structure is over-designed (FoS={fos:.2}x >> target {target_fos:.1}x); run SIMP topology optimization to cut ~{save_pct:.0}% mass"
+            ),
+            quantitative_detail: format!(
+                "Peak stress {max_vm_mpa:.1} MPa uses only {:.1}% of {} yield ({yield_mpa:.0} MPa). \
+                 Run `solve: topopt(volume={:.2})` to carve out zero-stress dead zones.",
+                yield_ratio * 100.0,
+                mat.id,
+                (1.0 - save_pct / 100.0).clamp(0.45, 0.80)
+            ),
+        });
+    }
+
+    // Material substitution matrix
+    let mut alts = Vec::new();
+    for cand in builtin_materials() {
+        if cand.id == mat.id {
+            continue;
+        }
+        // In linear elasticity under force control, stress is essentially independent of E (depends weakly on nu)
+        let pred_fos = if max_vm_mpa > 1e-6 {
+            (cand.yield_strength * 1e-6) / max_vm_mpa
+        } else {
+            999.0
+        };
+        let mass_delta_pct = (cand.density / mat.density - 1.0) * 100.0;
+        let cost_ratio = cand.relative_cost / mat.relative_cost.max(0.05);
+        if pred_fos >= target_fos && (pred_fos > fos * 1.15 || mass_delta_pct < -15.0) {
+            alts.push(MaterialAlternative {
+                material_id: cand.id,
+                name: cand.name,
+                predicted_fos: pred_fos,
+                mass_delta_pct,
+                cost_ratio,
+            });
+        }
+    }
+    alts.sort_by(|a, b| {
+        // Prefer lighter + stronger + cost-effective upgrades
+        let score_a = a.cost_ratio + (a.mass_delta_pct / 100.0).max(-0.5);
+        let score_b = b.cost_ratio + (b.mass_delta_pct / 100.0).max(-0.5);
+        score_a.total_cmp(&score_b)
+    });
+    alts.truncate(4);
+
+    if fos < target_fos {
+        if let Some(best) = alts.first() {
+            recs.push(RedesignAction {
+                category: "MATERIAL_SWAP".into(),
+                priority: "RECOMMENDED".into(),
+                summary: format!(
+                    "Drop-in material upgrade: {} -> {} raises FoS to {:.2}x (mass {:+.1}%, cost {:.1}x)",
+                    mat.id, best.material_id, best.predicted_fos, best.mass_delta_pct, best.cost_ratio
+                ),
+                quantitative_detail: format!(
+                    "Requires zero CAD geometry changes. {} achieves FoS={:.2}x >= target {:.1}x.",
+                    best.name, best.predicted_fos, target_fos
+                ),
+            });
+        }
+    }
+
+    EngineeringAudit {
+        model_name: model_name.into(),
+        analysis: "linear_static".into(),
+        verdict,
+        score_0_100: score,
+        target_safety_factor: target_fos,
+        min_safety_factor: Some(fos),
+        yield_ratio: Some(yield_ratio),
+        max_von_mises_mpa: Some(max_vm_mpa),
+        max_displacement_mm: Some(max_disp_mm),
+        stress_concentration_est: Some(kt_est),
+        max_temp_c: None,
+        thermal_margin_c: None,
+        first_natural_freq_hz: None,
+        hotspots,
+        recommendations: recs,
+        material_alternatives: alts,
+    }
+}
+
+/// Deterministic Thermal & Thermo-Elastic Engineering Audit.
+pub fn audit_thermal(
+    model_name: &str,
+    mesh: &VolumeMesh,
+    mat: &Material,
+    th: &ThermalResult,
+    coupled_static: Option<&StaticResult>,
+    target_fos: f64,
+) -> EngineeringAudit {
+    let margin_c = mat.max_service_temp_c - th.max_temp_c;
+    let diag = mesh.bbox().diagonal().max(1e-6);
+    let hotspots = extract_top_hotspots(&mesh.nodes, &th.temperatures_c, 1.0, "degC", diag * 0.15, 3);
+
+    let stress_ok = coupled_static
+        .map(|s| s.min_safety_factor >= target_fos)
+        .unwrap_or(true);
+    let verdict = if margin_c >= 15.0 && stress_ok {
+        AuditVerdict::Pass
+    } else if margin_c >= 0.0 && coupled_static.map(|s| s.min_safety_factor >= 1.1).unwrap_or(true) {
+        AuditVerdict::Warning
+    } else {
+        AuditVerdict::Fail
+    };
+
+    let mut recs = Vec::new();
+    if margin_c < 20.0 {
+        let target_t = (mat.max_service_temp_c - 20.0).max(45.0);
+        let amb_est = th.min_temp_c.min(25.0);
+        let boost = ((th.max_temp_c - amb_est) / (target_t - amb_est).max(5.0)).max(1.2);
+        recs.push(RedesignAction {
+            category: "COOLING".into(),
+            priority: if margin_c < 0.0 { "CRITICAL" } else { "RECOMMENDED" }.into(),
+            summary: format!(
+                "Increase convective cooling (h * A) by {:.2}x or add forced airflow to keep T_max <= {:.0} C",
+                boost, target_t
+            ),
+            quantitative_detail: format!(
+                "Peak temperature {:.1} C leaves only {:.1} C margin below {} limit ({:.0} C). \
+                 Switching to Copper_C110 (k=388 W/mK) cuts internal conductive Delta-T ({:.1} K) by 57%.",
+                th.max_temp_c,
+                margin_c,
+                mat.id,
+                mat.max_service_temp_c,
+                th.max_temp_c - th.min_temp_c
+            ),
+        });
+    }
+    if let Some(st) = coupled_static {
+        if st.min_safety_factor < target_fos {
+            recs.push(RedesignAction {
+                category: "THERMAL_RELIEF".into(),
+                priority: "RECOMMENDED".into(),
+                summary: format!(
+                    "Thermal expansion stress ({:.1} MPa, FoS={:.2}x) below target {target_fos:.1}x; use slotted mounting holes",
+                    st.max_von_mises * 1e-6,
+                    st.min_safety_factor
+                ),
+                quantitative_detail: format!(
+                    "Unconstrained thermal expansion is {:.3} mm (alpha={:.1}e-6/K). \
+                     Allowing sliding on one mounting bolt eliminates constrained thermal compression.",
+                    st.max_displacement * 1e3,
+                    mat.thermal_expansion * 1e6
+                ),
+            });
+        }
+    }
+
+    let score = match verdict {
+        AuditVerdict::Pass => 96,
+        AuditVerdict::Warning => 72,
+        AuditVerdict::Fail => 30,
+    };
+
+    EngineeringAudit {
+        model_name: model_name.into(),
+        analysis: if coupled_static.is_some() {
+            "thermo_elastic"
+        } else {
+            "thermal"
+        }
+        .into(),
+        verdict,
+        score_0_100: score,
+        target_safety_factor: target_fos,
+        min_safety_factor: coupled_static.map(|s| s.min_safety_factor),
+        yield_ratio: coupled_static.map(|s| s.yield_ratio),
+        max_von_mises_mpa: coupled_static.map(|s| s.max_von_mises * 1e-6),
+        max_displacement_mm: coupled_static.map(|s| s.max_displacement * 1e3),
+        stress_concentration_est: None,
+        max_temp_c: Some(th.max_temp_c),
+        thermal_margin_c: Some(margin_c),
+        first_natural_freq_hz: None,
+        hotspots,
+        recommendations: recs,
+        material_alternatives: Vec::new(),
+    }
+}
+
+/// Deterministic Modal Resonance & Harmonic Avoidance Engineering Audit.
+pub fn audit_modal(
+    model_name: &str,
+    mat: &Material,
+    modal: &ModalResult,
+    excitation_hz: Option<f64>,
+) -> EngineeringAudit {
+    let f1 = modal.modes.first().map(|m| m.frequency_hz).unwrap_or(0.0);
+    let mut verdict = AuditVerdict::Pass;
+    let mut score = 95u32;
+    let mut recs = Vec::new();
+
+    if let Some(f_ex) = excitation_hz {
+        // Check fundamental (1x) and 2-blade propeller harmonic (2x) against all extracted modes
+        for (h_mult, label) in [(1.0, "1X shaft"), (2.0, "2X blade-pass")] {
+            let f_target = f_ex * h_mult;
+            for m in &modal.modes {
+                let sep = (m.frequency_hz - f_target).abs() / f_target.max(1e-6);
+                if sep < 0.20 {
+                    verdict = AuditVerdict::Fail;
+                    score = 35;
+                    let req_stiff = (1.25 / (m.frequency_hz / f_target).max(0.1)).powi(2);
+                    recs.push(RedesignAction {
+                        category: "STIFFEN_MODAL".into(),
+                        priority: "CRITICAL".into(),
+                        summary: format!(
+                            "Mode {} ({:.1} Hz) collides with {label} excitation ({:.1} Hz, sep {:.1}% < 20%)",
+                            m.mode_index,
+                            m.frequency_hz,
+                            f_target,
+                            sep * 100.0
+                        ),
+                        quantitative_detail: format!(
+                            "Increase arm height by +{:.0}% (f ~ h) or raise EI/m by {req_stiff:.2}x to shift Mode {} above {:.1} Hz.",
+                            (1.25 * f_target / m.frequency_hz.max(1.0) - 1.0).max(0.15) * 100.0,
+                            m.mode_index,
+                            f_target * 1.25
+                        ),
+                    });
+                } else if sep < 0.30 && verdict == AuditVerdict::Pass {
+                    verdict = AuditVerdict::Warning;
+                    score = 75;
+                }
+            }
+        }
+        if recs.is_empty() {
+            recs.push(RedesignAction {
+                category: "RESONANCE_CLEAR".into(),
+                priority: "OPTIMIZATION".into(),
+                summary: format!(
+                    "All {} extracted modes clear {:.0} Hz excitation ({:.0} RPM) with > 20% frequency margin",
+                    modal.modes.len(),
+                    f_ex,
+                    f_ex * 60.0
+                ),
+                quantitative_detail: format!(
+                    "Fundamental Mode 1 = {f1:.1} Hz ({} total mass {:.3} kg).",
+                    mat.id, modal.total_mass_kg
+                ),
+            });
+        }
+    }
+
+    EngineeringAudit {
+        model_name: model_name.into(),
+        analysis: "modal".into(),
+        verdict,
+        score_0_100: score,
+        target_safety_factor: 1.25,
+        min_safety_factor: None,
+        yield_ratio: None,
+        max_von_mises_mpa: None,
+        max_displacement_mm: None,
+        stress_concentration_est: None,
+        max_temp_c: None,
+        thermal_margin_c: None,
+        first_natural_freq_hz: Some(f1),
+        hotspots: Vec::new(),
+        recommendations: recs,
+        material_alternatives: Vec::new(),
+    }
+}
+
+fn extract_top_hotspots(
+    nodes: &[Vec3],
+    values: &[f64],
+    unit_scale: f64,
+    unit: &str,
+    min_sep: f64,
+    max_count: usize,
+) -> Vec<HotspotInfo> {
+    let mut order: Vec<usize> = (0..values.len()).collect();
+    order.sort_by(|&a, &b| values[b].total_cmp(&values[a]));
+
+    let mut chosen: Vec<(usize, Vec3)> = Vec::new();
+    for ni in order {
+        let p = nodes[ni];
+        if chosen.iter().all(|(_, q)| (p - *q).norm() >= min_sep) {
+            chosen.push((ni, p));
+            if chosen.len() >= max_count {
+                break;
+            }
+        }
+    }
+    chosen
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (ni, p))| HotspotInfo {
+            rank: idx + 1,
+            value: values[ni] * unit_scale,
+            unit: unit.to_string(),
+            position_mm: [p.x * 1e3, p.y * 1e3, p.z * 1e3],
+        })
+        .collect()
+}
+
+fn r2(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
+}
+
+fn r4(v: f64) -> f64 {
+    (v * 1e4).round() / 1e4
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dsl::{execute_spec, parse_dsl};
+
+    #[test]
+    fn test_audit_detects_overload_and_recommends_fix() {
+        // Intentionally overload PLA bracket with 1200N -> MUST fail & emit THICKEN + MATERIAL_SWAP!
+        let dsl = r#"
+            model "overloaded_pla_bracket" {
+              geometry: part("cnc_servo_bracket")
+              mesh: hex8(size=8.0mm)
+              material: PLA
+              fix(face="left")
+              load(face="top_hole", force=[0, -2500N, 0])
+              solve: static(safety_factor=2.0)
+            }
+        "#;
+        let exec = execute_spec(parse_dsl(dsl).unwrap(), None).unwrap();
+        let audit = audit_executed_simulation(&exec);
+        assert_eq!(audit.verdict, AuditVerdict::Fail);
+        assert!(audit.recommendations.iter().any(|r| r.category == "THICKEN"));
+        assert!(audit.recommendations.iter().any(|r| r.category == "MATERIAL_SWAP"));
+        assert!(!audit.material_alternatives.is_empty());
+        assert!(audit.to_json().to_json_pretty().contains("voigt.audit.v1"));
+    }
+}

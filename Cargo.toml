@@ -1,6 +1,6 @@
 [package]
 name = "voigt"
-version = "1.5.0"
+version = "1.6.0"
 edition = "2024"
 description = "World-class AI-native headless pure-Rust 3D Finite Element Analysis (FEA) engine for structural, thermal, modal, and topology optimization."
 license = "MIT"
