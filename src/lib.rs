@@ -1,6 +1,7 @@
 pub mod amg;
 pub mod element;
 pub mod error;
+pub mod export;
 pub mod geometry;
 pub mod json;
 pub mod material;

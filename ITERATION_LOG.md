@@ -72,3 +72,8 @@
   - 实现完整 3D SIMP（Solid Isotropic Material with Penalization）柔度最小化拓扑优化：单元单位刚度矩阵预缓存 + PCG 热启动加速 + 网格无关圆锥灵敏度过滤（消除棋盘格畸变）+ 载荷/支座被动实体保护 + 优化准则（OC）二分体积约束迭代。
   - 自动按目标体积比提取连通镂空实体体网格（剥离孤岛），并在镂空后真实实体网格上自动重算一遍完整 3D 线弹性静力学（严格对比优化前后质量、最大 Von Mises 应力与安全系数）。
   - 通过 L 型承重角码 45% 减重拓扑优化端到端验证单测。
+
+## v1.2.0 — ParaView 标准 VTK（`.vtu` XML）与结构化 JSON 报告导出
+- 新增 `src/export.rs`：
+  - 严格符合 ParaView VTK UnstructuredGrid XML 规范的 `.vtu` 导出器，支持 `VTK_TETRA (10)`、`VTK_QUADRATIC_TETRA (24)` 与 `VTK_HEXAHEDRON (12)` 单元类型，附带节点标量场（Von Mises 应力、第一主应力、位移幅值、温度、模态振型幅值）、节点矢量场（3D 位移与振型向量）与单元标量场。
+  - 输出统一 `voigt.report.v1` JSON 结构化仿真报告（覆盖静力学、热传导/热力耦合、模态与 SIMP 拓扑优化）。
