@@ -105,3 +105,7 @@
 ## v1.7.0 — Slim 5 工具 MCP 服务器（JSON-RPC 2.0）与全功能无头 CLI
 - 新增 `src/mcp.rs`：标准 JSON-RPC 2.0 stdio MCP 服务器，暴露 5 个高杠杆精简工具：`voigt_inspect`、`voigt_mesh`、`voigt_solve`、`voigt_render`、`voigt_eval`，并通过协议初始化/工具列表/端到端调用自动化单测。
 - 升级 `src/main.rs`：提供完整命令行接口 `voigt run`、`voigt eval`、`voigt inspect`、`voigt materials`、`voigt mcp`，支持一键导出高清 PNG 报告、ParaView `.vtu`、JSON 与 `.stl`。
+
+## v1.8.0 — 工程案例一：CNC 伺服电机悬臂支架受力变形与应力云图（肉眼审图通过）
+- 新增 `examples/01_cnc_servo_bracket.vgt`（Al6061-T6，5,596 个共形 HEX8 C3D8I 单元，22,284 DOF，3 级 AMG-PCG 67 步收敛）。
+- 导出并肉眼审图 `examples/out/01_cnc_servo_bracket.png`（同时生成 `.vtu` / `.json` / `.stl`）：双三角加强筋根部呈现精准对称应力集中（`56.64 MPa` / `56.50 MPa`，安全系数 `4.87x`），悬臂端向下弯曲变形方向与幽灵线框对比直观准确，色标、KPI 卡片与标注箭头排版清晰无遮挡。

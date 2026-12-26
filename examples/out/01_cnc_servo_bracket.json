@@ -1,0 +1,23 @@
+{
+  "analysis": "linear_static",
+  "assembly_time_ms": 225.1505,
+  "dofs": 22284,
+  "elements": 5596,
+  "hotspot_mm": [72.1564, 15.0028, 48.9219],
+  "iterations": 67,
+  "mass_kg": 0.393495,
+  "material": "Al6061_T6",
+  "max_displacement_mm": 0.157745,
+  "max_principal_mpa": 59.2621,
+  "max_von_mises_mpa": 56.6437,
+  "min_principal_mpa": -28.5478,
+  "min_safety_factor": 4.8726,
+  "min_scaled_jacobian": 0.4178,
+  "model": "cnc_servo_bracket",
+  "nodes": 7428,
+  "schema": "voigt.report.v1",
+  "solve_time_ms": 2084.7462,
+  "solver": "PCG + AMG(3-level Block-GS)",
+  "yield_ratio": 0.2052,
+  "yield_strength_mpa": 276
+}

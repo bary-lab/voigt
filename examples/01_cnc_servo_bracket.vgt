@@ -1,0 +1,11 @@
+// Showcase 1: CNC 6061-T6 Servo Motor Cantilever Bracket
+// High-resolution conformal HEX8 (C3D8I) linear static structural analysis
+model "cnc_servo_bracket" {
+  geometry: part("cnc_servo_bracket")
+  mesh: hex8(size=3.0mm, snap=true)
+  material: Al6061_T6
+  fix(face="left")
+  load(face="top_hole", force=[0, -1800N, 0])
+  gravity: [0, -9.81, 0]
+  solve: static(safety_factor=2.0)
+}
