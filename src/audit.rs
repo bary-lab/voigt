@@ -524,7 +524,16 @@ pub fn audit_modal(
     let mut score = 95u32;
     let mut recs = Vec::new();
 
-    if let Some(f_ex) = excitation_hz {
+    if f1 <= 1e-2 {
+        verdict = AuditVerdict::Fail;
+        score = 10;
+        recs.push(RedesignAction {
+            category: "RIGID_BODY_MODE".into(),
+            priority: "CRITICAL".into(),
+            summary: format!("Zero-frequency rigid-body mode detected (f1 = {f1:.4} Hz); check boundary supports"),
+            quantitative_detail: "An unconstrained mechanism or numerical rank deficiency exists in the modal model.".into(),
+        });
+    } else if let Some(f_ex) = excitation_hz {
         // Check fundamental (1x) and 2-blade propeller harmonic (2x) against all extracted modes
         for (h_mult, label) in [(1.0, "1X shaft"), (2.0, "2X blade-pass")] {
             let f_target = f_ex * h_mult;

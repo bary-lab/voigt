@@ -1,0 +1,36 @@
+{
+  "analysis": "modal",
+  "elements": 1480,
+  "material": "CFRP",
+  "model": "drone_arm_modal",
+  "modes": [
+    {
+      "dominant_axis": "Y-Bending",
+      "frequency_hz": 172.1571,
+      "mode": 1,
+      "participation_xyz": [0, 0.5756, 0]
+    },
+    {
+      "dominant_axis": "Z-Bending",
+      "frequency_hz": 401.7245,
+      "mode": 2,
+      "participation_xyz": [0, 0, 0.593]
+    },
+    {
+      "dominant_axis": "Y-Bending",
+      "frequency_hz": 1592.0593,
+      "mode": 3,
+      "participation_xyz": [0, 0.1295, 0]
+    },
+    {
+      "dominant_axis": "Y-Bending",
+      "frequency_hz": 1806.6329,
+      "mode": 4,
+      "participation_xyz": [0, 0, 0]
+    }
+  ],
+  "nodes": 2390,
+  "schema": "voigt.report.v1",
+  "solve_time_ms": 805.1116,
+  "total_mass_kg": 0.150912
+}

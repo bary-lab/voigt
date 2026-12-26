@@ -7,9 +7,7 @@ use crate::material::Material;
 use crate::math::{Vec3, dense_symmetric_eigen};
 use crate::mesh::VolumeMesh;
 use crate::parallel::parallel_range_map;
-use crate::sparse::{
-    CsrMatrix, Ic0Preconditioner, PcgConfig, SkylineLdlt, TripletBuilder, pcg_solve,
-};
+use crate::sparse::{CsrMatrix, PcgConfig, SkylineLdlt, TripletBuilder, pcg_solve};
 use crate::structural::{
     NodeConstraint, StaticProblem, StructuralLoad, assemble_structural_stiffness, solve_static,
 };
@@ -186,51 +184,29 @@ pub fn assemble_structural_mass(
 /// Reusable solver operator for K_ff^{-1} * y during subspace iteration.
 enum LinearOperator {
     Direct(SkylineLdlt),
-    AmgPcg(CsrMatrix, AmgPreconditioner),
-    Ic0Pcg(CsrMatrix, Ic0Preconditioner),
+    AmgPcg(CsrMatrix, Box<AmgPreconditioner>),
 }
 
 impl LinearOperator {
     fn build(k_ff: &CsrMatrix) -> Result<Self> {
-        if k_ff.nrows <= 3200 {
+        if k_ff.nrows <= 12_000 {
             Ok(Self::Direct(SkylineLdlt::factorize(k_ff)?))
-        } else if k_ff.nrows <= 9000 {
-            if let Some(ic0) = Ic0Preconditioner::build(k_ff) {
-                Ok(Self::Ic0Pcg(k_ff.clone(), ic0))
-            } else {
-                let amg = AmgPreconditioner::build(k_ff, 1);
-                Ok(Self::AmgPcg(k_ff.clone(), amg))
-            }
         } else {
             let amg = AmgPreconditioner::build(k_ff, 1);
-            Ok(Self::AmgPcg(k_ff.clone(), amg))
+            Ok(Self::AmgPcg(k_ff.clone(), Box::new(amg)))
         }
     }
 
     fn solve(&self, rhs: &[f64]) -> Result<Vec<f64>> {
         match self {
             LinearOperator::Direct(fac) => Ok(fac.solve(rhs)),
-            LinearOperator::Ic0Pcg(k, pre) => {
-                let mut x = vec![0.0; k.nrows];
-                pcg_solve(
-                    k,
-                    rhs,
-                    &mut x,
-                    pre,
-                    PcgConfig {
-                        tol: 1e-10,
-                        max_iters: 8000,
-                    },
-                )?;
-                Ok(x)
-            }
             LinearOperator::AmgPcg(k, pre) => {
                 let mut x = vec![0.0; k.nrows];
                 pcg_solve(
                     k,
                     rhs,
                     &mut x,
-                    pre,
+                    pre.as_ref(),
                     PcgConfig {
                         tol: 1e-10,
                         max_iters: 4000,
@@ -439,18 +415,33 @@ pub fn solve_modal(mesh: &VolumeMesh, problem: &ModalProblem) -> Result<ModalRes
 
     for iter in 1..=problem.max_iters {
         iters_done = iter;
-        // 1. Y_j = M_ff * q_j and solve K_ff * x_j = Y_j
+        // 1. Y_j = M_ff * q_j, solve K_ff * x_j = Y_j, and M-normalize each column so diag(M_sub) == 1.0!
+        //    (Prevents 1/omega^4 floating-point underflow on stiff aerospace/CFRP structures!)
         let mut y_cols = Vec::with_capacity(p);
         let mut x_cols = Vec::with_capacity(p);
+        let mut mx_cols = Vec::with_capacity(p);
         for q_col in &q {
-            let y = m_ff.mul_vec(q_col);
-            let x = k_op.solve(&y)?;
+            let mut y = m_ff.mul_vec(q_col);
+            let mut x = k_op.solve(&y)?;
+            let mut mx = m_ff.mul_vec(&x);
+            let m_norm_sq: f64 = x.iter().zip(mx.iter()).map(|(&a, &b)| a * b).sum();
+            let scale = if m_norm_sq > 1e-300 {
+                1.0 / m_norm_sq.sqrt()
+            } else {
+                let l2 = x.iter().map(|a| a * a).sum::<f64>().sqrt().max(1e-300);
+                1.0 / l2
+            };
+            for i in 0..n_free {
+                x[i] *= scale;
+                y[i] *= scale;
+                mx[i] *= scale;
+            }
             y_cols.push(y);
             x_cols.push(x);
+            mx_cols.push(mx);
         }
 
-        // 2. Project K_sub = X^T * K * X = X^T * Y and M_sub = X^T * M * X
-        let mx_cols: Vec<Vec<f64>> = x_cols.iter().map(|x| m_ff.mul_vec(x)).collect();
+        // 2. Project K_sub = X^T * K * X = X^T * Y and M_sub = X^T * M * X (diag(M_sub) == 1.0)
         let mut k_sub = vec![0.0; p * p];
         let mut m_sub = vec![0.0; p * p];
         for i in 0..p {
