@@ -13,20 +13,25 @@ use crate::structural::StaticResult;
 use crate::thermal::ThermalResult;
 use crate::topopt::TopOptResult;
 
-// Dark Engineering Studio Palette (Ansys/COMSOL modern dark workstation aesthetic)
-const BG_TOP: [u8; 3] = [13, 19, 33];
-const BG_BOT: [u8; 3] = [22, 31, 49];
-const PANEL_BG: [u8; 3] = [20, 29, 46];
-const CARD_BG: [u8; 3] = [28, 39, 60];
-const BORDER: [u8; 3] = [56, 74, 104];
-const TEXT_PRIMARY: [u8; 3] = [241, 245, 249];
+// Cinema-Grade Dark Engineering Studio Palette (2.5K QHD 2400x1440)
+const BG_TOP: [u8; 3] = [10, 15, 28];
+const BG_BOT: [u8; 3] = [18, 26, 44];
+const VP_TOP: [u8; 3] = [14, 21, 36];
+const VP_BOT: [u8; 3] = [24, 34, 54];
+const VP_GLOW: [u8; 3] = [44, 64, 98];
+const PANEL_BG: [u8; 3] = [16, 24, 40];
+const CARD_BG: [u8; 3] = [24, 35, 56];
+const BORDER: [u8; 3] = [52, 70, 102];
+const TEXT_PRIMARY: [u8; 3] = [244, 247, 252];
 const TEXT_MUTED: [u8; 3] = [148, 163, 184];
 const ACCENT_CYAN: [u8; 3] = [56, 189, 248];
 const BADGE_PASS: [u8; 3] = [16, 185, 129];
 const BADGE_WARN: [u8; 3] = [245, 158, 11];
 const BADGE_FAIL: [u8; 3] = [239, 68, 68];
 
-/// Camera orientation preset for engineering reports.
+const W_QHD: usize = 2400;
+const H_QHD: usize = 1440;
+
 #[derive(Debug, Clone, Copy)]
 pub struct ViewAngle {
     pub azimuth_deg: f64,
@@ -42,7 +47,6 @@ impl Default for ViewAngle {
     }
 }
 
-/// Draw standard dark engineering studio header banner with Voigt mark + status badge.
 fn draw_header(
     canvas: &mut Canvas,
     title: &str,
@@ -50,34 +54,33 @@ fn draw_header(
     badge_text: &str,
     badge_color: [u8; 3],
 ) {
-    canvas.fill_rect(0, 0, canvas.width, 76, [15, 23, 42]);
-    canvas.fill_rect(0, 75, canvas.width, 2, BORDER);
-    // Brand pill
-    canvas.fill_rect(24, 18, 112, 38, [14, 116, 144]);
-    canvas.stroke_rect(24, 18, 112, 38, ACCENT_CYAN);
-    draw_text_centered(canvas, "VOIGT FEA", 80.0, 30.0, 14.0, 1.8, TEXT_PRIMARY);
+    canvas.fill_rect(0, 0, canvas.width, 108, [12, 18, 34]);
+    canvas.fill_rect(0, 106, canvas.width, 2, BORDER);
+    // Brand mark
+    canvas.fill_rect(34, 26, 164, 54, [14, 116, 144]);
+    canvas.stroke_rect(34, 26, 164, 54, ACCENT_CYAN);
+    draw_text_centered(canvas, "VOIGT FEA", 116.0, 43.0, 20.0, 2.5, TEXT_PRIMARY);
 
-    // Title & subtitle
-    draw_text(canvas, title, 154.0, 17.0, 18.0, 2.0, TEXT_PRIMARY);
-    draw_text(canvas, subtitle, 154.0, 45.0, 12.0, 1.35, TEXT_MUTED);
+    // Title & technical subtitle
+    draw_text(canvas, title, 224.0, 24.0, 26.0, 2.9, TEXT_PRIMARY);
+    draw_text(canvas, subtitle, 224.0, 64.0, 16.5, 1.85, TEXT_MUTED);
 
-    // Right status pill (dynamically sized for generous typography breathing room)
-    let text_w = measure_text_width(badge_text, 14.0);
-    let bw = ((text_w + 40.0).ceil() as usize).clamp(220, 400);
-    let bx = canvas.width - bw - 24;
-    canvas.fill_rect(bx, 18, bw, 38, badge_color);
+    // Dynamic-width status badge
+    let text_w = measure_text_width(badge_text, 20.0);
+    let bw = ((text_w + 56.0).ceil() as usize).clamp(300, 560);
+    let bx = canvas.width - bw - 34;
+    canvas.fill_rect(bx, 26, bw, 54, badge_color);
     draw_text_centered(
         canvas,
         badge_text,
         bx as f64 + bw as f64 * 0.5,
-        30.0,
-        14.0,
-        1.8,
+        43.0,
+        20.0,
+        2.5,
         [10, 15, 26],
     );
 }
 
-/// Draw crisp vertical scientific colorbar with ticks, unit label, and optional yield limit marker.
 #[allow(clippy::too_many_arguments)]
 fn draw_colorbar(
     canvas: &mut Canvas,
@@ -91,7 +94,15 @@ fn draw_colorbar(
     unit_title: &str,
     yield_marker: Option<f64>,
 ) {
-    draw_text(canvas, unit_title, x as f64, y as f64 - 24.0, 12.0, 1.5, TEXT_PRIMARY);
+    draw_text(
+        canvas,
+        unit_title,
+        x as f64,
+        y as f64 - 34.0,
+        17.0,
+        2.1,
+        TEXT_PRIMARY,
+    );
     for dy in 0..bar_h {
         let t = 1.0 - (dy as f64) / (bar_h.saturating_sub(1).max(1) as f64);
         let c = colormap.sample_u8(t);
@@ -109,9 +120,9 @@ fn draw_colorbar(
         canvas.draw_line_aa(
             (x + bar_w) as f64,
             ty,
-            (x + bar_w + 7) as f64,
+            (x + bar_w + 10) as f64,
             ty,
-            1.4,
+            2.0,
             TEXT_MUTED,
             1.0,
         );
@@ -125,10 +136,10 @@ fn draw_colorbar(
         draw_text(
             canvas,
             &label,
-            (x + bar_w + 13) as f64,
-            ty - 5.5,
-            11.0,
-            1.35,
+            (x + bar_w + 18) as f64,
+            ty - 8.0,
+            16.0,
+            1.9,
             TEXT_PRIMARY,
         );
     }
@@ -138,46 +149,44 @@ fn draw_colorbar(
             let frac = (y_val - s_min) / (s_max - s_min).max(1e-12);
             let ty = y as f64 + (1.0 - frac) * bar_h as f64;
             canvas.draw_line_aa(
-                x as f64 - 4.0,
+                x as f64 - 6.0,
                 ty,
-                (x + bar_w + 4) as f64,
+                (x + bar_w + 6) as f64,
                 ty,
-                2.2,
+                3.0,
                 [255, 255, 255],
                 1.0,
             );
             draw_text(
                 canvas,
                 "YIELD",
-                (x + bar_w + 56) as f64,
-                ty - 5.5,
-                10.0,
-                1.3,
+                (x + bar_w + 84) as f64,
+                ty - 7.5,
+                14.5,
+                1.9,
                 BADGE_FAIL,
             );
         }
     }
 }
 
-/// Draw an anti-aliased XYZ orientation triad in the bottom-left corner of a viewport.
 fn draw_orientation_triad(canvas: &mut Canvas, cam: &OrthoCamera, ox: f64, oy: f64, len: f64) {
     let axes = [
         (Vec3::new(1.0, 0.0, 0.0), [248, 113, 113], "X"),
         (Vec3::new(0.0, 1.0, 0.0), [74, 222, 128], "Y"),
         (Vec3::new(0.0, 0.0, 1.0), [96, 165, 250], "Z"),
     ];
-    canvas.draw_circle_aa(ox, oy, 3.0, TEXT_PRIMARY, 0.9);
+    canvas.draw_circle_aa(ox, oy, 4.5, TEXT_PRIMARY, 0.95);
     for (dir, col, lbl) in axes {
         let dx = dir.dot(cam.right) * len;
         let dy = -dir.dot(cam.up) * len;
-        canvas.draw_line_aa(ox, oy, ox + dx, oy + dy, 2.2, col, 1.0);
+        canvas.draw_line_aa(ox, oy, ox + dx, oy + dy, 3.0, col, 1.0);
         let tip_x = ox + dx * 1.24;
         let tip_y = oy + dy * 1.24;
-        draw_text_centered(canvas, lbl, tip_x, tip_y - 5.0, 11.0, 1.5, col);
+        draw_text_centered(canvas, lbl, tip_x, tip_y - 7.5, 16.0, 2.1, col);
     }
 }
 
-/// Draw a callout annotation arrow pointing from a clean non-overlapping label box directly to screen pixel `(tx, ty)`.
 #[allow(clippy::too_many_arguments)]
 fn draw_hotspot_callout(
     canvas: &mut Canvas,
@@ -188,26 +197,25 @@ fn draw_hotspot_callout(
     line2: &str,
     accent: [u8; 3],
 ) {
-    // Place callout box in the quadrant away from the target so it never obscures the peak!
-    let w1 = measure_text_width(line1, 12.0);
-    let w2 = measure_text_width(line2, 10.5);
-    let box_w = (w1.max(w2) + 26.0).max(220.0);
-    let box_h = 48.0;
-    let place_right = tx < (vp.x as f64 + vp.w as f64 * 0.58);
+    let w1 = measure_text_width(line1, 17.5);
+    let w2 = measure_text_width(line2, 15.0);
+    let box_w = (w1.max(w2) + 38.0).max(330.0);
+    let box_h = 72.0;
+
+    let place_right = tx < (vp.x as f64 + vp.w as f64 * 0.56);
     let place_above = ty > (vp.y as f64 + vp.h as f64 * 0.36);
 
     let bx = if place_right {
-        (tx + 54.0).min(vp.x as f64 + vp.w as f64 - box_w - 18.0)
+        (tx + 82.0).min(vp.x as f64 + vp.w as f64 - box_w - 24.0)
     } else {
-        (tx - box_w - 54.0).max(vp.x as f64 + 18.0)
+        (tx - box_w - 82.0).max(vp.x as f64 + 24.0)
     };
     let by = if place_above {
-        (ty - box_h - 46.0).max(vp.y as f64 + 18.0)
+        (ty - box_h - 68.0).max(vp.y as f64 + 64.0)
     } else {
-        (ty + 46.0).min(vp.y as f64 + vp.h as f64 - box_h - 18.0)
+        (ty + 68.0).min(vp.y as f64 + vp.h as f64 - box_h - 24.0)
     };
 
-    // Anchor corner of box closest to target
     let ax = if tx < bx {
         bx
     } else if tx > bx + box_w {
@@ -223,8 +231,7 @@ fn draw_hotspot_callout(
         ty
     };
 
-    // Leader line + arrowhead + target bullseye
-    canvas.draw_line_aa(ax, ay, tx, ty, 2.2, accent, 0.95);
+    canvas.draw_line_aa(ax, ay, tx, ty, 3.0, accent, 0.96);
     let dir_x = ax - tx;
     let dir_y = ay - ty;
     let len = (dir_x * dir_x + dir_y * dir_y).sqrt().max(1e-6);
@@ -232,14 +239,14 @@ fn draw_hotspot_callout(
     let uy = dir_y / len;
     let px = -uy;
     let py = ux;
-    let ah = 11.0;
-    let aw = 5.0;
+    let ah = 16.0;
+    let aw = 7.0;
     canvas.draw_line_aa(
         tx,
         ty,
         tx + ux * ah + px * aw,
         ty + uy * ah + py * aw,
-        2.2,
+        3.0,
         accent,
         1.0,
     );
@@ -248,20 +255,19 @@ fn draw_hotspot_callout(
         ty,
         tx + ux * ah - px * aw,
         ty + uy * ah - py * aw,
-        2.2,
+        3.0,
         accent,
         1.0,
     );
-    canvas.draw_circle_aa(tx, ty, 6.5, [255, 255, 255], 0.95);
-    canvas.draw_circle_aa(tx, ty, 4.0, accent, 1.0);
+    canvas.draw_circle_aa(tx, ty, 9.5, [255, 255, 255], 0.96);
+    canvas.draw_circle_aa(tx, ty, 5.8, accent, 1.0);
 
-    // Label card
     canvas.fill_rect_alpha(
         bx as usize,
         by as usize,
         box_w as usize,
         box_h as usize,
-        [15, 23, 42],
+        [12, 18, 32],
         0.92,
     );
     canvas.stroke_rect(
@@ -271,8 +277,8 @@ fn draw_hotspot_callout(
         box_h as usize,
         accent,
     );
-    draw_text(canvas, line1, bx + 10.0, by + 9.0, 12.0, 1.6, accent);
-    draw_text(canvas, line2, bx + 10.0, by + 28.0, 10.5, 1.3, TEXT_PRIMARY);
+    draw_text(canvas, line1, bx + 16.0, by + 13.0, 17.5, 2.2, accent);
+    draw_text(canvas, line2, bx + 16.0, by + 42.0, 15.0, 1.85, TEXT_PRIMARY);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -288,18 +294,32 @@ fn draw_kpi_card(
 ) {
     canvas.fill_rect(x, y, w, h, CARD_BG);
     canvas.stroke_rect(x, y, w, h, BORDER);
-    draw_text(canvas, label, x as f64 + 12.0, y as f64 + 10.0, 10.0, 1.25, TEXT_MUTED);
-    draw_text(canvas, value, x as f64 + 12.0, y as f64 + 28.0, 15.0, 1.85, val_color);
+    draw_text(
+        canvas,
+        label,
+        x as f64 + 18.0,
+        y as f64 + 14.0,
+        14.0,
+        1.7,
+        TEXT_MUTED,
+    );
+    draw_text(
+        canvas,
+        value,
+        x as f64 + 18.0,
+        y as f64 + 42.0,
+        22.0,
+        2.6,
+        val_color,
+    );
 }
 
-/// Auto-compute visually intuitive deformation magnification factor (~7–10% of part diagonal).
 pub fn auto_deform_scale(mesh: &VolumeMesh, max_disp: f64) -> f64 {
     let diag = mesh.bbox().diagonal().max(1e-6);
     if max_disp <= 1e-12 {
         return 0.0;
     }
-    let raw = (0.085 * diag) / max_disp;
-    // Round to a clean engineering scale factor (1, 2, 5, 10, 20, 25, 50, 100, ...)
+    let raw = (0.080 * diag) / max_disp;
     let pow10 = 10.0_f64.powf(raw.log10().floor());
     let mant = raw / pow10;
     let nice = if mant < 1.5 {
@@ -314,7 +334,7 @@ pub fn auto_deform_scale(mesh: &VolumeMesh, max_disp: f64) -> f64 {
     (nice * pow10).clamp(1.0, 10_000.0)
 }
 
-/// Render Report Type 1: Linear Static Structural Von Mises + Magnified Deformed vs Undeformed Ghost PNG!
+/// Render Report Type 1: 2.5K QHD Linear Static Von Mises + Magnified Deformed vs Ghost + Zoomed Hotspot Detail Inset!
 #[allow(clippy::too_many_arguments)]
 pub fn render_static_report_png(
     out_path: &Path,
@@ -326,10 +346,10 @@ pub fn render_static_report_png(
     colormap: Colormap,
     custom_deform_scale: Option<f64>,
 ) -> Result<()> {
-    let w = 1600usize;
-    let h = 960usize;
+    let w = W_QHD;
+    let h = H_QHD;
     let mut canvas = Canvas::new(w, h, BG_TOP);
-    canvas.fill_gradient_rect(0, 76, w, h - 76, BG_TOP, BG_BOT);
+    canvas.fill_gradient_rect(0, 108, w, h - 108, BG_TOP, BG_BOT);
 
     let (badge_txt, badge_col) = if res.min_safety_factor >= 2.0 {
         (format!("FOS {:.2} - PASS", res.min_safety_factor), BADGE_PASS)
@@ -340,7 +360,7 @@ pub fn render_static_report_png(
     };
 
     let subtitle = format!(
-        "MATERIAL: {} | ELEMENTS: {} | DOFS: {} | SOLVER: {} ({:.0} MS)",
+        "MATERIAL: {} | ELEMENTS: {} | DOFS: {} | SOLVER: {} ({:.0} MS) | 2X SSAA + SSAO",
         mat.id,
         mesh.num_elements(),
         mesh.num_nodes() * 3,
@@ -351,16 +371,16 @@ pub fn render_static_report_png(
 
     // Main 3D viewport (left/center)
     let vp = Viewport {
-        x: 24,
-        y: 96,
-        w: 1180,
-        h: 816,
+        x: 34,
+        y: 136,
+        w: 1796,
+        h: 1236,
     };
-    canvas.fill_gradient_rect(vp.x, vp.y, vp.w, vp.h, [17, 24, 39], [28, 38, 56]);
+    canvas.fill_studio_backdrop(vp.x, vp.y, vp.w, vp.h, VP_TOP, VP_BOT, VP_GLOW);
     canvas.stroke_rect(vp.x, vp.y, vp.w, vp.h, BORDER);
 
-    let deform_scale = custom_deform_scale.unwrap_or_else(|| auto_deform_scale(mesh, res.max_displacement));
-    // Frame both undeformed & deformed vertices so zero clipping occurs!
+    let deform_scale =
+        custom_deform_scale.unwrap_or_else(|| auto_deform_scale(mesh, res.max_displacement));
     let mut all_pts = mesh.nodes.clone();
     for (p, &d) in mesh.nodes.iter().zip(res.displacements.iter()) {
         all_pts.push(*p + d * deform_scale);
@@ -381,30 +401,81 @@ pub fn render_static_report_png(
             scalar_max: s_max,
             deform_scale,
             show_undeformed_ghost: true,
-            show_mesh_edges: true,
+            show_mesh_edges: false,
             show_feature_edges: true,
             show_iso_contours: true,
+            ultra_quality: true,
         },
     );
 
-    // Viewport legend tags
+    // Secondary bottom-right orthographic side-elevation / hotspot zoom inset!
+    let inset_vp = Viewport {
+        x: vp.x + vp.w - 430,
+        y: vp.y + vp.h - 330,
+        w: 406,
+        h: 306,
+    };
+    canvas.fill_studio_backdrop(
+        inset_vp.x,
+        inset_vp.y,
+        inset_vp.w,
+        inset_vp.h,
+        [11, 17, 30],
+        [20, 29, 46],
+        [38, 56, 86],
+    );
+    let cam_inset = OrthoCamera::auto_frame(&all_pts, inset_vp, 8.0, 8.0, 0.78);
+    render_mesh_contour(
+        &mut canvas,
+        mesh,
+        &vm_mpa,
+        Some(&res.displacements),
+        &cam_inset,
+        &MeshRenderOptions {
+            colormap,
+            scalar_min: 0.0,
+            scalar_max: s_max,
+            deform_scale,
+            show_undeformed_ghost: true,
+            show_mesh_edges: false,
+            show_feature_edges: true,
+            show_iso_contours: true,
+            ultra_quality: true,
+        },
+    );
+    canvas.stroke_rect(inset_vp.x, inset_vp.y, inset_vp.w, inset_vp.h, ACCENT_CYAN);
+    draw_text(
+        &mut canvas,
+        "SIDE DEFLECTION VIEW",
+        inset_vp.x as f64 + 14.0,
+        inset_vp.y as f64 + 12.0,
+        13.5,
+        1.7,
+        ACCENT_CYAN,
+    );
+
     draw_text(
         &mut canvas,
         &format!(
             "VON MISES STRESS CONTOUR | DEFORMED X{:.0} + UNDEFORMED GHOST",
             deform_scale
         ),
-        vp.x as f64 + 16.0,
-        vp.y as f64 + 16.0,
-        12.0,
-        1.45,
+        vp.x as f64 + 22.0,
+        vp.y as f64 + 22.0,
+        17.0,
+        2.0,
         TEXT_MUTED,
     );
-    draw_orientation_triad(&mut canvas, &cam, vp.x as f64 + 62.0, (vp.y + vp.h) as f64 - 62.0, 36.0);
+    draw_orientation_triad(
+        &mut canvas,
+        &cam,
+        vp.x as f64 + 86.0,
+        (vp.y + vp.h) as f64 - 86.0,
+        52.0,
+    );
 
-    // Max-stress callout arrow pointing to exact deformed hotspot pixel!
-    let hot_world =
-        mesh.nodes[res.max_von_mises_node] + res.displacements[res.max_von_mises_node] * deform_scale;
+    let hot_world = mesh.nodes[res.max_von_mises_node]
+        + res.displacements[res.max_von_mises_node] * deform_scale;
     let hot_px = cam.project(hot_world);
     draw_hotspot_callout(
         &mut canvas,
@@ -421,18 +492,18 @@ pub fn render_static_report_png(
         [248, 113, 113],
     );
 
-    // Right sidebar panel (Colorbar + KPI cards)
-    let sx = 1224usize;
-    let sw = w - sx - 24;
-    canvas.fill_rect(sx, 96, sw, 816, PANEL_BG);
-    canvas.stroke_rect(sx, 96, sw, 816, BORDER);
+    // Right sidebar panel
+    let sx = 1858usize;
+    let sw = w - sx - 34;
+    canvas.fill_rect(sx, 136, sw, 1236, PANEL_BG);
+    canvas.stroke_rect(sx, 136, sw, 1236, BORDER);
 
     draw_colorbar(
         &mut canvas,
-        sx + 26,
-        142,
-        34,
-        360,
+        sx + 38,
+        204,
+        48,
+        540,
         colormap,
         0.0,
         s_max,
@@ -440,15 +511,14 @@ pub fn render_static_report_png(
         Some(mat.yield_strength * 1e-6),
     );
 
-    // KPI Cards below colorbar
-    let card_x = sx + 18;
-    let card_w = sw - 36;
+    let card_x = sx + 26;
+    let card_w = sw - 52;
     draw_kpi_card(
         &mut canvas,
         card_x,
-        534,
+        792,
         card_w,
-        56,
+        84,
         "MAX VON MISES STRESS",
         &format!("{:.2} MPA", res.max_von_mises * 1e-6),
         [251, 146, 60],
@@ -456,19 +526,23 @@ pub fn render_static_report_png(
     draw_kpi_card(
         &mut canvas,
         card_x,
-        600,
+        894,
         card_w,
-        56,
+        84,
         "SAFETY FACTOR (YIELD)",
-        &format!("{:.2}X  ({:.0} MPA)", res.min_safety_factor, mat.yield_strength * 1e-6),
+        &format!(
+            "{:.2}X  ({:.0} MPA)",
+            res.min_safety_factor,
+            mat.yield_strength * 1e-6
+        ),
         badge_col,
     );
     draw_kpi_card(
         &mut canvas,
         card_x,
-        666,
+        996,
         card_w,
-        56,
+        84,
         "MAX DISPLACEMENT",
         &format!("{:.3} MM", res.max_displacement * 1e3),
         ACCENT_CYAN,
@@ -476,48 +550,51 @@ pub fn render_static_report_png(
     draw_kpi_card(
         &mut canvas,
         card_x,
-        732,
+        1098,
         card_w,
-        56,
-        "PART MASS / LOAD",
-        &format!("{:.3} KG / {:.0} N", res.total_mass_kg, res.applied_force_sum.norm()),
+        84,
+        "PART MASS / APPLIED LOAD",
+        &format!(
+            "{:.3} KG / {:.0} N",
+            res.total_mass_kg,
+            res.applied_force_sum.norm()
+        ),
         TEXT_PRIMARY,
     );
     draw_kpi_card(
         &mut canvas,
         card_x,
-        798,
+        1200,
         card_w,
-        56,
+        84,
         "SOLVER CONVERGENCE",
-        &format!("{} ITERS | {:.1} MS", res.iterations, res.solve_time_ms),
+        &format!("{} ITERS | {:.0} MS", res.iterations, res.solve_time_ms),
         TEXT_MUTED,
     );
 
-    // Footer bar
     draw_text(
         &mut canvas,
-        "VOIGT PURE-RUST HEADLESS FEA ENGINE | TRUE 3D ELASTICITY (C3D8I / TET10) | ZERO EXTERNAL SOLVERS",
-        24.0,
-        930.0,
-        10.5,
-        1.25,
+        "VOIGT PURE-RUST HEADLESS FEA ENGINE | C3D8I / TET10 | SMOOTH PHONG + 2X SSAA + VOGEL-DISK SSAO",
+        34.0,
+        1396.0,
+        15.0,
+        1.75,
         TEXT_MUTED,
     );
     draw_text_right(
         &mut canvas,
-        &format!("COLORMAP: {}", colormap.name()),
-        (w - 24) as f64,
-        930.0,
-        10.5,
-        1.25,
+        &format!("COLORMAP: {} | 2400X1440 QHD", colormap.name()),
+        (w - 34) as f64,
+        1396.0,
+        15.0,
+        1.75,
         TEXT_MUTED,
     );
 
     canvas.write_png(out_path)
 }
 
-/// Render Report Type 2: SIMP Topology Optimization Side-by-Side Before vs After PNG!
+/// Render Report Type 2: 2.5K QHD SIMP Topology Optimization Side-by-Side Before vs Organic After PNG!
 pub fn render_topopt_comparison_png(
     out_path: &Path,
     title: &str,
@@ -526,38 +603,39 @@ pub fn render_topopt_comparison_png(
     res: &TopOptResult,
     view: ViewAngle,
 ) -> Result<()> {
-    let w = 1600usize;
-    let h = 960usize;
+    let w = W_QHD;
+    let h = H_QHD;
     let mut canvas = Canvas::new(w, h, BG_TOP);
-    canvas.fill_gradient_rect(0, 76, w, h - 76, BG_TOP, BG_BOT);
+    canvas.fill_gradient_rect(0, 108, w, h - 108, BG_TOP, BG_BOT);
 
     let badge = format!("MASS -{:.1}% | PASS", res.mass_reduction_pct);
     let subtitle = format!(
-        "3D SIMP HEAVISIDE TOPOLOGY OPTIMIZATION | MATERIAL: {} | {} ITERS | TOTAL {:.0} MS",
+        "3D SIMP HEAVISIDE TOPOLOGY OPTIMIZATION | {} | {} -> {} ELEMS | {} ITERS ({:.1} S)",
         mat.id,
+        baseline_mesh.num_elements(),
+        res.optimized_mesh.num_elements(),
         res.history.len(),
-        res.total_time_ms
+        res.total_time_ms * 1e-3
     );
     draw_header(&mut canvas, title, &subtitle, &badge, BADGE_PASS);
 
     let vp_left = Viewport {
-        x: 24,
-        y: 96,
-        w: 635,
-        h: 680,
+        x: 34,
+        y: 136,
+        w: 960,
+        h: 1024,
     };
     let vp_right = Viewport {
-        x: 675,
-        y: 96,
-        w: 635,
-        h: 680,
+        x: 1018,
+        y: 136,
+        w: 960,
+        h: 1024,
     };
     for vp in [vp_left, vp_right] {
-        canvas.fill_gradient_rect(vp.x, vp.y, vp.w, vp.h, [17, 24, 39], [28, 38, 56]);
+        canvas.fill_studio_backdrop(vp.x, vp.y, vp.w, vp.h, VP_TOP, VP_BOT, VP_GLOW);
         canvas.stroke_rect(vp.x, vp.y, vp.w, vp.h, BORDER);
     }
 
-    // Shared stress scale across both panels for honest apples-to-apples comparison!
     let s_max = (res
         .baseline_static
         .max_von_mises
@@ -591,9 +669,10 @@ pub fn render_topopt_comparison_png(
             scalar_max: s_max,
             deform_scale: 0.0,
             show_undeformed_ghost: false,
-            show_mesh_edges: true,
+            show_mesh_edges: false,
             show_feature_edges: true,
             show_iso_contours: true,
+            ultra_quality: true,
         },
     );
     draw_text(
@@ -603,10 +682,10 @@ pub fn render_topopt_comparison_png(
             res.baseline_static.total_mass_kg,
             baseline_mesh.num_elements()
         ),
-        vp_left.x as f64 + 14.0,
-        vp_left.y as f64 + 16.0,
-        12.0,
-        1.5,
+        vp_left.x as f64 + 22.0,
+        vp_left.y as f64 + 22.0,
+        17.0,
+        2.1,
         TEXT_PRIMARY,
     );
     let hot_l = cam_l.project(res.baseline_static.max_von_mises_pos);
@@ -619,9 +698,15 @@ pub fn render_topopt_comparison_png(
         &format!("FOS = {:.2}X", res.baseline_static.min_safety_factor),
         ACCENT_CYAN,
     );
-    draw_orientation_triad(&mut canvas, &cam_l, vp_left.x as f64 + 54.0, (vp_left.y + vp_left.h) as f64 - 54.0, 30.0);
+    draw_orientation_triad(
+        &mut canvas,
+        &cam_l,
+        vp_left.x as f64 + 78.0,
+        (vp_left.y + vp_left.h) as f64 - 78.0,
+        44.0,
+    );
 
-    // Right: Optimized hollowed mesh (same framing center & scale as baseline!)
+    // Right: Optimized smooth organic generative-design mesh
     canvas.clear_z();
     let cam_r = OrthoCamera::auto_frame(
         &baseline_mesh.nodes,
@@ -648,23 +733,24 @@ pub fn render_topopt_comparison_png(
             scalar_max: s_max,
             deform_scale: 0.0,
             show_undeformed_ghost: false,
-            show_mesh_edges: true,
+            show_mesh_edges: false,
             show_feature_edges: true,
             show_iso_contours: true,
+            ultra_quality: true,
         },
     );
     draw_text(
         &mut canvas,
         &format!(
-            "AFTER: SIMP -{:.1}% WEIGHT ({:.3} KG | {} ELEMS)",
+            "AFTER: ORGANIC SIMP -{:.1}% MASS ({:.3} KG | {} ELEMS)",
             res.mass_reduction_pct,
             res.optimized_static.total_mass_kg,
             res.optimized_mesh.num_elements()
         ),
-        vp_right.x as f64 + 14.0,
-        vp_right.y as f64 + 16.0,
-        12.0,
-        1.5,
+        vp_right.x as f64 + 22.0,
+        vp_right.y as f64 + 22.0,
+        17.0,
+        2.1,
         BADGE_PASS,
     );
     let hot_r = cam_r.project(res.optimized_static.max_von_mises_pos);
@@ -674,21 +760,24 @@ pub fn render_topopt_comparison_png(
         hot_r[0],
         hot_r[1],
         &format!("OPT MAX: {:.1} MPA", res.optimized_static.max_von_mises * 1e-6),
-        &format!("FOS = {:.2}X (RE-SOLVED)", res.optimized_static.min_safety_factor),
+        &format!(
+            "FOS = {:.2}X (FEA RE-VERIFIED)",
+            res.optimized_static.min_safety_factor
+        ),
         [251, 146, 60],
     );
 
     // Right shared colorbar panel
-    let sx = 1326usize;
-    let sw = w - sx - 24;
-    canvas.fill_rect(sx, 96, sw, 680, PANEL_BG);
-    canvas.stroke_rect(sx, 96, sw, 680, BORDER);
+    let sx = 2002usize;
+    let sw = w - sx - 34;
+    canvas.fill_rect(sx, 136, sw, 1024, PANEL_BG);
+    canvas.stroke_rect(sx, 136, sw, 1024, BORDER);
     draw_colorbar(
         &mut canvas,
-        sx + 26,
-        152,
-        34,
-        540,
+        sx + 38,
+        214,
+        48,
+        820,
         Colormap::Turbo,
         0.0,
         s_max,
@@ -697,37 +786,39 @@ pub fn render_topopt_comparison_png(
     );
 
     // Bottom KPI summary strip
-    let ky = 794usize;
-    let kw = 372usize;
+    let ky = 1188usize;
+    let kw = 564usize;
     draw_kpi_card(
         &mut canvas,
-        24,
+        34,
         ky,
         kw,
-        110,
-        "WEIGHT REDUCTION (SIMP)",
+        172,
+        "WEIGHT REDUCTION (3D SIMP)",
         &format!("-{:.1}% MASS", res.mass_reduction_pct),
         BADGE_PASS,
     );
     draw_text(
         &mut canvas,
         &format!(
-            "{:.3} KG -> {:.3} KG",
-            res.baseline_static.total_mass_kg, res.optimized_static.total_mass_kg
+            "{:.3} KG -> {:.3} KG ({} SOLID ELEMENTS)",
+            res.baseline_static.total_mass_kg,
+            res.optimized_static.total_mass_kg,
+            res.optimized_mesh.num_elements()
         ),
-        36.0,
-        (ky + 68) as f64,
-        12.0,
-        1.35,
+        52.0,
+        (ky + 106) as f64,
+        16.0,
+        1.85,
         TEXT_MUTED,
     );
 
     draw_kpi_card(
         &mut canvas,
-        412,
+        622,
         ky,
         kw,
-        110,
+        172,
         "PEAK VON MISES (BEFORE -> AFTER)",
         &format!(
             "{:.1} -> {:.1} MPA",
@@ -738,20 +829,24 @@ pub fn render_topopt_comparison_png(
     );
     draw_text(
         &mut canvas,
-        &format!("YIELD LIMIT: {:.0} MPA ({})", mat.yield_strength * 1e-6, mat.id),
-        424.0,
-        (ky + 68) as f64,
-        12.0,
-        1.35,
+        &format!(
+            "YIELD LIMIT: {:.0} MPA ({}) | SHARED SCALE",
+            mat.yield_strength * 1e-6,
+            mat.id
+        ),
+        640.0,
+        (ky + 106) as f64,
+        16.0,
+        1.85,
         TEXT_MUTED,
     );
 
     draw_kpi_card(
         &mut canvas,
-        800,
+        1210,
         ky,
         kw,
-        110,
+        172,
         "SAFETY FACTOR (RE-SOLVED)",
         &format!(
             "{:.2}X -> {:.2}X",
@@ -766,47 +861,47 @@ pub fn render_topopt_comparison_png(
             res.baseline_static.max_displacement * 1e3,
             res.optimized_static.max_displacement * 1e3
         ),
-        812.0,
-        (ky + 68) as f64,
-        12.0,
-        1.35,
+        1228.0,
+        (ky + 106) as f64,
+        16.0,
+        1.85,
         TEXT_MUTED,
     );
 
     draw_kpi_card(
         &mut canvas,
-        1188,
+        1798,
         ky,
-        388,
-        110,
+        568,
+        172,
         "OPTIMIZATION CONVERGENCE",
         &format!("{} OC ITERS", res.history.len()),
         TEXT_PRIMARY,
     );
     draw_text(
         &mut canvas,
-        &format!("WALL TIME: {:.0} MS (PURE RUST)", res.total_time_ms),
-        1200.0,
-        (ky + 68) as f64,
-        12.0,
-        1.35,
+        &format!("WALL TIME: {:.1} S (PURE RUST AMG)", res.total_time_ms * 1e-3),
+        1816.0,
+        (ky + 106) as f64,
+        16.0,
+        1.85,
         TEXT_MUTED,
     );
 
     draw_text(
         &mut canvas,
-        "VOIGT PURE-RUST 3D SIMP TOPOLOGY OPTIMIZER | BOURDIN FILTER + HEAVISIDE 0/1 PROJECTION + FULL FEA RE-VERIFY",
-        24.0,
-        926.0,
-        10.5,
-        1.25,
+        "VOIGT PURE-RUST 3D SIMP TOPOLOGY OPTIMIZER | BOURDIN FILTER + HEAVISIDE 0/1 + ORGANIC SURFACE FAIRING + TRUE FEA RE-VERIFY",
+        34.0,
+        1394.0,
+        15.0,
+        1.75,
         TEXT_MUTED,
     );
 
     canvas.write_png(out_path)
 }
 
-/// Render Report Type 3: Dual-Physics Thermal Temperature (Inferno) + Coupled Thermal Stress (Turbo) PNG!
+/// Render Report Type 3: 2.5K QHD Dual-Physics Thermal Temperature (Inferno) + Coupled Thermal Stress (Turbo) PNG!
 pub fn render_thermal_coupled_png(
     out_path: &Path,
     title: &str,
@@ -816,22 +911,28 @@ pub fn render_thermal_coupled_png(
     st: &StaticResult,
     view: ViewAngle,
 ) -> Result<()> {
-    let w = 1600usize;
-    let h = 960usize;
+    let w = W_QHD;
+    let h = H_QHD;
     let mut canvas = Canvas::new(w, h, BG_TOP);
-    canvas.fill_gradient_rect(0, 76, w, h - 76, BG_TOP, BG_BOT);
+    canvas.fill_gradient_rect(0, 108, w, h - 108, BG_TOP, BG_BOT);
 
     let temp_ok = th.max_temp_c < mat.max_service_temp_c && st.min_safety_factor >= 1.5;
     let badge = if temp_ok {
-        format!("MAX {:.1} C | FOS {:.2} PASS", th.max_temp_c, st.min_safety_factor)
+        format!(
+            "MAX {:.1} C | FOS {:.2} PASS",
+            th.max_temp_c, st.min_safety_factor
+        )
     } else {
-        format!("MAX {:.1} C | FOS {:.2} WARN", th.max_temp_c, st.min_safety_factor)
+        format!(
+            "MAX {:.1} C | FOS {:.2} WARN",
+            th.max_temp_c, st.min_safety_factor
+        )
     };
     let subtitle = format!(
-        "STEADY CONDUCTION + CONVECTION + THERMO-ELASTIC COUPLING | {} (K={:.0} W/MK, ALPHA={:.1}E-6/K)",
+        "3D CONDUCTION + CONVECTION + THERMO-ELASTIC COUPLING | {} ({} ELEMS / {} DOFS) | 2X SSAA + SSAO",
         mat.id,
-        mat.thermal_conductivity,
-        mat.thermal_expansion * 1e6
+        mesh.num_elements(),
+        mesh.num_nodes() * 3
     );
     draw_header(
         &mut canvas,
@@ -841,14 +942,14 @@ pub fn render_thermal_coupled_png(
         if temp_ok { BADGE_PASS } else { BADGE_WARN },
     );
 
-    // Left: Temperature field + Inferno colorbar
+    // Left: Temperature field
     let vp_l = Viewport {
-        x: 24,
-        y: 96,
-        w: 610,
-        h: 680,
+        x: 34,
+        y: 136,
+        w: 916,
+        h: 1024,
     };
-    canvas.fill_gradient_rect(vp_l.x, vp_l.y, vp_l.w, vp_l.h, [17, 24, 39], [28, 38, 56]);
+    canvas.fill_studio_backdrop(vp_l.x, vp_l.y, vp_l.w, vp_l.h, VP_TOP, VP_BOT, VP_GLOW);
     canvas.stroke_rect(vp_l.x, vp_l.y, vp_l.w, vp_l.h, BORDER);
     let cam_l = OrthoCamera::auto_frame(&mesh.nodes, vp_l, view.azimuth_deg, view.elevation_deg, 0.74);
     render_mesh_contour(
@@ -863,18 +964,19 @@ pub fn render_thermal_coupled_png(
             scalar_max: th.max_temp_c.max(th.min_temp_c + 0.1),
             deform_scale: 0.0,
             show_undeformed_ghost: false,
-            show_mesh_edges: true,
+            show_mesh_edges: false,
             show_feature_edges: true,
             show_iso_contours: true,
+            ultra_quality: true,
         },
     );
     draw_text(
         &mut canvas,
         "TEMPERATURE DISTRIBUTION [DEG C] (INFERNO)",
-        vp_l.x as f64 + 14.0,
-        vp_l.y as f64 + 16.0,
-        12.0,
-        1.5,
+        vp_l.x as f64 + 22.0,
+        vp_l.y as f64 + 22.0,
+        17.0,
+        2.1,
         [251, 191, 36],
     );
     let hot_t = cam_l.project(th.max_temp_pos);
@@ -883,21 +985,27 @@ pub fn render_thermal_coupled_png(
         vp_l,
         hot_t[0],
         hot_t[1],
-        &format!("HOTSPOT: {:.1} DEG C", th.max_temp_c),
-        &format!("DELTA-T = {:.1} K", th.max_temp_c - th.min_temp_c),
+        &format!("CPU DIE HOTSPOT: {:.1} C", th.max_temp_c),
+        &format!("GRADIENT DELTA-T = {:.1} K", th.max_temp_c - th.min_temp_c),
         [251, 191, 36],
     );
-    draw_orientation_triad(&mut canvas, &cam_l, vp_l.x as f64 + 54.0, (vp_l.y + vp_l.h) as f64 - 54.0, 30.0);
+    draw_orientation_triad(
+        &mut canvas,
+        &cam_l,
+        vp_l.x as f64 + 78.0,
+        (vp_l.y + vp_l.h) as f64 - 78.0,
+        44.0,
+    );
 
     // Middle-left Thermal colorbar
-    canvas.fill_rect(644, 96, 134, 680, PANEL_BG);
-    canvas.stroke_rect(644, 96, 134, 680, BORDER);
+    canvas.fill_rect(968, 136, 206, 1024, PANEL_BG);
+    canvas.stroke_rect(968, 136, 206, 1024, BORDER);
     draw_colorbar(
         &mut canvas,
-        660,
-        150,
-        28,
-        550,
+        994,
+        214,
+        40,
+        820,
         Colormap::Inferno,
         th.min_temp_c,
         th.max_temp_c.max(th.min_temp_c + 0.1),
@@ -905,17 +1013,17 @@ pub fn render_thermal_coupled_png(
         None,
     );
 
-    // Right: Coupled Thermal Stress + Magnified Thermal Expansion
+    // Right: Coupled Thermal Stress & Thermal Expansion
     canvas.clear_z();
     let vp_r = Viewport {
-        x: 792,
-        y: 96,
-        w: 632,
-        h: 680,
+        x: 1196,
+        y: 136,
+        w: 940,
+        h: 1024,
     };
-    canvas.fill_gradient_rect(vp_r.x, vp_r.y, vp_r.w, vp_r.h, [17, 24, 39], [28, 38, 56]);
+    canvas.fill_studio_backdrop(vp_r.x, vp_r.y, vp_r.w, vp_r.h, VP_TOP, VP_BOT, VP_GLOW);
     canvas.stroke_rect(vp_r.x, vp_r.y, vp_r.w, vp_r.h, BORDER);
-    let d_scale = auto_deform_scale(mesh, st.max_displacement).min(150.0);
+    let d_scale = auto_deform_scale(mesh, st.max_displacement).min(120.0);
     let mut pts_r = mesh.nodes.clone();
     for (p, &d) in mesh.nodes.iter().zip(st.displacements.iter()) {
         pts_r.push(*p + d * d_scale);
@@ -935,18 +1043,19 @@ pub fn render_thermal_coupled_png(
             scalar_max: s_max,
             deform_scale: d_scale,
             show_undeformed_ghost: true,
-            show_mesh_edges: true,
+            show_mesh_edges: false,
             show_feature_edges: true,
             show_iso_contours: true,
+            ultra_quality: true,
         },
     );
     draw_text(
         &mut canvas,
-        &format!("THERMAL STRESS [MPA] | EXPANSION X{:.0}", d_scale),
-        vp_r.x as f64 + 14.0,
-        vp_r.y as f64 + 16.0,
-        12.0,
-        1.5,
+        &format!("COUPLED THERMAL STRESS [MPA] | EXPANSION X{:.0}", d_scale),
+        vp_r.x as f64 + 22.0,
+        vp_r.y as f64 + 22.0,
+        17.0,
+        2.1,
         ACCENT_CYAN,
     );
     let hot_s = cam_r.project(
@@ -957,20 +1066,20 @@ pub fn render_thermal_coupled_png(
         vp_r,
         hot_s[0],
         hot_s[1],
-        &format!("MAX THERMAL VM: {:.1} MPA", st.max_von_mises * 1e-6),
-        &format!("EXPANSION: {:.3} MM", st.max_displacement * 1e3),
+        &format!("PEAK THERMAL VM: {:.1} MPA", st.max_von_mises * 1e-6),
+        &format!("THERMAL BOW: {:.3} MM", st.max_displacement * 1e3),
         [248, 113, 113],
     );
 
     // Far-right Stress colorbar
-    canvas.fill_rect(1434, 96, 142, 680, PANEL_BG);
-    canvas.stroke_rect(1434, 96, 142, 680, BORDER);
+    canvas.fill_rect(2154, 136, 212, 1024, PANEL_BG);
+    canvas.stroke_rect(2154, 136, 212, 1024, BORDER);
     draw_colorbar(
         &mut canvas,
-        1450,
-        150,
-        28,
-        550,
+        2180,
+        214,
+        40,
+        820,
         Colormap::Turbo,
         0.0,
         s_max,
@@ -979,91 +1088,116 @@ pub fn render_thermal_coupled_png(
     );
 
     // Bottom KPI cards
-    let ky = 794usize;
+    let ky = 1188usize;
+    let kw = 564usize;
     draw_kpi_card(
         &mut canvas,
-        24,
+        34,
         ky,
-        372,
-        110,
+        kw,
+        172,
         "HEAT INPUT / CONVECTED",
-        &format!("{:.1} W / {:.1} W", th.total_heat_in_w, th.total_heat_convected_w),
+        &format!(
+            "{:.1} W / {:.1} W",
+            th.total_heat_in_w, th.total_heat_convected_w
+        ),
         [251, 191, 36],
     );
     draw_text(
         &mut canvas,
         "ENERGY BALANCE CLOSED (< 0.1%)",
-        36.0,
-        (ky + 68) as f64,
-        11.5,
-        1.3,
+        52.0,
+        (ky + 106) as f64,
+        16.0,
+        1.85,
         BADGE_PASS,
     );
 
     draw_kpi_card(
         &mut canvas,
-        412,
+        622,
         ky,
-        372,
-        110,
-        "TEMPERATURE RANGE",
+        kw,
+        172,
+        "TEMPERATURE FIELD RANGE",
         &format!("{:.1} - {:.1} C", th.min_temp_c, th.max_temp_c),
         [251, 146, 60],
     );
     draw_text(
         &mut canvas,
-        &format!("SERVICE LIMIT: {:.0} C | AVG {:.1} C", mat.max_service_temp_c, th.avg_temp_c),
-        424.0,
-        (ky + 68) as f64,
-        11.5,
-        1.3,
+        &format!(
+            "SERVICE LIMIT: {:.0} C | AVG {:.1} C",
+            mat.max_service_temp_c, th.avg_temp_c
+        ),
+        640.0,
+        (ky + 106) as f64,
+        16.0,
+        1.85,
         TEXT_MUTED,
     );
 
     draw_kpi_card(
         &mut canvas,
-        800,
+        1210,
         ky,
-        372,
-        110,
+        kw,
+        172,
         "THERMAL STRESS / FOS",
-        &format!("{:.1} MPA | {:.2}X", st.max_von_mises * 1e-6, st.min_safety_factor),
+        &format!(
+            "{:.1} MPA | {:.2}X",
+            st.max_von_mises * 1e-6,
+            st.min_safety_factor
+        ),
         ACCENT_CYAN,
     );
     draw_text(
         &mut canvas,
         &format!("MAX THERMAL EXPANSION: {:.4} MM", st.max_displacement * 1e3),
-        812.0,
-        (ky + 68) as f64,
-        11.5,
-        1.3,
+        1228.0,
+        (ky + 106) as f64,
+        16.0,
+        1.85,
         TEXT_MUTED,
     );
 
     draw_kpi_card(
         &mut canvas,
-        1188,
+        1798,
         ky,
-        388,
-        110,
+        568,
+        172,
         "COUPLED SOLVE TIME",
-        &format!("{:.0} MS TOTAL", th.solve_time_ms + st.solve_time_ms),
+        &format!("{:.1} S TOTAL", (th.solve_time_ms + st.solve_time_ms) * 1e-3),
         TEXT_PRIMARY,
     );
     draw_text(
         &mut canvas,
-        &format!("{} NODES | {} HEX8 ELEMENTS", mesh.num_nodes(), mesh.num_elements()),
-        1200.0,
-        (ky + 68) as f64,
-        11.5,
-        1.3,
+        &format!(
+            "{} NODES | {} HEX8 ELEMENTS",
+            mesh.num_nodes(),
+            mesh.num_elements()
+        ),
+        1816.0,
+        (ky + 106) as f64,
+        16.0,
+        1.85,
+        TEXT_MUTED,
+    );
+
+    draw_text(
+        &mut canvas,
+        "VOIGT PURE-RUST MULTIPHYSICS SOLVER | STEADY ROBIN CONVECTION + ONE-WAY THERMO-ELASTIC COUPLING | 2400X1440 QHD",
+        34.0,
+        1394.0,
+        15.0,
+        1.75,
         TEXT_MUTED,
     );
 
     canvas.write_png(out_path)
 }
 
-/// Render Report Type 4: 2x2 Quad-Mode Vibration Eigenvalue Gallery PNG!
+/// Render Report Type 4: 2.5K QHD 2x2 Quad-Mode Vibration Eigenvalue Gallery PNG!
 pub fn render_modal_gallery_png(
     out_path: &Path,
     title: &str,
@@ -1073,10 +1207,10 @@ pub fn render_modal_gallery_png(
     view: ViewAngle,
     excitation_hz: Option<f64>,
 ) -> Result<()> {
-    let w = 1600usize;
-    let h = 960usize;
+    let w = W_QHD;
+    let h = H_QHD;
     let mut canvas = Canvas::new(w, h, BG_TOP);
-    canvas.fill_gradient_rect(0, 76, w, h - 76, BG_TOP, BG_BOT);
+    canvas.fill_gradient_rect(0, 108, w, h - 108, BG_TOP, BG_BOT);
 
     let f1 = modal.modes.first().map(|m| m.frequency_hz).unwrap_or(0.0);
     let (badge, bcol) = if let Some(f_ex) = excitation_hz {
@@ -1084,29 +1218,31 @@ pub fn render_modal_gallery_png(
         if (ratio - 1.0).abs() > 0.25 {
             (format!("F1 {:.1} HZ | SAFE", f1), BADGE_PASS)
         } else {
-            (format!("F1 {:.1} HZ | RESONANCE!", f1), BADGE_FAIL)
+            (format!("F1 {:.1} HZ | RESONANCE", f1), BADGE_FAIL)
         }
     } else {
         (format!("MODE 1: {:.1} HZ", f1), ACCENT_CYAN)
     };
     let subtitle = format!(
-        "3D MODAL EIGENVALUE ANALYSIS (BATHE SUBSPACE) | {} | MASS {:.3} KG | SOLVE {:.0} MS",
-        mat.id, modal.total_mass_kg, modal.solve_time_ms
+        "3D MODAL EIGENVALUE ANALYSIS (BATHE SUBSPACE) | {} ({} ELEMS) | MASS {:.3} KG | SOLVE {:.0} MS",
+        mat.id,
+        mesh.num_elements(),
+        modal.total_mass_kg,
+        modal.solve_time_ms
     );
     draw_header(&mut canvas, title, &subtitle, &badge, bcol);
 
-    // 2x2 grid on left (1320px wide) + right colorbar/summary sidebar
-    let gw = 646usize;
-    let gh = 398usize;
+    let gw = 964usize;
+    let gh = 602usize;
     let origins = [
-        (24usize, 96usize),
-        (686usize, 96usize),
-        (24usize, 510usize),
-        (686usize, 510usize),
+        (34usize, 136usize),
+        (1022usize, 136usize),
+        (34usize, 762usize),
+        (1022usize, 762usize),
     ];
 
     let diag = mesh.bbox().diagonal().max(1e-6);
-    let amp = 0.13 * diag; // Mode shapes are unit-normalized -> 13% visual amplitude!
+    let amp = 0.13 * diag;
 
     for (idx, &(ox, oy)) in origins.iter().enumerate() {
         let vp = Viewport {
@@ -1115,7 +1251,7 @@ pub fn render_modal_gallery_png(
             w: gw,
             h: gh,
         };
-        canvas.fill_gradient_rect(vp.x, vp.y, vp.w, vp.h, [17, 24, 39], [28, 38, 56]);
+        canvas.fill_studio_backdrop(vp.x, vp.y, vp.w, vp.h, VP_TOP, VP_BOT, VP_GLOW);
         canvas.stroke_rect(vp.x, vp.y, vp.w, vp.h, BORDER);
         canvas.clear_z();
 
@@ -1141,41 +1277,49 @@ pub fn render_modal_gallery_png(
                 scalar_max: 1.0,
                 deform_scale: amp,
                 show_undeformed_ghost: true,
-                show_mesh_edges: true,
+                show_mesh_edges: false,
                 show_feature_edges: true,
                 show_iso_contours: true,
+                ultra_quality: true,
             },
         );
 
-        // Mode title overlay pill
-        canvas.fill_rect_alpha(vp.x + 12, vp.y + 10, 350, 34, [15, 23, 42], 0.88);
-        canvas.stroke_rect(vp.x + 12, vp.y + 10, 350, 34, ACCENT_CYAN);
+        let label = format!(
+            "MODE {}: {:.1} HZ  [{}]",
+            mode.mode_index, mode.frequency_hz, mode.dominant_axis
+        );
+        let pill_w = (measure_text_width(&label, 18.0) + 38.0).max(460.0) as usize;
+        canvas.fill_rect_alpha(vp.x + 18, vp.y + 16, pill_w, 48, [12, 18, 32], 0.90);
+        canvas.stroke_rect(vp.x + 18, vp.y + 16, pill_w, 48, ACCENT_CYAN);
         draw_text(
             &mut canvas,
-            &format!(
-                "MODE {}: {:.1} HZ  [{}]",
-                mode.mode_index, mode.frequency_hz, mode.dominant_axis
-            ),
-            (vp.x + 22) as f64,
-            (vp.y + 21) as f64,
-            12.5,
-            1.6,
+            &label,
+            (vp.x + 34) as f64,
+            (vp.y + 31) as f64,
+            18.0,
+            2.25,
             TEXT_PRIMARY,
         );
-        draw_orientation_triad(&mut canvas, &cam, vp.x as f64 + 44.0, (vp.y + vp.h) as f64 - 44.0, 24.0);
+        draw_orientation_triad(
+            &mut canvas,
+            &cam,
+            vp.x as f64 + 62.0,
+            (vp.y + vp.h) as f64 - 62.0,
+            34.0,
+        );
     }
 
-    // Right sidebar: Normalized amplitude colorbar + frequency table
-    let sx = 1348usize;
-    let sw = w - sx - 24;
-    canvas.fill_rect(sx, 96, sw, 812, PANEL_BG);
-    canvas.stroke_rect(sx, 96, sw, 812, BORDER);
+    // Right sidebar
+    let sx = 2012usize;
+    let sw = w - sx - 34;
+    canvas.fill_rect(sx, 136, sw, 1228, PANEL_BG);
+    canvas.stroke_rect(sx, 136, sw, 1228, BORDER);
     draw_colorbar(
         &mut canvas,
-        sx + 24,
-        142,
-        28,
-        310,
+        sx + 34,
+        204,
+        40,
+        460,
         Colormap::Turbo,
         0.0,
         1.0,
@@ -1186,19 +1330,19 @@ pub fn render_modal_gallery_png(
     draw_text(
         &mut canvas,
         "NATURAL FREQUENCIES",
-        (sx + 18) as f64,
-        486.0,
-        12.0,
-        1.5,
+        (sx + 24) as f64,
+        712.0,
+        17.5,
+        2.1,
         ACCENT_CYAN,
     );
     for (i, mode) in modal.modes.iter().take(4).enumerate() {
         draw_kpi_card(
             &mut canvas,
-            sx + 16,
-            512 + i * 66,
-            sw - 32,
-            56,
+            sx + 22,
+            752 + i * 102,
+            sw - 44,
+            88,
             &format!("MODE {} ({})", mode.mode_index, mode.dominant_axis),
             &format!("{:.1} HZ", mode.frequency_hz),
             if i == 0 { [251, 191, 36] } else { TEXT_PRIMARY },
@@ -1207,10 +1351,10 @@ pub fn render_modal_gallery_png(
     if let Some(f_ex) = excitation_hz {
         draw_kpi_card(
             &mut canvas,
-            sx + 16,
-            786,
-            sw - 32,
-            96,
+            sx + 22,
+            1178,
+            sw - 44,
+            154,
             "MOTOR EXCITATION CHECK",
             &format!("{:.0} HZ", f_ex),
             bcol,
@@ -1219,21 +1363,21 @@ pub fn render_modal_gallery_png(
         draw_text(
             &mut canvas,
             &format!("({:.0} RPM) F1/F_EX={:.2}", rpm, f1 / f_ex.max(1e-6)),
-            (sx + 28) as f64,
-            848.0,
-            10.0,
-            1.25,
+            (sx + 40) as f64,
+            1278.0,
+            15.0,
+            1.8,
             TEXT_MUTED,
         );
     }
 
     draw_text(
         &mut canvas,
-        "VOIGT PURE-RUST MODAL SOLVER | CONSISTENT MASS + POINT PAYLOAD + BATHE SUBSPACE ITERATION",
-        24.0,
-        928.0,
-        10.5,
-        1.25,
+        "VOIGT PURE-RUST MODAL SOLVER | CONSISTENT MASS + POINT PAYLOAD + BATHE SUBSPACE | 2400X1440 QHD 2X SSAA + SSAO",
+        34.0,
+        1394.0,
+        15.0,
+        1.75,
         TEXT_MUTED,
     );
 

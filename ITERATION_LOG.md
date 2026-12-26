@@ -147,3 +147,9 @@
 ## v2.5.0 — 中英文双语文档、MCP 管道实测与全红线终版验收（第 25 个本地版本）
 - 新增中英文双语 `README.md` 与 `README.zh-CN.md`，完整呈现四大真实工程案例原图、10 项黄金解析解精度表、10k/50k/200k DOF 性能内存压测表、紧凑 DSL 示例与 Slim 5 工具 MCP 协议。
 - 全量终版验收：`RUSTFLAGS="-D warnings" cargo test`（39/39 全绿）、`cargo clippy --all-targets -- -D warnings` 全绿、`release-lite` 单文件体积 `719 KB`（严格 `<= 3.0 MB`）、`voigt mcp` 真实 stdio JSON-RPC 2.0 管道冒烟通过、`git remote -v` 确认零远程仓库 / 仅保留本地。
+
+## v2.6.0 — 2.5K QHD 影视级渲染器升级（2x2 SSAA + 平滑顶点 Phong + Z-Buffer SSAO）
+- 升级 `src/render.rs`：
+  - 引入 **2×2 超采样抗锯齿（SSAA）** 离屏渲染与降采样滤波，彻底消除 3D 轮廓与等值线锯齿。
+  - 实现**折痕感知（42° 阈值）平滑顶点 Phong 法线插值** + 三点工作室布光（主光/冷补光/暖轮廓光）+ **Fresnel 边缘高光** + 多线程 **16-Tap Vogel-Disk 屏幕空间环境光遮蔽（SSAO）**（为螺栓孔、散热翅片槽与拓扑优化镂空腔赋予真实软接触阴影）。
+- 升级 `src/report_gfx.rs`：全线升级至 **2400×1440（2.5K QHD）** 出版级排版，并在静力学报告中新增右下角**侧视弯曲变形对比小窗（Side Deflection View）**。

@@ -9,6 +9,7 @@ use flate2::write::ZlibEncoder;
 use crate::error::Result;
 use crate::math::Vec3;
 use crate::mesh::VolumeMesh;
+use crate::parallel::parallel_fill_mut;
 
 /// Scientific colormaps for FEA contour visualization.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -128,7 +129,7 @@ const JET_LUT: [[f64; 3]; 9] = [
 pub struct Canvas {
     pub width: usize,
     pub height: usize,
-    pub pixels: Vec<u8>, // RGB8, len = width * height * 3
+    pub pixels: Vec<u8>,
     pub zbuf: Vec<f64>,
 }
 
@@ -150,7 +151,44 @@ impl Canvas {
         self.zbuf.fill(f64::INFINITY);
     }
 
-    /// Fill a vertical studio gradient across a rectangle.
+    /// Fill a studio radial-vignette + vertical gradient backdrop inside a rectangle.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fill_studio_backdrop(
+        &mut self,
+        x0: usize,
+        y0: usize,
+        w: usize,
+        h: usize,
+        top: [u8; 3],
+        bottom: [u8; 3],
+        glow: [u8; 3],
+    ) {
+        let x1 = (x0 + w).min(self.width);
+        let y1 = (y0 + h).min(self.height);
+        let cx = x0 as f64 + w as f64 * 0.5;
+        let cy = y0 as f64 + h as f64 * 0.48;
+        let rx = (w as f64 * 0.55).max(1.0);
+        let ry = (h as f64 * 0.55).max(1.0);
+        let denom_y = (y1.saturating_sub(y0)).max(1) as f64;
+
+        for y in y0..y1 {
+            let ty = (y - y0) as f64 / denom_y;
+            let dy = (y as f64 - cy) / ry;
+            for x in x0..x1 {
+                let dx = (x as f64 - cx) / rx;
+                let r2 = dx * dx + dy * dy;
+                let halo = (-r2 * 1.45).exp() * 0.24;
+                let mut c = [0u8; 3];
+                for ch in 0..3 {
+                    let base = top[ch] as f64 * (1.0 - ty) + bottom[ch] as f64 * ty;
+                    let v = base * (1.0 - halo) + glow[ch] as f64 * halo;
+                    c[ch] = v.clamp(0.0, 255.0).round() as u8;
+                }
+                self.set_pixel(x, y, c);
+            }
+        }
+    }
+
     pub fn fill_gradient_rect(
         &mut self,
         x0: usize,
@@ -184,6 +222,12 @@ impl Canvas {
             self.pixels[idx + 1] = color[1];
             self.pixels[idx + 2] = color[2];
         }
+    }
+
+    #[inline]
+    pub fn get_pixel(&self, x: usize, y: usize) -> [u8; 3] {
+        let idx = (y * self.width + x) * 3;
+        [self.pixels[idx], self.pixels[idx + 1], self.pixels[idx + 2]]
     }
 
     #[inline]
@@ -306,7 +350,7 @@ impl Canvas {
         }
     }
 
-    /// Draw a Z-buffered depth-tested line segment (for 3D wireframe edges on surfaces).
+    /// Draw a Z-buffered depth-tested line segment with optional thickness.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_line_3d_z(
         &mut self,
@@ -316,23 +360,33 @@ impl Canvas {
         color: [u8; 3],
         alpha: f64,
         z_bias: f64,
+        thick: bool,
     ) {
         let dx = p1[0] - p0[0];
         let dy = p1[1] - p0[1];
         let steps = dx.abs().max(dy.abs()).ceil().max(1.0) as usize;
+        let offsets: &[(isize, isize, f64)] = if thick {
+            &[(0, 0, 1.0), (1, 0, 0.55), (0, 1, 0.55)]
+        } else {
+            &[(0, 0, 1.0)]
+        };
         for s in 0..=steps {
             let t = s as f64 / steps as f64;
-            let x = (p0[0] + dx * t).round() as isize;
-            let y = (p0[1] + dy * t).round() as isize;
+            let bx = (p0[0] + dx * t).round() as isize;
+            let by = (p0[1] + dy * t).round() as isize;
             let z = p0[2] + (p1[2] - p0[2]) * t - z_bias;
-            if x >= vp.x as isize
-                && x < (vp.x + vp.w) as isize
-                && y >= vp.y as isize
-                && y < (vp.y + vp.h) as isize
-            {
-                let idx = y as usize * self.width + x as usize;
-                if z <= self.zbuf[idx] {
-                    self.blend_pixel(x, y, color, alpha);
+            for &(ox, oy, w) in offsets {
+                let x = bx + ox;
+                let y = by + oy;
+                if x >= vp.x as isize
+                    && x < (vp.x + vp.w) as isize
+                    && y >= vp.y as isize
+                    && y < (vp.y + vp.h) as isize
+                {
+                    let idx = y as usize * self.width + x as usize;
+                    if z <= self.zbuf[idx] {
+                        self.blend_pixel(x, y, color, alpha * w);
+                    }
                 }
             }
         }
@@ -343,18 +397,16 @@ impl Canvas {
         let mut out = Vec::with_capacity(self.width * self.height);
         out.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
 
-        // IHDR
         let mut ihdr = Vec::with_capacity(13);
         ihdr.extend_from_slice(&(self.width as u32).to_be_bytes());
         ihdr.extend_from_slice(&(self.height as u32).to_be_bytes());
-        ihdr.push(8); // bit depth
-        ihdr.push(2); // RGB color type
-        ihdr.push(0); // deflate compression
-        ihdr.push(0); // adaptive filter
-        ihdr.push(0); // no interlace
+        ihdr.push(8);
+        ihdr.push(2);
+        ihdr.push(0);
+        ihdr.push(0);
+        ihdr.push(0);
         write_png_chunk(&mut out, b"IHDR", &ihdr);
 
-        // IDAT (filter byte 0 per scanline + zlib deflate)
         let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
         let row_bytes = self.width * 3;
         for y in 0..self.height {
@@ -412,14 +464,13 @@ pub struct Viewport {
 pub struct OrthoCamera {
     pub right: Vec3,
     pub up: Vec3,
-    pub forward: Vec3, // points from target toward viewer
+    pub forward: Vec3,
     pub center: Vec3,
-    pub scale: f64, // pixels per world meter
+    pub scale: f64,
     pub vp: Viewport,
 }
 
 impl OrthoCamera {
-    /// Build a tightly-framed orthographic camera looking from `(azimuth_deg, elevation_deg)`.
     pub fn auto_frame(
         points: &[Vec3],
         vp: Viewport,
@@ -429,7 +480,6 @@ impl OrthoCamera {
     ) -> Self {
         let az = azimuth_deg.to_radians();
         let el = elevation_deg.to_radians();
-        // Viewer direction in standard Y-up CAD coordinates
         let forward = Vec3::new(el.cos() * az.sin(), el.sin(), el.cos() * az.cos()).normalized();
         let world_up = Vec3::new(0.0, 1.0, 0.0);
         let right = world_up.cross(forward).normalized();
@@ -473,7 +523,6 @@ impl OrthoCamera {
         }
     }
 
-    /// Project a 3D world point into `[screen_x, screen_y, depth]` (smaller depth = closer to viewer).
     #[inline]
     pub fn project(&self, p: Vec3) -> [f64; 3] {
         let d = p - self.center;
@@ -482,24 +531,38 @@ impl OrthoCamera {
         let depth = -d.dot(self.forward);
         [sx, sy, depth]
     }
+
+    /// Create a 2x-supersampled camera covering `[0..2*vp.w, 0..2*vp.h]`.
+    fn supersampled_2x(&self) -> Self {
+        Self {
+            right: self.right,
+            up: self.up,
+            forward: self.forward,
+            center: self.center,
+            scale: self.scale * 2.0,
+            vp: Viewport {
+                x: 0,
+                y: 0,
+                w: self.vp.w * 2,
+                h: self.vp.h * 2,
+            },
+        }
+    }
 }
 
-/// Configuration for rendering a 3D FEA contour mesh into a viewport.
+/// Configuration for rendering a cinema-grade 3D FEA contour mesh into a viewport.
 #[derive(Debug, Clone)]
 pub struct MeshRenderOptions {
     pub colormap: Colormap,
     pub scalar_min: f64,
     pub scalar_max: f64,
-    /// Optional nodal displacement vector field & magnification factor.
     pub deform_scale: f64,
-    /// Draw faint undeformed wireframe ghost underneath deformed contour.
     pub show_undeformed_ghost: bool,
-    /// Draw mesh grid lines over colored surface.
     pub show_mesh_edges: bool,
-    /// Draw sharp feature crease lines (> 28 deg).
     pub show_feature_edges: bool,
-    /// Draw subtle iso-contour lines at regular scalar intervals.
     pub show_iso_contours: bool,
+    /// Enable 2x2 Supersampling Anti-Aliasing (SSAA) + Z-Buffer Vogel-Disk SSAO + Smooth Phong!
+    pub ultra_quality: bool,
 }
 
 impl Default for MeshRenderOptions {
@@ -510,15 +573,16 @@ impl Default for MeshRenderOptions {
             scalar_max: 1.0,
             deform_scale: 0.0,
             show_undeformed_ghost: false,
-            show_mesh_edges: true,
+            show_mesh_edges: false,
             show_feature_edges: true,
             show_iso_contours: true,
+            ultra_quality: true,
         }
     }
 }
 
-/// Render a 3D FEA `VolumeMesh` with per-node scalar field (Von Mises / Temp / Disp / Mode)
-/// using per-pixel colormap lookup + studio two-light Phong shading + crisp crease/mesh edges!
+/// Render a 3D FEA `VolumeMesh` with cinema-grade **2x2 SSAA**, **crease-aware per-pixel Phong shading**,
+/// **Fresnel rim lighting**, **Z-buffer Vogel-disk SSAO**, and **per-pixel scientific colormap lookup**!
 pub fn render_mesh_contour(
     canvas: &mut Canvas,
     mesh: &VolumeMesh,
@@ -526,6 +590,65 @@ pub fn render_mesh_contour(
     displacements: Option<&[Vec3]>,
     cam: &OrthoCamera,
     opts: &MeshRenderOptions,
+) {
+    let vp = cam.vp;
+    if opts.ultra_quality {
+        // Render into a 2x supersampled offscreen buffer seeded with the viewport's exact backdrop,
+        // apply per-pixel Phong + SSAO at 2x resolution, then box-downsample cleanly into `canvas`!
+        let sw = vp.w * 2;
+        let sh = vp.h * 2;
+        let mut hi = Canvas::new(sw, sh, [0, 0, 0]);
+        // Copy 1x viewport backdrop to 2x canvas
+        for y in 0..vp.h {
+            for x in 0..vp.w {
+                let bg = canvas.get_pixel(vp.x + x, vp.y + y);
+                hi.set_pixel(2 * x, 2 * y, bg);
+                hi.set_pixel(2 * x + 1, 2 * y, bg);
+                hi.set_pixel(2 * x, 2 * y + 1, bg);
+                hi.set_pixel(2 * x + 1, 2 * y + 1, bg);
+            }
+        }
+        let cam2 = cam.supersampled_2x();
+        render_mesh_direct(&mut hi, mesh, nodal_scalars, displacements, &cam2, opts, true);
+        // Apply multi-threaded Z-buffer Vogel-disk Screen-Space Ambient Occlusion (SSAO) at 2x!
+        apply_zbuffer_ssao(&mut hi, cam2.scale);
+
+        // 2x2 SSAA downsample back into target viewport
+        for y in 0..vp.h {
+            for x in 0..vp.w {
+                let p00 = hi.get_pixel(2 * x, 2 * y);
+                let p10 = hi.get_pixel(2 * x + 1, 2 * y);
+                let p01 = hi.get_pixel(2 * x, 2 * y + 1);
+                let p11 = hi.get_pixel(2 * x + 1, 2 * y + 1);
+                let avg = [
+                    ((p00[0] as u16 + p10[0] as u16 + p01[0] as u16 + p11[0] as u16 + 2) >> 2)
+                        as u8,
+                    ((p00[1] as u16 + p10[1] as u16 + p01[1] as u16 + p11[1] as u16 + 2) >> 2)
+                        as u8,
+                    ((p00[2] as u16 + p10[2] as u16 + p01[2] as u16 + p11[2] as u16 + 2) >> 2)
+                        as u8,
+                ];
+                canvas.set_pixel(vp.x + x, vp.y + y, avg);
+                let z = hi.zbuf[2 * y * sw + 2 * x]
+                    .min(hi.zbuf[2 * y * sw + 2 * x + 1])
+                    .min(hi.zbuf[(2 * y + 1) * sw + 2 * x])
+                    .min(hi.zbuf[(2 * y + 1) * sw + 2 * x + 1]);
+                canvas.zbuf[(vp.y + y) * canvas.width + (vp.x + x)] = z;
+            }
+        }
+    } else {
+        render_mesh_direct(canvas, mesh, nodal_scalars, displacements, cam, opts, false);
+    }
+}
+
+fn render_mesh_direct(
+    canvas: &mut Canvas,
+    mesh: &VolumeMesh,
+    nodal_scalars: &[f64],
+    displacements: Option<&[Vec3]>,
+    cam: &OrthoCamera,
+    opts: &MeshRenderOptions,
+    is_2x: bool,
 ) {
     let n_nodes = mesh.num_nodes();
     let deformed_nodes: Vec<Vec3> = if let Some(disp) = displacements {
@@ -540,86 +663,108 @@ pub fn render_mesh_contour(
         mesh.nodes.clone()
     };
 
-    // 1. Optional undeformed ghost wireframe (feature crease edges only, crisp & non-cluttered!)
+    // 1. Optional undeformed ghost wireframe (sharp CAD crease edges)
     if opts.show_undeformed_ghost && opts.deform_scale != 0.0 {
-        let orig_edges = extract_crease_edges(&mesh.nodes, &mesh.surface_faces, 24.0);
+        let orig_edges = extract_crease_edges(&mesh.nodes, &mesh.surface_faces, 28.0);
+        let lw = if is_2x { 2.0 } else { 1.2 };
         for (a, b) in orig_edges {
             let p0 = cam.project(mesh.nodes[a]);
             let p1 = cam.project(mesh.nodes[b]);
-            canvas.draw_line_aa(p0[0], p0[1], p1[0], p1[1], 1.25, [176, 198, 226], 0.48);
+            canvas.draw_line_aa(p0[0], p0[1], p1[0], p1[1], lw, [176, 204, 232], 0.45);
         }
     }
 
-    // 2. Compute smooth per-face-vertex normals (flat on sharp edges > 35 deg, smooth on curved holes/fillets!)
-    let mut face_normals = Vec::with_capacity(mesh.surface_faces.len());
-    for f in &mesh.surface_faces {
+    // 2. Compute face normals AND crease-aware smooth per-face-corner vertex normals!
+    //    Faces meeting at angle < 42 deg share silky smooth interpolated normals (cylinders, fillets, organic SIMP);
+    //    faces meeting at sharp CAD corners >= 42 deg preserve razor-crisp flat shading!
+    let n_faces = mesh.surface_faces.len();
+    let mut face_normals = Vec::with_capacity(n_faces);
+    let mut node_faces: Vec<Vec<usize>> = vec![Vec::new(); n_nodes];
+    for (fi, f) in mesh.surface_faces.iter().enumerate() {
         let p0 = deformed_nodes[f.nodes[0]];
         let p1 = deformed_nodes[f.nodes[1]];
         let p2 = deformed_nodes[f.nodes[2]];
-        face_normals.push((p1 - p0).cross(p2 - p0).normalized());
+        let nrm = (p1 - p0).cross(p2 - p0).normalized();
+        face_normals.push(nrm);
+        for &ni in &f.nodes {
+            node_faces[ni].push(fi);
+        }
     }
+    let crease_cos = 42.0_f64.to_radians().cos();
 
-    // Two-light studio lighting in camera frame (key light upper-left-front, fill light right-low)
-    let key_light = (cam.forward * 0.65 + cam.up * 0.55 - cam.right * 0.52).normalized();
-    let fill_light = (cam.forward * 0.45 - cam.up * 0.25 + cam.right * 0.85).normalized();
+    // Three-point studio lighting (key + cool fill + warm rim)
+    let key_light = (cam.forward * 0.62 + cam.up * 0.56 - cam.right * 0.54).normalized();
+    let fill_light = (cam.forward * 0.42 - cam.up * 0.20 + cam.right * 0.88).normalized();
+    let rim_light = (-cam.forward * 0.25 + cam.up * 0.72 + cam.right * 0.64).normalized();
     let inv_range = 1.0 / (opts.scalar_max - opts.scalar_min).max(1e-18);
 
-    // 3. Rasterize all surface faces with exact per-pixel Z-buffer & per-pixel colormap evaluation
+    // 3. Per-pixel Phong-shaded scientific contour rasterization
     for (fi, f) in mesh.surface_faces.iter().enumerate() {
-        let nrm = face_normals[fi];
-        // Backface culling (optional — keep two-sided with abs dot in case thin wall is viewed from edge)
-        let view_dot = nrm.dot(cam.forward);
-        if view_dot < -0.05 {
+        let fnrm = face_normals[fi];
+        let view_dot = fnrm.dot(cam.forward);
+        if view_dot < -0.08 {
             continue;
         }
-        let n_eff = if view_dot >= 0.0 { nrm } else { -nrm };
-        let diff_key = n_eff.dot(key_light).max(0.0);
-        let diff_fill = n_eff.dot(fill_light).max(0.0);
-        let half_vec = (key_light + cam.forward).normalized();
-        let spec = n_eff.dot(half_vec).max(0.0).powf(28.0);
-        // Balanced scientific lighting: preserves true colormap readability while giving strong 3D shape cue!
-        let shade = 0.46 + 0.44 * diff_key + 0.16 * diff_fill;
-        let spec_add = 0.16 * spec;
+        let flip = if view_dot < 0.0 { -1.0 } else { 1.0 };
+
+        // Compute crease-aware smooth normal at each corner of this face
+        let mut corner_nrms = [Vec3::ZERO; 4];
+        for (ci, &ni) in f.nodes.iter().enumerate() {
+            let mut acc = fnrm;
+            for &adj_fi in &node_faces[ni] {
+                if adj_fi != fi {
+                    let an = face_normals[adj_fi];
+                    if an.dot(fnrm) >= crease_cos {
+                        acc += an;
+                    }
+                }
+            }
+            let sn = acc.normalized();
+            corner_nrms[ci] = if sn.norm_sq() > 0.5 { sn * flip } else { fnrm * flip };
+        }
 
         if f.nodes.len() == 3 {
-            let tri = [f.nodes[0], f.nodes[1], f.nodes[2]];
-            rasterize_scalar_tri(
+            rasterize_phong_tri(
                 canvas,
                 cam,
                 &deformed_nodes,
                 nodal_scalars,
-                tri,
-                shade,
-                spec_add,
+                [f.nodes[0], f.nodes[1], f.nodes[2]],
+                [corner_nrms[0], corner_nrms[1], corner_nrms[2]],
+                key_light,
+                fill_light,
+                rim_light,
                 opts.scalar_min,
                 inv_range,
                 opts.colormap,
                 opts.show_iso_contours,
             );
         } else if f.nodes.len() == 4 {
-            let t1 = [f.nodes[0], f.nodes[1], f.nodes[2]];
-            let t2 = [f.nodes[0], f.nodes[2], f.nodes[3]];
-            rasterize_scalar_tri(
+            rasterize_phong_tri(
                 canvas,
                 cam,
                 &deformed_nodes,
                 nodal_scalars,
-                t1,
-                shade,
-                spec_add,
+                [f.nodes[0], f.nodes[1], f.nodes[2]],
+                [corner_nrms[0], corner_nrms[1], corner_nrms[2]],
+                key_light,
+                fill_light,
+                rim_light,
                 opts.scalar_min,
                 inv_range,
                 opts.colormap,
                 opts.show_iso_contours,
             );
-            rasterize_scalar_tri(
+            rasterize_phong_tri(
                 canvas,
                 cam,
                 &deformed_nodes,
                 nodal_scalars,
-                t2,
-                shade,
-                spec_add,
+                [f.nodes[0], f.nodes[2], f.nodes[3]],
+                [corner_nrms[0], corner_nrms[2], corner_nrms[3]],
+                key_light,
+                fill_light,
+                rim_light,
                 opts.scalar_min,
                 inv_range,
                 opts.colormap,
@@ -628,9 +773,17 @@ pub fn render_mesh_contour(
         }
     }
 
-    // 4. Subtle surface mesh grid overlay & crisp feature crease lines (depth-tested against Z-buffer!)
+    // 4. Ultra-subtle mesh edges (optional) + crisp CAD feature crease outlines
     let depth_span = (1.0 / cam.scale.max(1e-6)) * 2.5;
     if opts.show_mesh_edges {
+        // Auto-fade mesh lines as mesh gets denser so high-res parts stay silky clean!
+        let alpha = if n_faces > 15_000 {
+            0.05
+        } else if n_faces > 5_000 {
+            0.09
+        } else {
+            0.14
+        };
         for (fi, f) in mesh.surface_faces.iter().enumerate() {
             if face_normals[fi].dot(cam.forward) < -0.05 {
                 continue;
@@ -639,29 +792,102 @@ pub fn render_mesh_contour(
             for i in 0..k {
                 let p0 = cam.project(deformed_nodes[f.nodes[i]]);
                 let p1 = cam.project(deformed_nodes[f.nodes[(i + 1) % k]]);
-                canvas.draw_line_3d_z(p0, p1, cam.vp, [15, 23, 42], 0.22, depth_span * 0.4);
+                canvas.draw_line_3d_z(p0, p1, cam.vp, [15, 23, 42], alpha, depth_span * 0.45, false);
             }
         }
     }
     if opts.show_feature_edges {
-        let creases = extract_crease_edges(&deformed_nodes, &mesh.surface_faces, 24.0);
+        let creases = extract_crease_edges(&deformed_nodes, &mesh.surface_faces, 32.0);
         for (a, b) in creases {
             let p0 = cam.project(deformed_nodes[a]);
             let p1 = cam.project(deformed_nodes[b]);
-            canvas.draw_line_3d_z(p0, p1, cam.vp, [15, 23, 42], 0.65, depth_span * 0.7);
+            canvas.draw_line_3d_z(
+                p0,
+                p1,
+                cam.vp,
+                [12, 18, 30],
+                0.52,
+                depth_span * 0.85,
+                is_2x,
+            );
+        }
+    }
+}
+
+/// Multi-threaded Z-buffer Vogel-disk Screen-Space Ambient Occlusion (SSAO):
+/// adds soft realistic ambient contact darkening inside bolt holes, fin gaps, fillets, and hollowed SIMP truss cavities!
+fn apply_zbuffer_ssao(canvas: &mut Canvas, cam_scale_px_per_m: f64) {
+    let w = canvas.width;
+    let h = canvas.height;
+    let zbuf = &canvas.zbuf;
+    // Sample radius in 2x pixels (~14 px) and physical occlusion range in meters
+    let radius_px = 14.0_f64;
+    let world_radius = (radius_px / cam_scale_px_per_m.max(1.0)).max(1e-4);
+    let bias = world_radius * 0.08;
+
+    // 16-tap deterministic Vogel spiral kernel
+    const N_TAPS: usize = 16;
+    let mut taps = [(0isize, 0isize); N_TAPS];
+    let golden = 2.399_963_229_728_653;
+    for (k, slot) in taps.iter_mut().enumerate() {
+        let r = ((k as f64 + 0.5) / N_TAPS as f64).sqrt() * radius_px;
+        let theta = k as f64 * golden;
+        *slot = ((r * theta.cos()).round() as isize, (r * theta.sin()).round() as isize);
+    }
+
+    let mut ao_buf = vec![1.0_f32; w * h];
+    parallel_fill_mut(&mut ao_buf, 4096, |offset, slice| {
+        for (i, slot) in slice.iter_mut().enumerate() {
+            let idx = offset + i;
+            let z0 = zbuf[idx];
+            if !z0.is_finite() {
+                continue;
+            }
+            let x = (idx % w) as isize;
+            let y = (idx / w) as isize;
+            let mut occ = 0.0_f64;
+            for &(ox, oy) in &taps {
+                let nx = x + ox;
+                let ny = y + oy;
+                if nx >= 0 && nx < w as isize && ny >= 0 && ny < h as isize {
+                    let zn = zbuf[ny as usize * w + nx as usize];
+                    if zn.is_finite() {
+                        let dz = z0 - zn; // positive means neighbor is closer to camera (occluding!)
+                        if dz > bias && dz < world_radius * 2.4 {
+                            let falloff = 1.0 - (dz / (world_radius * 2.4));
+                            occ += falloff * falloff;
+                        }
+                    }
+                }
+            }
+            let ao = (1.0 - (occ / N_TAPS as f64) * 1.15).clamp(0.42, 1.0);
+            *slot = ao as f32;
+        }
+    });
+
+    // Apply smooth AO darkening to rendered mesh pixels
+    for (idx, &ao) in ao_buf.iter().enumerate() {
+        if ao < 0.999 {
+            let p = idx * 3;
+            let f = ao as f64;
+            canvas.pixels[p] = (canvas.pixels[p] as f64 * f).round() as u8;
+            canvas.pixels[p + 1] = (canvas.pixels[p + 1] as f64 * f).round() as u8;
+            canvas.pixels[p + 2] = (canvas.pixels[p + 2] as f64 * f).round() as u8;
         }
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn rasterize_scalar_tri(
+fn rasterize_phong_tri(
     canvas: &mut Canvas,
     cam: &OrthoCamera,
     nodes: &[Vec3],
     scalars: &[f64],
     tri: [usize; 3],
-    shade: f64,
-    spec_add: f64,
+    nrms: [Vec3; 3],
+    key_light: Vec3,
+    fill_light: Vec3,
+    rim_light: Vec3,
     s_min: f64,
     inv_range: f64,
     colormap: Colormap,
@@ -705,6 +931,7 @@ fn rasterize_scalar_tri(
         return;
     }
     let inv_area = 1.0 / area;
+    let half_vec = (key_light + cam.forward).normalized();
 
     for y in min_y..=max_y {
         let fy = y as f64 + 0.5;
@@ -718,20 +945,34 @@ fn rasterize_scalar_tri(
                 let idx = y * canvas.width + x;
                 if z < canvas.zbuf[idx] {
                     canvas.zbuf[idx] = z;
+
+                    // Interpolated smooth world normal (per-pixel Phong!)
+                    let n = (nrms[0] * w0 + nrms[1] * w1 + nrms[2] * w2).normalized();
+                    let diff_key = n.dot(key_light).max(0.0);
+                    let diff_fill = n.dot(fill_light).max(0.0);
+                    let diff_rim = n.dot(rim_light).max(0.0);
+                    let ndv = n.dot(cam.forward).clamp(0.0, 1.0);
+                    let fresnel = (1.0 - ndv).powi(3) * 0.22;
+                    let spec = n.dot(half_vec).max(0.0).powf(42.0) * 0.22;
+                    let shade = 0.42 + 0.48 * diff_key + 0.16 * diff_fill + 0.08 * diff_rim;
+
+                    // Per-pixel colormap lookup from exact barycentric scalar field
                     let val = w0 * s0 + w1 * s1 + w2 * s2;
                     let t = ((val - s_min) * inv_range).clamp(0.0, 1.0);
                     let rgb = colormap.sample(t);
-                    // Optional subtle iso-contour bands (10 intervals)
+
+                    // Subtle crisp iso-contour bands (12 smooth intervals)
                     let iso_mul = if show_iso {
-                        let bands = t * 10.0;
+                        let bands = t * 12.0;
                         let frac = (bands - bands.round()).abs();
-                        if frac < 0.025 { 0.88 } else { 1.0 }
+                        if frac < 0.018 { 0.90 } else { 1.0 }
                     } else {
                         1.0
                     };
-                    let r = ((rgb[0] * shade + spec_add) * iso_mul).clamp(0.0, 1.0);
-                    let g = ((rgb[1] * shade + spec_add) * iso_mul).clamp(0.0, 1.0);
-                    let b = ((rgb[2] * shade + spec_add) * iso_mul).clamp(0.0, 1.0);
+
+                    let r = ((rgb[0] * shade + spec + fresnel * 0.65) * iso_mul).clamp(0.0, 1.0);
+                    let g = ((rgb[1] * shade + spec + fresnel * 0.80) * iso_mul).clamp(0.0, 1.0);
+                    let b = ((rgb[2] * shade + spec + fresnel * 1.00) * iso_mul).clamp(0.0, 1.0);
                     canvas.set_pixel(
                         x,
                         y,
