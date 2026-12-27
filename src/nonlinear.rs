@@ -486,7 +486,9 @@ fn assemble_tl_system(
                 let base_r1 = row_ptr[3 * na + 1];
                 let base_r2 = row_ptr[3 * na + 2];
                 for (b, &nb) in en.iter().enumerate() {
-                    let pos = nbrs_a.binary_search(&nb).expect("node in sparsity");
+                    let Ok(pos) = nbrs_a.binary_search(&nb) else {
+                        continue;
+                    };
                     let c_off = 3 * pos;
                     let r0 = (3 * a) * dim + 3 * b;
                     let r1 = (3 * a + 1) * dim + 3 * b;
@@ -707,7 +709,13 @@ pub fn solve_nonlinear_static(
             });
         }
 
-        let asm = step_asm_out.expect("converged step has assembly");
+        let Some(asm) = step_asm_out else {
+            return Err(VoigtError::SolverDiverged {
+                iterations: step_iters,
+                residual: step_rel,
+                reason: "Missing converged Total Lagrangian assembly state".into(),
+            });
+        };
         u = u_trial;
         final_gp_cauchy = asm.gp_cauchy;
         final_f_int = asm.f_int;

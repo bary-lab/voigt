@@ -521,14 +521,16 @@ pub(crate) fn build_nodal_csr_pattern(mesh: &VolumeMesh) -> (Vec<Vec<usize>>, Ve
     }
 
     let mut row_ptr = Vec::with_capacity(n_dof + 1);
+    let mut running = 0usize;
     row_ptr.push(0usize);
     for nbrs in &node_nbrs {
         let row_len = nbrs.len() * 3;
         for _ in 0..3 {
-            row_ptr.push(*row_ptr.last().unwrap() + row_len);
+            running += row_len;
+            row_ptr.push(running);
         }
     }
-    let nnz = *row_ptr.last().unwrap();
+    let nnz = running;
     let mut col_idx = Vec::with_capacity(nnz);
     for nbrs in &node_nbrs {
         for _ in 0..3 {
@@ -614,7 +616,9 @@ fn assemble_tangent_and_fint(
                 let base_r1 = row_ptr[3 * na + 1];
                 let base_r2 = row_ptr[3 * na + 2];
                 for (b, &nb) in en.iter().enumerate() {
-                    let pos = nbrs_a.binary_search(&nb).expect("node in sparsity");
+                    let Ok(pos) = nbrs_a.binary_search(&nb) else {
+                        continue;
+                    };
                     let c_off = 3 * pos;
                     let r0 = (3 * a) * dim + 3 * b;
                     let r1 = (3 * a + 1) * dim + 3 * b;

@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -8,12 +10,14 @@ use voigt::dsl::{SimulationOutcome, SolveSpec, execute_spec, parse_dsl};
 use voigt::element::audit_mesh_quality;
 use voigt::error::Result;
 use voigt::export::{
-    attach_adaptive_history_json, modal_result_to_json, nonlinear_static_result_to_json,
-    plastic_result_to_json, static_result_to_json, thermal_result_to_json, topopt_result_to_json,
-    vtu_fields_from_modal, vtu_fields_from_plastic, vtu_fields_from_static,
-    vtu_fields_from_thermal, write_html_for_executed, write_vtu,
+    attach_adaptive_history_json, attach_fatigue_json, harmonic_result_to_json,
+    modal_result_to_json, nonlinear_static_result_to_json, plastic_result_to_json,
+    static_result_to_json, thermal_result_to_json, topopt_result_to_json,
+    vtu_fields_from_harmonic, vtu_fields_from_modal, vtu_fields_from_plastic,
+    vtu_fields_from_static, vtu_fields_from_thermal, write_html_for_executed, write_vtu,
 };
 use voigt::geometry::{TriMesh, builtin_part};
+use voigt::harmonic::evaluate_fatigue;
 use voigt::material::{builtin_materials, lookup_material};
 use voigt::math::Vec3;
 use voigt::mcp::run_mcp_stdio;
@@ -24,6 +28,7 @@ use voigt::report_gfx::{
     ViewAngle, render_modal_gallery_png, render_plastic_report_png, render_static_report_png,
     render_thermal_coupled_png, render_topopt_comparison_png,
 };
+use voigt::step_io::import_step_file;
 use voigt::structural::{LinearSolverChoice, StaticProblem, StructuralLoad, solve_static};
 
 fn main() {
@@ -66,16 +71,24 @@ fn run_cli() -> Result<()> {
             let target = args.get(2).map(String::as_str).unwrap_or("cnc_servo_bracket");
             let p = Path::new(target);
             if p.exists() {
-                let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
-                let tri = match ext {
-                    "obj" => TriMesh::from_obj_file(p)?,
-                    "json" => TriMesh::from_bary_scene_json(&fs::read_to_string(p)?)?,
-                    _ => TriMesh::from_stl_file(p)?,
+                let ext = p
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let (tri, step_holes) = match ext.as_str() {
+                    "obj" => (TriMesh::from_obj_file(p)?, Vec::new()),
+                    "json" => (TriMesh::from_bary_scene_json(&fs::read_to_string(p)?)?, Vec::new()),
+                    "stp" | "step" => {
+                        let imp = import_step_file(p)?;
+                        (imp.trimesh, imp.holes)
+                    }
+                    _ => (TriMesh::from_stl_file(p)?, Vec::new()),
                 };
                 let a = tri.audit();
                 let sz = a.bbox.size();
                 println!(
-                    "File: {} | vertices={} triangles={} watertight={} | size={:.2}x{:.2}x{:.2} mm | volume={:.3} cm^3",
+                    "File: {} | vertices={} triangles={} watertight={} | size={:.2}x{:.2}x{:.2} mm | volume={:.3} cm^3 | holes={:?}",
                     target,
                     a.num_vertices,
                     a.num_triangles,
@@ -83,7 +96,8 @@ fn run_cli() -> Result<()> {
                     sz.x * 1e3,
                     sz.y * 1e3,
                     sz.z * 1e3,
-                    a.signed_volume.abs() * 1e6
+                    a.signed_volume.abs() * 1e6,
+                    step_holes.iter().map(|h| &h.name).collect::<Vec<_>>()
                 );
             } else {
                 let part = builtin_part(target)?;
@@ -321,6 +335,22 @@ fn run_cli() -> Result<()> {
                     }
                     modal_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, md)
                 }
+                SimulationOutcome::Harmonic(hm) => {
+                    println!(
+                        "  [Harmonic FRF] peak={:.2} Hz | peak_amp={:.4} mm | static={:.4} mm | Q={:.1}x (zeta={:.3}, {} pts, {:.1} ms)",
+                        hm.peak_freq_hz,
+                        hm.peak_amplitude_m * 1e3,
+                        hm.static_amplitude_m * 1e3,
+                        hm.peak_amplification_q,
+                        hm.damping_ratio,
+                        hm.sweep.len(),
+                        hm.solve_time_ms
+                    );
+                    if let Some(ref p) = out_vtu {
+                        write_vtu(Path::new(p), &exec.mesh, &vtu_fields_from_harmonic(hm))?;
+                    }
+                    harmonic_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, hm)
+                }
                 SimulationOutcome::TopOpt(tp) => {
                     println!(
                         "  [SIMP TopOpt] mass -{:.1}% ({:.3} -> {:.3} kg) | VM {:.1} -> {:.1} MPa | FoS {:.2} -> {:.2} ({:.0} ms)",
@@ -355,6 +385,31 @@ fn run_cli() -> Result<()> {
             };
 
             attach_adaptive_history_json(&mut report_json, &exec.adaptive_history);
+            if let Some(f_spec) = exec.spec.fatigue {
+                let peak_vm = match &exec.outcome {
+                    SimulationOutcome::Static(r) => Some(r.max_von_mises),
+                    SimulationOutcome::NonlinearStatic(nl) => Some(nl.static_result.max_von_mises),
+                    SimulationOutcome::Plastic(pl) => Some(pl.static_result.max_von_mises),
+                    SimulationOutcome::ThermoElastic(_, st) => Some(st.max_von_mises),
+                    SimulationOutcome::TopOpt(tp) => Some(tp.optimized_static.max_von_mises),
+                    _ => None,
+                };
+                if let Some(vm) = peak_vm {
+                    let fres = evaluate_fatigue(&exec.material, vm, f_spec);
+                    println!(
+                        "  [Fatigue S-N] Goodman FoS={:.2}x | Soderberg FoS={:.2}x | life={} (R={:.2})",
+                        fres.goodman_fos,
+                        fres.soderberg_fos,
+                        if fres.infinite_life {
+                            "INFINITE (>=1e6)".to_string()
+                        } else {
+                            format!("{:.2e} cycles", fres.predicted_cycles)
+                        },
+                        fres.stress_ratio_r
+                    );
+                    attach_fatigue_json(&mut report_json, Some(&fres));
+                }
+            }
             if let Some(ref p) = out_html {
                 write_html_for_executed(Path::new(p), &exec)?;
             }
@@ -429,6 +484,27 @@ fn run_cli() -> Result<()> {
                 if let Some(f1) = audit.first_natural_freq_hz {
                     println!("Fundamental Frequency f1: {:.2} Hz", f1);
                 }
+                if let Some(q) = audit.harmonic_peak_q {
+                    println!(
+                        "Harmonic FRF Peak: {:.2} Hz | Amplification Q: {:.1}x",
+                        audit.harmonic_peak_freq_hz.unwrap_or(0.0),
+                        q
+                    );
+                }
+                if let Some(ref f) = audit.fatigue {
+                    println!(
+                        "Fatigue Life (R={:.2}, N={:.1e}): Goodman FoS={:.2}x | Soderberg FoS={:.2}x | Life={}",
+                        f.stress_ratio_r,
+                        f.target_cycles,
+                        f.goodman_fos,
+                        f.soderberg_fos,
+                        if f.infinite_life {
+                            "INFINITE".to_string()
+                        } else {
+                            format!("{:.2e} cycles", f.predicted_cycles)
+                        }
+                    );
+                }
                 for step in &audit.adaptive_history {
                     println!(
                         "  [AMR iter {}] h={:.2} mm | elems={} | max_VM={:.2} MPa | ZZ_err={:.2}%",
@@ -466,7 +542,7 @@ fn run_cli() -> Result<()> {
             println!("Commands:");
             println!("  run <file.vgt>      Run DSL simulation (--out-png, --out-html, --out-vtu, --out-json, --out-stl)");
             println!("  eval <file.vgt>     Run deterministic AI structural audit & redesign advisor (--json)");
-            println!("  inspect <target>    Inspect STL/OBJ/bary file or built-in parametric part");
+            println!("  inspect <target>    Inspect STL/OBJ/STEP(.stp)/bary file or built-in parametric part");
             println!("  bench [10k|50k|200k|all]  Run 10k/50k/200k DOF scaling & analytical accuracy benchmarks");
             println!("  materials           List 14 built-in engineering materials (isotropic & 3D orthotropic SI)");
             println!("  mcp                 Start Slim 5-Tool JSON-RPC 2.0 MCP server on stdio");

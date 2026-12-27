@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 pub mod amg;
 pub mod audit;
 pub mod dsl;
@@ -6,6 +8,7 @@ pub mod error;
 pub mod export;
 pub mod font;
 pub mod geometry;
+pub mod harmonic;
 pub mod json;
 pub mod material;
 pub mod math;
@@ -19,6 +22,7 @@ pub mod plastic;
 pub mod render;
 pub mod report_gfx;
 pub mod sparse;
+pub mod step_io;
 pub mod structural;
 pub mod thermal;
 pub mod topopt;

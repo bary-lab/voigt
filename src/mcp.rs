@@ -7,12 +7,14 @@ use crate::dsl::{SimulationOutcome, SolveSpec, execute_spec, parse_dsl};
 use crate::element::audit_mesh_quality;
 use crate::error::{Result, VoigtError};
 use crate::export::{
-    attach_adaptive_history_json, modal_result_to_json, nonlinear_static_result_to_json,
-    plastic_result_to_json, static_result_to_json, thermal_result_to_json, topopt_result_to_json,
-    vtu_fields_from_modal, vtu_fields_from_plastic, vtu_fields_from_static,
-    vtu_fields_from_thermal, write_html_for_executed, write_vtu,
+    attach_adaptive_history_json, attach_fatigue_json, harmonic_result_to_json,
+    modal_result_to_json, nonlinear_static_result_to_json, plastic_result_to_json,
+    static_result_to_json, thermal_result_to_json, topopt_result_to_json,
+    vtu_fields_from_harmonic, vtu_fields_from_modal, vtu_fields_from_plastic,
+    vtu_fields_from_static, vtu_fields_from_thermal, write_html_for_executed, write_vtu,
 };
 use crate::geometry::{TriMesh, builtin_part};
+use crate::harmonic::evaluate_fatigue;
 use crate::json::{JsonValue, parse_json};
 use crate::material::builtin_materials;
 use crate::mesh::ElementKind;
@@ -22,6 +24,7 @@ use crate::report_gfx::{
     ViewAngle, render_modal_gallery_png, render_plastic_report_png, render_static_report_png,
     render_thermal_coupled_png, render_topopt_comparison_png,
 };
+use crate::step_io::import_step_file;
 
 /// Run the Voigt Slim 5-Tool MCP JSON-RPC 2.0 server over stdin/stdout.
 pub fn run_mcp_stdio() -> Result<()> {
@@ -119,8 +122,8 @@ fn mcp_tools_list() -> JsonValue {
     let tools = vec![
         tool_schema(
             "voigt_inspect",
-            "Inspect an STL/OBJ/bary geometry file or built-in parametric part (bbox, watertightness, semantic faces & named holes, material catalog).",
-            &[("target", "string", "File path (.stl/.obj/.json) or built-in part name (cnc_servo_bracket, l_bracket, finned_heatsink, drone_arm)")],
+            "Inspect an STL/OBJ/STEP AP242 (.stp/.step)/bary geometry file or built-in parametric part (bbox, watertightness, semantic faces & named holes, material catalog).",
+            &[("target", "string", "File path (.stl/.obj/.stp/.step/.json) or built-in part name (cnc_servo_bracket, l_bracket, finned_heatsink, drone_arm)")],
             &["target"],
         ),
         tool_schema(
@@ -135,7 +138,7 @@ fn mcp_tools_list() -> JsonValue {
         ),
         tool_schema(
             "voigt_solve",
-            "Run 3D linear/orthotropic static (Tsai-Wu, bearing/bolt-preload, compression contact, ZZ AMR), Total Lagrangian large-deformation nonlinear static, J2 elasto-plastic, thermal, thermo-elastic, modal, or SIMP topopt from a compact Voigt DSL script; export VTU/HTML5/JSON/STL.",
+            "Run 3D linear/orthotropic static (Tsai-Wu, fatigue S-N/Goodman, bearing/bolt-preload, compression contact, ZZ AMR), Total Lagrangian large-deformation, J2 elasto-plastic, harmonic FRF, thermal, thermo-elastic, modal, or SIMP topopt from a compact Voigt DSL script; export VTU/HTML5/JSON/STL.",
             &[
                 ("dsl", "string", "Compact Voigt .vgt simulation DSL script"),
                 ("out_vtu", "string", "Optional path to export ParaView .vtu file"),
@@ -250,10 +253,18 @@ fn tool_inspect(args: &JsonValue) -> Result<JsonValue> {
             .and_then(|s| s.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        let tri = match ext.as_str() {
-            "stl" => TriMesh::from_stl_file(path)?,
-            "obj" => TriMesh::from_obj_file(path)?,
-            "json" => TriMesh::from_bary_scene_json(&std::fs::read_to_string(path)?)?,
+        let (tri, step_holes, step_faces) = match ext.as_str() {
+            "stl" => (TriMesh::from_stl_file(path)?, Vec::new(), Vec::new()),
+            "obj" => (TriMesh::from_obj_file(path)?, Vec::new(), Vec::new()),
+            "stp" | "step" => {
+                let imp = import_step_file(path)?;
+                (imp.trimesh, imp.holes, imp.named_faces)
+            }
+            "json" => (
+                TriMesh::from_bary_scene_json(&std::fs::read_to_string(path)?)?,
+                Vec::new(),
+                Vec::new(),
+            ),
             _ => {
                 return Err(VoigtError::Geometry(format!(
                     "Unsupported file extension '.{ext}'"
@@ -265,6 +276,23 @@ fn tool_inspect(args: &JsonValue) -> Result<JsonValue> {
         m.insert("vertices".into(), JsonValue::Number(a.num_vertices as f64));
         m.insert("triangles".into(), JsonValue::Number(a.num_triangles as f64));
         m.insert("watertight".into(), JsonValue::Bool(a.is_watertight));
+        if !step_holes.is_empty() {
+            m.insert(
+                "named_holes".into(),
+                JsonValue::Array(
+                    step_holes
+                        .into_iter()
+                        .map(|h| JsonValue::String(h.name))
+                        .collect(),
+                ),
+            );
+        }
+        if !step_faces.is_empty() {
+            m.insert(
+                "step_named_faces".into(),
+                JsonValue::Array(step_faces.into_iter().map(JsonValue::String).collect()),
+            );
+        }
         let sz = a.bbox.size();
         m.insert(
             "size_mm".into(),
@@ -353,6 +381,7 @@ fn tool_mesh(args: &JsonValue) -> Result<JsonValue> {
         let tri = match ext.as_str() {
             "stl" => TriMesh::from_stl_file(path)?,
             "obj" => TriMesh::from_obj_file(path)?,
+            "stp" | "step" => import_step_file(path)?.trimesh,
             _ => TriMesh::from_bary_scene_json(&std::fs::read_to_string(path)?)?,
         };
         mesh_trimesh(&tri, &cfg)?
@@ -423,6 +452,13 @@ fn tool_solve(args: &JsonValue) -> Result<JsonValue> {
             SimulationOutcome::Modal(md) => {
                 write_vtu(Path::new(vtu_path), &exec.mesh, &vtu_fields_from_modal(md))?;
             }
+            SimulationOutcome::Harmonic(hm) => {
+                write_vtu(
+                    Path::new(vtu_path),
+                    &exec.mesh,
+                    &vtu_fields_from_harmonic(hm),
+                )?;
+            }
             SimulationOutcome::TopOpt(tp) => {
                 write_vtu(
                     Path::new(vtu_path),
@@ -464,11 +500,28 @@ fn tool_solve(args: &JsonValue) -> Result<JsonValue> {
         SimulationOutcome::Modal(md) => {
             modal_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, md)
         }
+        SimulationOutcome::Harmonic(hm) => {
+            harmonic_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, hm)
+        }
         SimulationOutcome::TopOpt(tp) => {
             topopt_result_to_json(&exec.spec.name, &exec.material, tp)
         }
     };
     attach_adaptive_history_json(&mut report, &exec.adaptive_history);
+    if let Some(f_spec) = exec.spec.fatigue {
+        let peak_vm = match &exec.outcome {
+            SimulationOutcome::Static(r) => Some(r.max_von_mises),
+            SimulationOutcome::NonlinearStatic(nl) => Some(nl.static_result.max_von_mises),
+            SimulationOutcome::Plastic(pl) => Some(pl.static_result.max_von_mises),
+            SimulationOutcome::ThermoElastic(_, st) => Some(st.max_von_mises),
+            SimulationOutcome::TopOpt(tp) => Some(tp.optimized_static.max_von_mises),
+            _ => None,
+        };
+        if let Some(vm) = peak_vm {
+            let fres = evaluate_fatigue(&exec.material, vm, f_spec);
+            attach_fatigue_json(&mut report, Some(&fres));
+        }
+    }
     Ok(report)
 }
 
@@ -580,6 +633,58 @@ fn tool_render(args: &JsonValue) -> Result<JsonValue> {
                 md,
                 view,
                 ex,
+            )?;
+        }
+        SimulationOutcome::Harmonic(hm) => {
+            // Render harmonic peak amplitude envelope using static report template
+            let dummy = crate::structural::StaticResult {
+                displacements: hm.peak_displacements.clone(),
+                raw_u: Vec::new(),
+                nodal_stresses: Vec::new(),
+                nodal_von_mises: hm
+                    .peak_displacements
+                    .iter()
+                    .map(|d| d.norm() * 1e9)
+                    .collect(),
+                element_stresses: Vec::new(),
+                element_von_mises: Vec::new(),
+                max_displacement: hm.peak_amplitude_m,
+                max_displacement_node: hm.peak_node,
+                max_von_mises: hm.peak_amplitude_m * 1e9,
+                max_von_mises_node: hm.peak_node,
+                max_von_mises_pos: exec.mesh.nodes[hm.peak_node],
+                max_principal_stress: 0.0,
+                min_principal_stress: 0.0,
+                min_safety_factor: 999.0,
+                yield_ratio: 0.0,
+                nodal_tsai_wu: None,
+                max_tsai_wu_index: None,
+                min_tsai_wu_fos: None,
+                zz_error_pct: 0.0,
+                element_zz_error_pct: Vec::new(),
+                contact_active_nodes: 0,
+                contact_detached_nodes: 0,
+                contact_iterations: 0,
+                compliance: 0.0,
+                total_volume: 0.0,
+                total_mass_kg: hm.total_mass_kg,
+                applied_force_sum: crate::math::Vec3::ZERO,
+                reaction_force_sum: crate::math::Vec3::ZERO,
+                assembly_time_ms: 0.0,
+                solve_time_ms: hm.solve_time_ms,
+                iterations: hm.sweep.len(),
+                relative_residual: 0.0,
+                solver_name: format!("Harmonic FRF Q={:.1}x", hm.peak_amplification_q),
+            };
+            render_static_report_png(
+                path,
+                &format!("{} (FRF {:.1} HZ)", exec.spec.name.to_uppercase(), hm.peak_freq_hz),
+                &exec.mesh,
+                &exec.material,
+                &dummy,
+                view,
+                cm,
+                None,
             )?;
         }
         SimulationOutcome::TopOpt(tp) => {

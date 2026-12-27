@@ -2,6 +2,7 @@ use std::path::Path;
 
 use crate::error::{Result, VoigtError};
 use crate::geometry::{NamedHole, ParametricPart, SdfNode, TriMesh, builtin_part};
+use crate::harmonic::{FatigueSpec, HarmonicProblem, HarmonicResult, solve_harmonic};
 use crate::material::{Material, lookup_material};
 use crate::math::Vec3;
 use crate::mesh::{BBox, ElementKind, VolumeMesh};
@@ -11,6 +12,7 @@ use crate::nonlinear::{
     NonlinearStaticConfig, NonlinearStaticProblem, NonlinearStaticResult, solve_nonlinear_static,
 };
 use crate::plastic::{PlasticConfig, PlasticProblem, PlasticResult, solve_plastic};
+use crate::step_io::import_step_file;
 use crate::structural::{
     CompressionSupport, NodeConstraint, StaticProblem, StaticResult, StructuralLoad, solve_static,
 };
@@ -25,6 +27,7 @@ pub enum GeometrySpec {
     Box { size: Vec3 },
     StlFile(String),
     ObjFile(String),
+    StepFile(String),
     BaryScene(String),
 }
 
@@ -50,6 +53,13 @@ pub enum SolveSpec {
     Modal {
         num_modes: usize,
         excitation_hz: Option<f64>,
+    },
+    Harmonic {
+        freq_min_hz: f64,
+        freq_max_hz: f64,
+        damping_ratio: f64,
+        num_points: usize,
+        num_modes: usize,
     },
     TopOpt {
         volume_fraction: f64,
@@ -137,6 +147,7 @@ pub struct SimulationSpec {
     pub material_id: String,
     pub orientation_deg: [f64; 3],
     pub adaptive: Option<AdaptiveConfig>,
+    pub fatigue: Option<FatigueSpec>,
     pub statements: Vec<DslStatement>,
     pub solve: SolveSpec,
 }
@@ -150,6 +161,7 @@ pub enum SimulationOutcome {
     Thermal(ThermalResult),
     ThermoElastic(ThermalResult, StaticResult),
     Modal(ModalResult),
+    Harmonic(Box<HarmonicResult>),
     TopOpt(Box<TopOptResult>),
 }
 
@@ -172,6 +184,7 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
     let mut material_id = "Al6061_T6".to_string();
     let mut orientation_deg = [0.0; 3];
     let mut adaptive: Option<AdaptiveConfig> = None;
+    let mut fatigue: Option<FatigueSpec> = None;
     let mut statements = Vec::new();
     let mut solve = SolveSpec::Static { target_fos: 2.0 };
 
@@ -225,6 +238,9 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
                 }
                 "adaptive" => {
                     adaptive = Some(parse_adaptive_args(val, line_no + 1)?);
+                }
+                "fatigue" => {
+                    fatigue = Some(parse_fatigue_args(val, line_no + 1)?);
                 }
                 "gravity" => {
                     let v = parse_vec3_expr(val, line_no + 1)?;
@@ -369,6 +385,31 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
                         max_iters: max_iters.clamp(1, 6),
                     });
                 }
+                "fatigue" => {
+                    let cycles = args
+                        .get("cycles")
+                        .or_else(|| args.get("n"))
+                        .map(|s| parse_value_with_unit(s, line_no + 1))
+                        .transpose()?
+                        .unwrap_or(1.0e6);
+                    let r = args
+                        .get("r")
+                        .or_else(|| args.get("stress_ratio"))
+                        .map(|s| parse_value_with_unit(s, line_no + 1))
+                        .transpose()?
+                        .unwrap_or(-1.0);
+                    let ka = args
+                        .get("surface_factor")
+                        .or_else(|| args.get("ka"))
+                        .map(|s| parse_value_with_unit(s, line_no + 1))
+                        .transpose()?
+                        .unwrap_or(1.0);
+                    fatigue = Some(FatigueSpec {
+                        target_cycles: cycles.max(1.0e3),
+                        stress_ratio_r: r,
+                        surface_factor: ka,
+                    });
+                }
                 "pressure" => {
                     let anchor = get_anchor(&args, line_no + 1)?;
                     let p_str = args.get("value").or_else(|| args.get("pressure")).ok_or_else(
@@ -457,29 +498,30 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
         material_id,
         orientation_deg,
         adaptive,
+        fatigue,
         statements,
         solve,
     })
 }
 
-/// Cached geometry source so adaptive mesh refinement avoids re-reading STL/OBJ files.
+/// Cached geometry source so adaptive mesh refinement avoids re-reading STL/OBJ/STEP files.
 enum LoadedGeometry {
     Part(ParametricPart, bool),
-    Tri(TriMesh),
+    Tri(TriMesh, Vec<NamedHole>),
 }
 
 impl LoadedGeometry {
     fn bbox(&self) -> BBox {
         match self {
             LoadedGeometry::Part(p, _) => p.bbox,
-            LoadedGeometry::Tri(t) => t.bbox(),
+            LoadedGeometry::Tri(t, _) => t.bbox(),
         }
     }
 
     fn holes(&self) -> Vec<NamedHole> {
         match self {
             LoadedGeometry::Part(p, _) => p.holes.clone(),
-            LoadedGeometry::Tri(_) => Vec::new(),
+            LoadedGeometry::Tri(_, h) => h.clone(),
         }
     }
 
@@ -493,7 +535,7 @@ impl LoadedGeometry {
                 }
                 mesh_parametric_part(part, &c)
             }
-            LoadedGeometry::Tri(tri) => mesh_trimesh(tri, cfg),
+            LoadedGeometry::Tri(tri, _) => mesh_trimesh(tri, cfg),
         }
     }
 }
@@ -520,15 +562,21 @@ pub fn execute_spec(spec: SimulationSpec, base_dir: Option<&Path>) -> Result<Exe
             },
             true,
         ),
-        GeometrySpec::StlFile(path_str) => {
-            LoadedGeometry::Tri(TriMesh::from_stl_file(&resolve_path(path_str, base_dir))?)
-        }
-        GeometrySpec::ObjFile(path_str) => {
-            LoadedGeometry::Tri(TriMesh::from_obj_file(&resolve_path(path_str, base_dir))?)
+        GeometrySpec::StlFile(path_str) => LoadedGeometry::Tri(
+            TriMesh::from_stl_file(&resolve_path(path_str, base_dir))?,
+            Vec::new(),
+        ),
+        GeometrySpec::ObjFile(path_str) => LoadedGeometry::Tri(
+            TriMesh::from_obj_file(&resolve_path(path_str, base_dir))?,
+            Vec::new(),
+        ),
+        GeometrySpec::StepFile(path_str) => {
+            let imp = import_step_file(&resolve_path(path_str, base_dir))?;
+            LoadedGeometry::Tri(imp.trimesh, imp.holes)
         }
         GeometrySpec::BaryScene(path_str) => {
             let txt = std::fs::read_to_string(resolve_path(path_str, base_dir))?;
-            LoadedGeometry::Tri(TriMesh::from_bary_scene_json(&txt)?)
+            LoadedGeometry::Tri(TriMesh::from_bary_scene_json(&txt)?, Vec::new())
         }
     };
 
@@ -622,9 +670,12 @@ pub fn execute_spec(spec: SimulationSpec, base_dir: Option<&Path>) -> Result<Exe
     Ok(ExecutedSimulation {
         spec,
         material,
-        mesh: final_mesh.expect("at least one solve iteration"),
+        mesh: final_mesh
+            .ok_or_else(|| VoigtError::InvalidInput("No simulation iteration produced a mesh".into()))?,
         holes,
-        outcome: final_outcome.expect("at least one solve iteration"),
+        outcome: final_outcome.ok_or_else(|| {
+            VoigtError::InvalidInput("No simulation iteration produced an outcome".into())
+        })?,
         adaptive_history,
     })
 }
@@ -801,6 +852,26 @@ fn run_solve_on_mesh(
             prob.constraints = constraints;
             prob.point_masses = point_masses;
             SimulationOutcome::Modal(solve_modal(mesh, &prob)?)
+        }
+        SolveSpec::Harmonic {
+            freq_min_hz,
+            freq_max_hz,
+            damping_ratio,
+            num_points,
+            num_modes,
+        } => {
+            let mut prob = HarmonicProblem::new(
+                material.clone(),
+                *freq_min_hz,
+                *freq_max_hz,
+                *damping_ratio,
+            );
+            prob.constraints = constraints;
+            prob.loads = struct_loads;
+            prob.point_masses = point_masses;
+            prob.num_points = *num_points;
+            prob.num_modes = *num_modes;
+            SimulationOutcome::Harmonic(Box::new(solve_harmonic(mesh, &prob)?))
         }
         SolveSpec::TopOpt {
             volume_fraction,
@@ -1081,6 +1152,9 @@ fn parse_geometry_expr(val: &str, line_no: usize) -> Result<GeometrySpec> {
         "obj" => Ok(GeometrySpec::ObjFile(
             unquote(args).unwrap_or_else(|| args.trim().to_string()),
         )),
+        "step" | "stp" => Ok(GeometrySpec::StepFile(
+            unquote(args).unwrap_or_else(|| args.trim().to_string()),
+        )),
         "bary" => Ok(GeometrySpec::BaryScene(
             unquote(args).unwrap_or_else(|| args.trim().to_string()),
         )),
@@ -1155,6 +1229,38 @@ fn parse_adaptive_args(val: &str, line_no: usize) -> Result<AdaptiveConfig> {
     Ok(AdaptiveConfig {
         target_error_pct: target_error_pct.max(0.1),
         max_iters: max_iters.clamp(1, 6),
+    })
+}
+
+fn parse_fatigue_args(val: &str, line_no: usize) -> Result<FatigueSpec> {
+    let args_str = if let Some((_, inner)) = split_call(val) {
+        inner
+    } else {
+        val
+    };
+    let map = parse_named_args(args_str, line_no)?;
+    let cycles = map
+        .get("cycles")
+        .or_else(|| map.get("n"))
+        .map(|s| parse_value_with_unit(s, line_no))
+        .transpose()?
+        .unwrap_or(1.0e6);
+    let r = map
+        .get("r")
+        .or_else(|| map.get("stress_ratio"))
+        .map(|s| parse_value_with_unit(s, line_no))
+        .transpose()?
+        .unwrap_or(-1.0);
+    let ka = map
+        .get("surface_factor")
+        .or_else(|| map.get("ka"))
+        .map(|s| parse_value_with_unit(s, line_no))
+        .transpose()?
+        .unwrap_or(1.0);
+    Ok(FatigueSpec {
+        target_cycles: cycles.max(1.0e3),
+        stress_ratio_r: r,
+        surface_factor: ka,
     })
 }
 
@@ -1250,6 +1356,44 @@ fn parse_solve_expr(val: &str, line_no: usize) -> Result<SolveSpec> {
                 Ok(SolveSpec::Modal {
                     num_modes: modes.max(1),
                     excitation_hz: ex,
+                })
+            }
+            "harmonic" | "frf" => {
+                let (f_min, f_max) = if let Some(fr) = map.get("freq").or_else(|| map.get("range")) {
+                    if let Some((a, b)) = fr.split_once("..") {
+                        let lo = parse_value_with_unit(a, line_no)?;
+                        let hi = parse_value_with_unit(b, line_no)?;
+                        (lo, hi)
+                    } else {
+                        let hi = parse_value_with_unit(fr, line_no)?;
+                        (0.0, hi)
+                    }
+                } else {
+                    (10.0, 500.0)
+                };
+                let damping = map
+                    .get("damping")
+                    .or_else(|| map.get("zeta"))
+                    .map(|s| parse_value_with_unit(s, line_no))
+                    .transpose()?
+                    .unwrap_or(0.02);
+                let points = map
+                    .get("points")
+                    .or_else(|| map.get("steps"))
+                    .map(|s| parse_value_with_unit(s, line_no))
+                    .transpose()?
+                    .unwrap_or(50.0) as usize;
+                let modes = map
+                    .get("modes")
+                    .map(|s| parse_value_with_unit(s, line_no))
+                    .transpose()?
+                    .unwrap_or(6.0) as usize;
+                Ok(SolveSpec::Harmonic {
+                    freq_min_hz: f_min.max(0.0),
+                    freq_max_hz: f_max.max(f_min + 1.0),
+                    damping_ratio: damping.clamp(1e-4, 0.99),
+                    num_points: points.max(5),
+                    num_modes: modes.max(1),
                 })
             }
             "topopt" | "simp" => {

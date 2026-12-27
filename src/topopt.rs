@@ -142,14 +142,16 @@ pub fn run_topology_optimization(
         nbrs.dedup();
     }
     let mut base_row_ptr = Vec::with_capacity(n_dof + 1);
+    let mut running = 0usize;
     base_row_ptr.push(0usize);
     for nbrs in &node_nbrs {
         let rlen = nbrs.len() * 3;
         for _ in 0..3 {
-            base_row_ptr.push(*base_row_ptr.last().unwrap() + rlen);
+            running += rlen;
+            base_row_ptr.push(running);
         }
     }
-    let nnz = *base_row_ptr.last().unwrap();
+    let nnz = running;
     let mut base_col_idx = Vec::with_capacity(nnz);
     for nbrs in &node_nbrs {
         for _ in 0..3 {
@@ -169,7 +171,9 @@ pub fn run_topology_optimization(
         for &na in en {
             let nbrs_a = &node_nbrs[na];
             for &nb in en {
-                let pos = nbrs_a.binary_search(&nb).expect("node in sparsity pattern");
+                let pos = nbrs_a.binary_search(&nb).map_err(|_| {
+                    VoigtError::Mesh("Element node missing from CSR sparsity pattern".into())
+                })?;
                 offsets.push(3 * pos);
             }
         }

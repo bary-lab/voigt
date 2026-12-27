@@ -6,6 +6,7 @@ use std::path::Path;
 use crate::dsl::{AdaptiveStep, ExecutedSimulation, SimulationOutcome};
 use crate::element::audit_mesh_quality;
 use crate::error::Result;
+use crate::harmonic::{FatigueResult, HarmonicResult, evaluate_fatigue};
 use crate::json::JsonValue;
 use crate::material::Material;
 use crate::math::Vec3;
@@ -214,6 +215,23 @@ pub fn vtu_fields_from_thermal(th: &ThermalResult, coupled: Option<&StaticResult
     f.point_scalars
         .insert(0, ("Temperature_C".into(), th.temperatures_c.clone()));
     f
+}
+
+/// Build VTU field bundle from harmonic FRF peak resonance results.
+pub fn vtu_fields_from_harmonic(hm: &HarmonicResult) -> VtuFields {
+    let mag_mm: Vec<f64> = hm
+        .peak_displacements
+        .iter()
+        .map(|d| d.norm() * 1e3)
+        .collect();
+    VtuFields {
+        point_scalars: vec![(
+            format!("HarmonicPeak_{:.1}Hz_mm", hm.peak_freq_hz),
+            mag_mm,
+        )],
+        point_vectors: vec![("PeakDisplacement_m".into(), hm.peak_displacements.clone())],
+        cell_scalars: Vec::new(),
+    }
 }
 
 /// Build VTU field bundle from modal analysis results.
@@ -478,6 +496,98 @@ pub fn nonlinear_static_result_to_json(
     JsonValue::Object(m)
 }
 
+/// Serialize a modal-superposition Harmonic Frequency Response (FRF) result to JSON.
+pub fn harmonic_result_to_json(
+    model_name: &str,
+    mesh: &VolumeMesh,
+    mat: &Material,
+    hm: &HarmonicResult,
+) -> JsonValue {
+    let mut m = BTreeMap::new();
+    m.insert("schema".into(), JsonValue::String("voigt.report.v1".into()));
+    m.insert("analysis".into(), JsonValue::String("harmonic_frf".into()));
+    m.insert("model".into(), JsonValue::String(model_name.into()));
+    m.insert("material".into(), JsonValue::String(mat.id.clone()));
+    m.insert("nodes".into(), JsonValue::Number(mesh.num_nodes() as f64));
+    m.insert("elements".into(), JsonValue::Number(mesh.num_elements() as f64));
+    m.insert("damping_ratio".into(), JsonValue::Number(round6(hm.damping_ratio)));
+    m.insert("peak_freq_hz".into(), JsonValue::Number(round4(hm.peak_freq_hz)));
+    m.insert(
+        "peak_amplitude_mm".into(),
+        JsonValue::Number(round6(hm.peak_amplitude_m * 1e3)),
+    );
+    m.insert(
+        "static_amplitude_mm".into(),
+        JsonValue::Number(round6(hm.static_amplitude_m * 1e3)),
+    );
+    m.insert(
+        "peak_amplification_q".into(),
+        JsonValue::Number(round4(hm.peak_amplification_q)),
+    );
+    m.insert(
+        "modal_frequencies_hz".into(),
+        JsonValue::Array(
+            hm.modal_frequencies_hz
+                .iter()
+                .map(|&f| JsonValue::Number(round4(f)))
+                .collect(),
+        ),
+    );
+    let sweep_arr: Vec<JsonValue> = hm
+        .sweep
+        .iter()
+        .map(|p| {
+            let mut pm = BTreeMap::new();
+            pm.insert("freq_hz".into(), JsonValue::Number(round4(p.freq_hz)));
+            pm.insert(
+                "max_amplitude_mm".into(),
+                JsonValue::Number(round6(p.max_amplitude_m * 1e3)),
+            );
+            pm.insert(
+                "probe_phase_deg".into(),
+                JsonValue::Number(round4(p.probe_phase_deg)),
+            );
+            pm.insert(
+                "amplification".into(),
+                JsonValue::Number(round4(p.dynamic_amplification)),
+            );
+            JsonValue::Object(pm)
+        })
+        .collect();
+    m.insert("frf_sweep".into(), JsonValue::Array(sweep_arr));
+    m.insert("solve_time_ms".into(), JsonValue::Number(round4(hm.solve_time_ms)));
+    JsonValue::Object(m)
+}
+
+/// Attach high-cycle fatigue (Basquin S-N + Goodman/Soderberg) metrics to a JSON report.
+pub fn attach_fatigue_json(report: &mut JsonValue, fatigue: Option<&FatigueResult>) {
+    let Some(f) = fatigue else {
+        return;
+    };
+    if let JsonValue::Object(map) = report {
+        let mut fm = BTreeMap::new();
+        fm.insert("target_cycles".into(), JsonValue::Number(f.target_cycles));
+        fm.insert("stress_ratio_r".into(), JsonValue::Number(round4(f.stress_ratio_r)));
+        fm.insert(
+            "endurance_limit_mpa".into(),
+            JsonValue::Number(round4(f.endurance_limit_mpa)),
+        );
+        fm.insert(
+            "alternating_stress_mpa".into(),
+            JsonValue::Number(round4(f.alternating_stress_mpa)),
+        );
+        fm.insert(
+            "mean_stress_mpa".into(),
+            JsonValue::Number(round4(f.mean_stress_mpa)),
+        );
+        fm.insert("goodman_fos".into(), JsonValue::Number(round4(f.goodman_fos)));
+        fm.insert("soderberg_fos".into(), JsonValue::Number(round4(f.soderberg_fos)));
+        fm.insert("predicted_cycles".into(), JsonValue::Number(f.predicted_cycles.round()));
+        fm.insert("infinite_life".into(), JsonValue::Bool(f.infinite_life));
+        map.insert("fatigue".into(), JsonValue::Object(fm));
+    }
+}
+
 /// Attach ZZ-driven adaptive mesh refinement convergence history to any JSON report object.
 pub fn attach_adaptive_history_json(report: &mut JsonValue, history: &[AdaptiveStep]) {
     if history.is_empty() {
@@ -526,6 +636,8 @@ pub struct HtmlViewerMeta {
     pub default_deform_scale: f64,
     pub solver: String,
     pub extra_kpi: Option<(String, String)>,
+    /// Optional inline SVG snippet (e.g. Harmonic FRF log/linear response plot) rendered in HUD.
+    pub extra_svg: Option<String>,
 }
 
 /// Generate a completely self-contained, zero-CDN interactive HTML5 Canvas 3D FEA result viewer
@@ -630,6 +742,7 @@ pub fn format_html_viewer(
         .as_ref()
         .map(|(k, v)| format!("<div class='k'><span>{}</span><b>{}</b></div>", esc(k), esc(v)))
         .unwrap_or_default();
+    let svg_block = meta.extra_svg.as_deref().unwrap_or("");
 
     format!(
         r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Voigt FEA — {title}</title><style>
@@ -672,7 +785,7 @@ select,input[type=range]{{background:#0f172a;color:#f8fafc;border:1px solid #334
 </div>
 <div class="k"><span>Peak {field_name}</span><b>{max_val:.2} {unit}</b></div>
 <div class="k"><span>Max Displacement</span><b>{max_disp:.3} mm</b></div>
-{zz_row}{extra_row}
+{zz_row}{extra_row}{svg_block}
 <div class="k"><span>Hotspot (mm)</span><b>({hx:.1}, {hy:.1}, {hz:.1})</b></div>
 <div class="k"><span>Surface Tris</span><b>{ntri}</b></div>
 <div class="sub">Solver: {solver}</div>
@@ -754,6 +867,7 @@ window.onresize=render;drawCB();render();
         max_disp = meta.max_disp_mm,
         zz_row = zz_row,
         extra_row = extra_row,
+        svg_block = svg_block,
         hx = meta.hotspot_mm[0],
         hy = meta.hotspot_mm[1],
         hz = meta.hotspot_mm[2],
@@ -807,7 +921,13 @@ pub fn write_html_for_executed(path: &Path, exec: &ExecutedSimulation) -> Result
                 ],
                 default_deform_scale: auto_deform_scale(&exec.mesh, r.max_displacement),
                 solver: r.solver_name.clone(),
-                extra_kpi: extra,
+                extra_kpi: extra.or_else(|| {
+                    exec.spec.fatigue.map(|fs| {
+                        let fr = evaluate_fatigue(&exec.material, r.max_von_mises, fs);
+                        ("Goodman FoS".into(), format!("{:.2}x", fr.goodman_fos))
+                    })
+                }),
+                extra_svg: None,
             };
             write_html_viewer(path, &exec.mesh, &vm, Some(&r.displacements), &meta)
         }
@@ -836,6 +956,7 @@ pub fn write_html_for_executed(path: &Path, exec: &ExecutedSimulation) -> Result
                     "Max Green Strain".into(),
                     format!("{:.2}%", nl.max_green_strain * 100.0),
                 )),
+                extra_svg: None,
             };
             write_html_viewer(path, &exec.mesh, &vm, Some(&r.displacements), &meta)
         }
@@ -864,6 +985,7 @@ pub fn write_html_for_executed(path: &Path, exec: &ExecutedSimulation) -> Result
                     "Plastic Zone".into(),
                     format!("{:.1}%", pl.plastic_zone_fraction * 100.0),
                 )),
+                extra_svg: None,
             };
             write_html_viewer(path, &exec.mesh, &ep, Some(&r.displacements), &meta)
         }
@@ -887,6 +1009,7 @@ pub fn write_html_for_executed(path: &Path, exec: &ExecutedSimulation) -> Result
                 default_deform_scale: 0.0,
                 solver: "Steady Thermal Solver".into(),
                 extra_kpi: Some(("Heat In".into(), format!("{:.1} W", th.total_heat_in_w))),
+                extra_svg: None,
             };
             write_html_viewer(path, &exec.mesh, &th.temperatures_c, None, &meta)
         }
@@ -913,6 +1036,7 @@ pub fn write_html_for_executed(path: &Path, exec: &ExecutedSimulation) -> Result
                     "Thermal VM".into(),
                     format!("{:.1} MPa", st.max_von_mises * 1e-6),
                 )),
+                extra_svg: None,
             };
             write_html_viewer(
                 path,
@@ -941,8 +1065,36 @@ pub fn write_html_for_executed(path: &Path, exec: &ExecutedSimulation) -> Result
                 default_deform_scale: auto_deform_scale(&exec.mesh, max_m),
                 solver: "Bathe Subspace Iteration".into(),
                 extra_kpi: Some(("Mode 1".into(), format!("{:.2} Hz", m1.frequency_hz))),
+                extra_svg: None,
             };
             write_html_viewer(path, &exec.mesh, &mag, Some(&m1.displacements), &meta)
+        }
+        SimulationOutcome::Harmonic(hm) => {
+            let mag_mm: Vec<f64> = hm
+                .peak_displacements
+                .iter()
+                .map(|d| d.norm() * 1e3)
+                .collect();
+            let peak_pos = exec.mesh.nodes[hm.peak_node];
+            let frf_svg = build_frf_svg(hm);
+            let meta = HtmlViewerMeta {
+                title,
+                analysis: format!("Harmonic FRF (Peak {:.1} Hz)", hm.peak_freq_hz),
+                material: mat_id,
+                field_name: "Peak Amplitude".into(),
+                unit: "mm".into(),
+                min_val: 0.0,
+                max_val: (hm.peak_amplitude_m * 1e3).max(1e-6),
+                fos: None,
+                zz_error_pct: None,
+                max_disp_mm: hm.peak_amplitude_m * 1e3,
+                hotspot_mm: [peak_pos.x * 1e3, peak_pos.y * 1e3, peak_pos.z * 1e3],
+                default_deform_scale: auto_deform_scale(&exec.mesh, hm.peak_amplitude_m),
+                solver: format!("Modal Superposition (zeta={:.3})", hm.damping_ratio),
+                extra_kpi: Some(("Peak Q Factor".into(), format!("{:.1}x", hm.peak_amplification_q))),
+                extra_svg: Some(frf_svg),
+            };
+            write_html_viewer(path, &exec.mesh, &mag_mm, Some(&hm.peak_displacements), &meta)
         }
         SimulationOutcome::TopOpt(tp) => {
             let r = &tp.optimized_static;
@@ -969,6 +1121,7 @@ pub fn write_html_for_executed(path: &Path, exec: &ExecutedSimulation) -> Result
                     "Mass Saved".into(),
                     format!("-{:.1}%", tp.mass_reduction_pct),
                 )),
+                extra_svg: None,
             };
             write_html_viewer(
                 path,
@@ -979,6 +1132,29 @@ pub fn write_html_for_executed(path: &Path, exec: &ExecutedSimulation) -> Result
             )
         }
     }
+}
+
+fn build_frf_svg(hm: &HarmonicResult) -> String {
+    if hm.sweep.len() < 2 {
+        return String::new();
+    }
+    let f_min = hm.sweep.first().map(|p| p.freq_hz).unwrap_or(0.0);
+    let f_max = hm.sweep.last().map(|p| p.freq_hz).unwrap_or(1.0).max(f_min + 1e-6);
+    let a_max = hm.peak_amplitude_m.max(1e-12);
+    let mut pts = String::new();
+    for p in &hm.sweep {
+        let x = 8.0 + ((p.freq_hz - f_min) / (f_max - f_min)) * 244.0;
+        let y = 78.0 - (p.max_amplitude_m / a_max).clamp(0.0, 1.0) * 66.0;
+        let _ = write!(pts, "{x:.1},{y:.1} ");
+    }
+    format!(
+        "<div class='ctl'><div style='font-weight:600;color:#e2e8f0'>FRF Sweep ({:.0}..{:.0} Hz)</div>\
+        <svg viewBox='0 0 260 88' style='width:100%;height:88px;background:#0b1120;border:1px solid #243452;border-radius:4px'>\
+        <polyline fill='none' stroke='#38bdf8' stroke-width='2' points='{pts}'/>\
+        <text x='8' y='14' fill='#94a3b8' font-size='9'>Peak {:.1}Hz (Q={:.1}x)</text>\
+        </svg></div>",
+        f_min, f_max, hm.peak_freq_hz, hm.peak_amplification_q
+    )
 }
 
 pub fn thermal_result_to_json(

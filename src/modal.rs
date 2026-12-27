@@ -63,6 +63,8 @@ pub struct ModeShape {
     pub eigenvalue: f64,
     /// Normalized nodal displacement mode shape (max magnitude = 1.0).
     pub displacements: Vec<Vec3>,
+    /// Scale factor such that `displacements * m_norm_scale` is exact M-orthonormal (phi^T M phi = 1).
+    pub m_norm_scale: f64,
     /// Dominant motion axis ("X", "Y", "Z", or "Torsion/Coupled").
     pub dominant_axis: String,
     /// Modal effective mass participation ratios [rx, ry, rz] (fraction of total mass).
@@ -578,6 +580,7 @@ pub fn solve_modal(mesh: &VolumeMesh, problem: &ModalProblem) -> Result<ModalRes
             omega_rad_s: omega,
             eigenvalue: lam,
             displacements: disp,
+            m_norm_scale: max_mag,
             dominant_axis,
             participation_ratios: ratios,
         });

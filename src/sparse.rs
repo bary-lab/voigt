@@ -118,10 +118,12 @@ impl TripletBuilder {
         let mut row_ptr = Vec::with_capacity(nrows + 1);
         let mut col_idx = Vec::with_capacity(nnz);
         let mut values = Vec::with_capacity(nnz);
+        let mut running = 0usize;
         row_ptr.push(0);
         for (lens, cols, vals) in chunks {
             for len in lens {
-                row_ptr.push(*row_ptr.last().unwrap() + len);
+                running += len;
+                row_ptr.push(running);
             }
             col_idx.extend(cols);
             values.extend(vals);
@@ -791,12 +793,12 @@ impl SkylineLdlt {
         }
 
         let mut row_offset = Vec::with_capacity(n + 1);
+        let mut total_profile = 0usize;
         row_offset.push(0);
         for (i, &fc) in first_col.iter().enumerate() {
-            let prev = *row_offset.last().unwrap();
-            row_offset.push(prev + (i - fc));
+            total_profile += i - fc;
+            row_offset.push(total_profile);
         }
-        let total_profile = *row_offset.last().unwrap();
         let mut l_profile = vec![0.0; total_profile];
         let mut d = vec![0.0; n];
 

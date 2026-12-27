@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use crate::dsl::{AdaptiveStep, ExecutedSimulation, SimulationOutcome, SolveSpec};
+use crate::harmonic::{FatigueResult, HarmonicResult, evaluate_fatigue};
 use crate::json::JsonValue;
 use crate::material::{Material, builtin_materials};
 use crate::math::Vec3;
@@ -69,6 +70,9 @@ pub struct EngineeringAudit {
     pub max_eq_plastic_strain: Option<f64>,
     pub plastic_zone_pct: Option<f64>,
     pub max_green_strain: Option<f64>,
+    pub harmonic_peak_freq_hz: Option<f64>,
+    pub harmonic_peak_q: Option<f64>,
+    pub fatigue: Option<FatigueResult>,
     pub adaptive_history: Vec<AdaptiveStep>,
     pub max_temp_c: Option<f64>,
     pub thermal_margin_c: Option<f64>,
@@ -122,6 +126,34 @@ impl EngineeringAudit {
         }
         if let Some(v) = self.max_green_strain {
             m.insert("max_green_strain".into(), JsonValue::Number(r4(v)));
+        }
+        if let Some(v) = self.harmonic_peak_freq_hz {
+            m.insert("harmonic_peak_freq_hz".into(), JsonValue::Number(r2(v)));
+        }
+        if let Some(v) = self.harmonic_peak_q {
+            m.insert("harmonic_peak_amplification_q".into(), JsonValue::Number(r2(v)));
+        }
+        if let Some(ref f) = self.fatigue {
+            let mut fm = BTreeMap::new();
+            fm.insert("target_cycles".into(), JsonValue::Number(f.target_cycles));
+            fm.insert("stress_ratio_r".into(), JsonValue::Number(r4(f.stress_ratio_r)));
+            fm.insert(
+                "endurance_limit_mpa".into(),
+                JsonValue::Number(r2(f.endurance_limit_mpa)),
+            );
+            fm.insert(
+                "alternating_stress_mpa".into(),
+                JsonValue::Number(r2(f.alternating_stress_mpa)),
+            );
+            fm.insert(
+                "mean_stress_mpa".into(),
+                JsonValue::Number(r2(f.mean_stress_mpa)),
+            );
+            fm.insert("goodman_fos".into(), JsonValue::Number(r4(f.goodman_fos)));
+            fm.insert("soderberg_fos".into(), JsonValue::Number(r4(f.soderberg_fos)));
+            fm.insert("predicted_cycles".into(), JsonValue::Number(f.predicted_cycles.round()));
+            fm.insert("infinite_life".into(), JsonValue::Bool(f.infinite_life));
+            m.insert("fatigue".into(), JsonValue::Object(fm));
         }
         if !self.adaptive_history.is_empty() {
             let arr: Vec<JsonValue> = self
@@ -264,6 +296,7 @@ pub fn audit_executed_simulation(exec: &ExecutedSimulation) -> EngineeringAudit 
             };
             audit_modal(&exec.spec.name, &exec.material, modal, ex)
         }
+        SimulationOutcome::Harmonic(hm) => audit_harmonic(&exec.spec.name, hm),
         SimulationOutcome::TopOpt(top) => audit_static(
             &format!("{}_topopt", exec.spec.name),
             &top.optimized_mesh,
@@ -273,6 +306,44 @@ pub fn audit_executed_simulation(exec: &ExecutedSimulation) -> EngineeringAudit 
         ),
     };
     audit.adaptive_history = exec.adaptive_history.clone();
+    if let Some(f_spec) = exec.spec.fatigue {
+        if let Some(vm_mpa) = audit.max_von_mises_mpa {
+            let fres = evaluate_fatigue(&exec.material, vm_mpa * 1e6, f_spec);
+            if fres.goodman_fos < 1.5 {
+                if fres.goodman_fos < 1.0 {
+                    audit.verdict = AuditVerdict::Fail;
+                    audit.score_0_100 = audit.score_0_100.min(30);
+                } else if audit.verdict == AuditVerdict::Pass {
+                    audit.verdict = AuditVerdict::Warning;
+                    audit.score_0_100 = audit.score_0_100.min(72);
+                }
+                audit.recommendations.insert(
+                    0,
+                    RedesignAction {
+                        category: "FATIGUE_LIFE".into(),
+                        priority: if fres.goodman_fos < 1.0 {
+                            "CRITICAL"
+                        } else {
+                            "RECOMMENDED"
+                        }
+                        .into(),
+                        summary: format!(
+                            "High-cycle fatigue Goodman FoS = {:.2}x (Soderberg {:.2}x, life {:.2e} cycles vs target {:.2e})",
+                            fres.goodman_fos, fres.soderberg_fos, fres.predicted_cycles, fres.target_cycles
+                        ),
+                        quantitative_detail: format!(
+                            "Alternating stress {:.1} MPa + mean stress {:.1} MPa (R={:.2}) vs endurance limit Se={:.1} MPa. Reduce notch Kt or upgrade alloy for infinite life.",
+                            fres.alternating_stress_mpa,
+                            fres.mean_stress_mpa,
+                            fres.stress_ratio_r,
+                            fres.endurance_limit_mpa
+                        ),
+                    },
+                );
+            }
+            audit.fatigue = Some(fres);
+        }
+    }
     audit
 }
 
@@ -521,6 +592,9 @@ pub fn audit_static(
         max_eq_plastic_strain: None,
         plastic_zone_pct: None,
         max_green_strain: None,
+        harmonic_peak_freq_hz: None,
+        harmonic_peak_q: None,
+        fatigue: None,
         adaptive_history: Vec::new(),
         max_temp_c: None,
         thermal_margin_c: None,
@@ -683,6 +757,9 @@ pub fn audit_thermal(
         max_eq_plastic_strain: None,
         plastic_zone_pct: None,
         max_green_strain: None,
+        harmonic_peak_freq_hz: None,
+        harmonic_peak_q: None,
+        fatigue: None,
         adaptive_history: Vec::new(),
         max_temp_c: Some(th.max_temp_c),
         thermal_margin_c: Some(margin_c),
@@ -781,10 +858,75 @@ pub fn audit_modal(
         max_eq_plastic_strain: None,
         plastic_zone_pct: None,
         max_green_strain: None,
+        harmonic_peak_freq_hz: None,
+        harmonic_peak_q: None,
+        fatigue: None,
         adaptive_history: Vec::new(),
         max_temp_c: None,
         thermal_margin_c: None,
         first_natural_freq_hz: Some(f1),
+        hotspots: Vec::new(),
+        recommendations: recs,
+        material_alternatives: Vec::new(),
+    }
+}
+
+/// Deterministic Harmonic Frequency Response (FRF) Engineering Audit.
+pub fn audit_harmonic(model_name: &str, hm: &HarmonicResult) -> EngineeringAudit {
+    let verdict = if hm.peak_amplification_q > 15.0 {
+        AuditVerdict::Warning
+    } else {
+        AuditVerdict::Pass
+    };
+    let score = if hm.peak_amplification_q > 20.0 {
+        65
+    } else if hm.peak_amplification_q > 10.0 {
+        80
+    } else {
+        95
+    };
+    let mut recs = Vec::new();
+    if hm.peak_amplification_q > 10.0 {
+        recs.push(RedesignAction {
+            category: "HARMONIC_DAMPING".into(),
+            priority: "RECOMMENDED".into(),
+            summary: format!(
+                "Sharp resonant peak at {:.1} Hz (Q = {:.1}x, peak amp {:.3} mm, zeta = {:.3})",
+                hm.peak_freq_hz,
+                hm.peak_amplification_q,
+                hm.peak_amplitude_m * 1e3,
+                hm.damping_ratio
+            ),
+            quantitative_detail: format!(
+                "Dynamic magnification Q = {:.1}x relative to static amplitude {:.4} mm. Add viscoelastic damping or stiffen structure to shift resonance outside sweep band.",
+                hm.peak_amplification_q,
+                hm.static_amplitude_m * 1e3
+            ),
+        });
+    }
+    EngineeringAudit {
+        model_name: model_name.into(),
+        analysis: "harmonic_frf".into(),
+        verdict,
+        score_0_100: score,
+        target_safety_factor: 1.5,
+        min_safety_factor: None,
+        yield_ratio: None,
+        max_von_mises_mpa: None,
+        max_displacement_mm: Some(hm.peak_amplitude_m * 1e3),
+        stress_concentration_est: None,
+        zz_error_pct: None,
+        max_tsai_wu_index: None,
+        max_eq_plastic_strain: None,
+        plastic_zone_pct: None,
+        max_green_strain: None,
+        harmonic_peak_freq_hz: Some(hm.peak_freq_hz),
+        harmonic_peak_q: Some(hm.peak_amplification_q),
+        fatigue: None,
+        adaptive_history: Vec::new(),
+        max_temp_c: None,
+        thermal_margin_c: None,
+        first_natural_freq_hz: hm.modal_frequencies_hz.first().copied(),
         hotspots: Vec::new(),
         recommendations: recs,
         material_alternatives: Vec::new(),

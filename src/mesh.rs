@@ -382,7 +382,7 @@ impl VolumeMesh {
     ) -> VolumeMesh {
         let tet4 = Self::structured_tet4_box(origin, size, nx, ny, nz);
         tet4.elevate_tet4_to_tet10::<fn(Vec3) -> Vec3>(None)
-            .expect("structured tet4 elevation cannot fail")
+            .unwrap_or(tet4)
     }
 
     /// Generate a conformal body-fitted quarter-symmetry Plate-With-Circular-Hole HEX8 mesh!

@@ -1311,3 +1311,297 @@ fn golden_v33_nonlinear_dsl_html5_viewer_and_mcp() {
     assert!(!html.contains("https://") && !html.contains("http://"), "HTML5 viewer must be 100% zero-CDN!");
     let _ = std::fs::remove_file(&tmp_html);
 }
+
+/// Golden Benchmark 14: Harmonic FRF Exact Resonant Magnification Q = 1/(2*zeta) (< 2% error)
+/// & High-Cycle Fatigue Modified Goodman / Soderberg Exact Safety Factor (< 0.1% error).
+#[test]
+fn golden_harmonic_frf_resonant_magnification_and_fatigue_goodman() {
+    use voigt::audit::audit_executed_simulation;
+    use voigt::dsl::{execute_spec, parse_dsl};
+    use voigt::harmonic::{HarmonicProblem, solve_harmonic};
+    use voigt::modal::PointMass;
+
+    // Part A: Cantilever beam with tip payload mass (SDOF-dominated multi-mode oscillator)
+    // Modal viscous damping zeta = 0.02 => exact resonant amplification Q = 1 / (2*zeta) = 25.00!
+    let mat = lookup_material("Al6061_T6").unwrap();
+    let l: f64 = 1.0;
+    let h: f64 = 0.04;
+    let b: f64 = 0.06;
+    let mesh = VolumeMesh::structured_hex8_box(Vec3::ZERO, Vec3::new(l, h, b), 16, 2, 2);
+    let fixed = mesh.select_nodes(|_, p| p.x.abs() < 1e-9);
+    let tip_faces = mesh.select_faces(|f| (f.centroid.x - l).abs() < 1e-6);
+    let tip_nodes = mesh.select_nodes(|_, p| (p.x - l).abs() < 1e-9);
+
+    let zeta = 0.02;
+    let q_exact = 1.0 / (2.0 * zeta); // 25.0
+    let mut hprob = HarmonicProblem::new(mat, 2.0, 40.0, zeta);
+    hprob.num_modes = 4;
+    hprob.num_points = 40;
+    hprob.fix_nodes(&fixed);
+    // Attach 5 kg lumped tip mass so Mode 1 carries >99.5% of static tip deflection
+    let per_mass = 5.0 / tip_nodes.len() as f64;
+    for &ni in &tip_nodes {
+        hprob.point_masses.push(PointMass {
+            node: ni,
+            mass_kg: per_mass,
+        });
+    }
+    hprob.loads.push(StructuralLoad::TotalFaceForce {
+        face_indices: tip_faces,
+        total_force: Vec3::new(0.0, -100.0, 0.0),
+    });
+
+    let hres = solve_harmonic(&mesh, &hprob).unwrap();
+    let f1 = hres.modal_frequencies_hz[0];
+    let err_freq = (hres.peak_freq_hz - f1).abs() / f1;
+    let err_q = (hres.peak_amplification_q - q_exact).abs() / q_exact;
+    // Check phase lag near resonance (-90 deg)
+    let peak_pt = hres
+        .sweep
+        .iter()
+        .min_by(|a, b| (a.freq_hz - f1).abs().total_cmp(&(b.freq_hz - f1).abs()))
+        .unwrap();
+    println!(
+        "[Harmonic FRF] f1={f1:.2}Hz peak={:.2}Hz | Q_num={:.2}x vs Q_exact={q_exact:.2}x (err={:.2}%) | phase={:.1}deg",
+        hres.peak_freq_hz,
+        hres.peak_amplification_q,
+        err_q * 100.0,
+        peak_pt.probe_phase_deg
+    );
+    assert!(err_freq < 0.005, "Harmonic peak freq err={err_freq:.3e}");
+    assert!(
+        err_q < 0.02,
+        "Harmonic resonant magnification Q err {:.2}% >= 2.0%",
+        err_q * 100.0
+    );
+    assert!(
+        (peak_pt.probe_phase_deg.abs() - 90.0).abs() < 3.0,
+        "Phase at resonance expected ~ -90 deg, got {:.1}",
+        peak_pt.probe_phase_deg
+    );
+
+    // Part B: Exact Modified Goodman & Soderberg Fatigue Safety Factors via full DSL -> FEA -> eval pipeline!
+    // Steel_4140: Sut = 1020 MPa, Sy = 655 MPa => Se = 0.5 * 1020 = 510 MPa.
+    // Uniaxial tension 340 MPa on 0.1m x 0.1m = 0.01 m^2 => F = 3.4 MN, pulsating R = 0:
+    // sigma_a = 170 MPa, sigma_m = 170 MPa => 1/n_G = 170/510 + 170/1020 = 0.5 => n_G = 2.0000 exact!
+    let dsl_fat = r#"
+        model "fatigue_goodman_bar" {
+          geometry: box(400mm, 100mm, 100mm)
+          mesh: hex8(size=50mm)
+          material: Steel_4140
+          fix(face="left", axes="x")
+          fix(face="bottom", axes="y")
+          fix(face="back", axes="z")
+          load(face="right", force=[3400kN, 0, 0])
+          fatigue(cycles=1e6, R=0)
+          solve: static(safety_factor=1.5)
+        }
+    "#;
+    let exec_f = execute_spec(parse_dsl(dsl_fat).unwrap(), None).unwrap();
+    let audit_f = audit_executed_simulation(&exec_f);
+    let fat = audit_f.fatigue.as_ref().expect("fatigue result populated");
+    let expected_goodman = 2.0;
+    let expected_soderberg = 1.0 / (170.0 / 510.0 + 170.0 / 655.0);
+    let err_g = (fat.goodman_fos - expected_goodman).abs() / expected_goodman;
+    let err_s = (fat.soderberg_fos - expected_soderberg).abs() / expected_soderberg;
+    println!(
+        "[Fatigue] Goodman FoS={:.4}x (exact {expected_goodman:.4}, err={:.4}%) | Soderberg FoS={:.4}x (exact {expected_soderberg:.4}, err={:.4}%)",
+        fat.goodman_fos,
+        err_g * 100.0,
+        fat.soderberg_fos,
+        err_s * 100.0
+    );
+    assert!(err_g < 1e-3, "Goodman FoS error {:.4}% >= 0.1%", err_g * 100.0);
+    assert!(err_s < 1e-3, "Soderberg FoS error {:.4}% >= 0.1%", err_s * 100.0);
+    assert!(fat.infinite_life);
+}
+
+/// Golden Benchmark 15: ISO 10303-21 STEP AP242 CAD Import -> Watertight Mesh -> Bearing Load Static
+/// + Harmonic FRF HTML5 Viewer + MCP `voigt_inspect` End-to-End Pipeline.
+#[test]
+fn golden_step_ap242_import_dsl_solve_and_mcp() {
+    use voigt::dsl::{SimulationOutcome, execute_spec, parse_dsl};
+    use voigt::export::write_html_for_executed;
+    use voigt::mcp::handle_mcp_message;
+
+    let step_fixture = r#"ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION(('Voigt AP242 Bracket Plate'),'2;1');
+FILE_NAME('ap242_plate.stp','2026-12-27T00:00:00',('Voigt'),('bary-lab'),'','','');
+FILE_SCHEMA(('AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF'));
+ENDSEC;
+DATA;
+#1 = (LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.));
+#10 = CARTESIAN_POINT('',(0.,0.,0.));
+#11 = CARTESIAN_POINT('',(100.,0.,0.));
+#12 = CARTESIAN_POINT('',(100.,60.,0.));
+#13 = CARTESIAN_POINT('',(0.,60.,0.));
+#14 = CARTESIAN_POINT('',(0.,0.,20.));
+#15 = CARTESIAN_POINT('',(100.,0.,20.));
+#16 = CARTESIAN_POINT('',(100.,60.,20.));
+#17 = CARTESIAN_POINT('',(0.,60.,20.));
+#18 = CARTESIAN_POINT('',(80.,30.,0.));
+#19 = CARTESIAN_POINT('',(80.,30.,20.));
+#20 = VERTEX_POINT('',#10);
+#21 = VERTEX_POINT('',#11);
+#22 = VERTEX_POINT('',#12);
+#23 = VERTEX_POINT('',#13);
+#24 = VERTEX_POINT('',#14);
+#25 = VERTEX_POINT('',#15);
+#26 = VERTEX_POINT('',#16);
+#27 = VERTEX_POINT('',#17);
+#28 = VERTEX_POINT('',#18);
+#29 = VERTEX_POINT('',#19);
+#30 = DIRECTION('',(1.,0.,0.));
+#31 = DIRECTION('',(0.,1.,0.));
+#32 = DIRECTION('',(0.,0.,1.));
+#33 = DIRECTION('',(0.,0.,-1.));
+#34 = DIRECTION('',(-1.,0.,0.));
+#35 = DIRECTION('',(0.,-1.,0.));
+#40 = CARTESIAN_POINT('',(70.,30.,0.));
+#41 = CARTESIAN_POINT('',(70.,30.,20.));
+#42 = AXIS2_PLACEMENT_3D('',#40,#32,#30);
+#43 = AXIS2_PLACEMENT_3D('',#41,#32,#30);
+#50 = AXIS2_PLACEMENT_3D('',#10,#33,#30);
+#51 = PLANE('bottom_z0',#50);
+#52 = AXIS2_PLACEMENT_3D('',#14,#32,#30);
+#53 = PLANE('top_z20',#52);
+#54 = AXIS2_PLACEMENT_3D('',#10,#35,#30);
+#55 = PLANE('front_y0',#54);
+#56 = AXIS2_PLACEMENT_3D('',#12,#31,#30);
+#57 = PLANE('back_y60',#56);
+#58 = AXIS2_PLACEMENT_3D('',#10,#34,#31);
+#59 = PLANE('left_x0',#58);
+#60 = AXIS2_PLACEMENT_3D('',#11,#30,#31);
+#61 = PLANE('right_x100',#60);
+#62 = CYLINDRICAL_SURFACE('pin_hole',#42,10.);
+#70 = VECTOR('',#30,1.);
+#71 = LINE('',#10,#70);
+#72 = CIRCLE('',#42,10.);
+#73 = CIRCLE('',#43,10.);
+#100 = EDGE_CURVE('',#20,#21,#71,.T.);
+#101 = EDGE_CURVE('',#21,#22,#71,.T.);
+#102 = EDGE_CURVE('',#22,#23,#71,.T.);
+#103 = EDGE_CURVE('',#23,#20,#71,.T.);
+#104 = EDGE_CURVE('',#24,#25,#71,.T.);
+#105 = EDGE_CURVE('',#25,#26,#71,.T.);
+#106 = EDGE_CURVE('',#26,#27,#71,.T.);
+#107 = EDGE_CURVE('',#27,#24,#71,.T.);
+#108 = EDGE_CURVE('',#20,#24,#71,.T.);
+#109 = EDGE_CURVE('',#21,#25,#71,.T.);
+#110 = EDGE_CURVE('',#22,#26,#71,.T.);
+#111 = EDGE_CURVE('',#23,#27,#71,.T.);
+#112 = EDGE_CURVE('',#28,#28,#72,.T.);
+#113 = EDGE_CURVE('',#29,#29,#73,.T.);
+#200 = ORIENTED_EDGE('',*,*,#103,.F.);
+#201 = ORIENTED_EDGE('',*,*,#102,.F.);
+#202 = ORIENTED_EDGE('',*,*,#101,.F.);
+#203 = ORIENTED_EDGE('',*,*,#100,.F.);
+#204 = EDGE_LOOP('',(#200,#201,#202,#203));
+#205 = FACE_OUTER_BOUND('',#204,.T.);
+#206 = ORIENTED_EDGE('',*,*,#112,.T.);
+#207 = EDGE_LOOP('',(#206));
+#208 = FACE_BOUND('',#207,.T.);
+#209 = ADVANCED_FACE('bottom',(#205,#208),#51,.T.);
+#210 = ORIENTED_EDGE('',*,*,#104,.T.);
+#211 = ORIENTED_EDGE('',*,*,#105,.T.);
+#212 = ORIENTED_EDGE('',*,*,#106,.T.);
+#213 = ORIENTED_EDGE('',*,*,#107,.T.);
+#214 = EDGE_LOOP('',(#210,#211,#212,#213));
+#215 = FACE_OUTER_BOUND('',#214,.T.);
+#216 = ORIENTED_EDGE('',*,*,#113,.F.);
+#217 = EDGE_LOOP('',(#216));
+#218 = FACE_BOUND('',#217,.T.);
+#219 = ADVANCED_FACE('top',(#215,#218),#53,.T.);
+#220 = ORIENTED_EDGE('',*,*,#100,.T.);
+#221 = ORIENTED_EDGE('',*,*,#109,.T.);
+#222 = ORIENTED_EDGE('',*,*,#104,.F.);
+#223 = ORIENTED_EDGE('',*,*,#108,.F.);
+#224 = EDGE_LOOP('',(#220,#221,#222,#223));
+#225 = FACE_OUTER_BOUND('',#224,.T.);
+#226 = ADVANCED_FACE('front',(#225),#55,.T.);
+#230 = ORIENTED_EDGE('',*,*,#102,.T.);
+#231 = ORIENTED_EDGE('',*,*,#111,.T.);
+#232 = ORIENTED_EDGE('',*,*,#106,.F.);
+#233 = ORIENTED_EDGE('',*,*,#110,.F.);
+#234 = EDGE_LOOP('',(#230,#231,#232,#233));
+#235 = FACE_OUTER_BOUND('',#234,.T.);
+#236 = ADVANCED_FACE('back',(#235),#57,.T.);
+#240 = ORIENTED_EDGE('',*,*,#103,.T.);
+#241 = ORIENTED_EDGE('',*,*,#108,.T.);
+#242 = ORIENTED_EDGE('',*,*,#107,.F.);
+#243 = ORIENTED_EDGE('',*,*,#111,.F.);
+#244 = EDGE_LOOP('',(#240,#241,#242,#243));
+#245 = FACE_OUTER_BOUND('',#244,.T.);
+#246 = ADVANCED_FACE('left',(#245),#59,.T.);
+#250 = ORIENTED_EDGE('',*,*,#101,.T.);
+#251 = ORIENTED_EDGE('',*,*,#110,.T.);
+#252 = ORIENTED_EDGE('',*,*,#105,.F.);
+#253 = ORIENTED_EDGE('',*,*,#109,.F.);
+#254 = EDGE_LOOP('',(#250,#251,#252,#253));
+#255 = FACE_OUTER_BOUND('',#254,.T.);
+#256 = ADVANCED_FACE('right',(#255),#61,.T.);
+#260 = FACE_BOUND('',#207,.T.);
+#261 = FACE_BOUND('',#217,.T.);
+#262 = ADVANCED_FACE('pin_hole',(#260,#261),#62,.F.);
+ENDSEC;
+END-ISO-10303-21;
+"#;
+    let tmp_stp = std::env::temp_dir().join("voigt_v34_ap242_plate.stp");
+    std::fs::write(&tmp_stp, step_fixture).unwrap();
+    let stp_path_dsl = tmp_stp.to_string_lossy().replace('\\', "/");
+
+    // 1. MCP voigt_inspect on STEP AP242 file
+    let inspect_req = format!(
+        r#"{{"jsonrpc":"2.0","id":34,"method":"tools/call","params":{{"name":"voigt_inspect","arguments":{{"target":"{stp_path_dsl}"}}}}}}"#
+    );
+    let inspect_resp = handle_mcp_message(&inspect_req).unwrap().to_json_string();
+    assert!(
+        inspect_resp.contains("watertight") && inspect_resp.contains("true"),
+        "Unexpected MCP inspect response: {inspect_resp}"
+    );
+    assert!(inspect_resp.contains("pin_hole"));
+
+    // 2. DSL static solve directly on imported STEP AP242 file using auto-detected cylindrical hole!
+    let dsl_stp = format!(
+        r#"model "step_ap242_bearing" {{
+          geometry: step("{stp_path_dsl}")
+          mesh: hex8(size=8.0mm)
+          material: Al6061_T6
+          fix(face="left")
+          bearing_load(hole="pin_hole", force=[0, -1500N, 0])
+          fatigue(cycles=1e6, R=-1)
+          solve: static(safety_factor=2.0)
+        }}"#
+    );
+    let exec_s = execute_spec(parse_dsl(&dsl_stp).unwrap(), None).unwrap();
+    assert_eq!(exec_s.holes.len(), 1);
+    match &exec_s.outcome {
+        SimulationOutcome::Static(r) => {
+            assert!(r.max_von_mises > 1.0e6);
+            assert!(r.max_displacement > 0.0);
+        }
+        _ => panic!("expected Static"),
+    }
+
+    // 3. DSL harmonic FRF + HTML5 FRF curve export
+    let dsl_hm = format!(
+        r#"model "step_ap242_harmonic" {{
+          geometry: step("{stp_path_dsl}")
+          mesh: hex8(size=10.0mm)
+          material: Al6061_T6
+          fix(face="left")
+          load(hole="pin_hole", force=[0, -50N, 0])
+          solve: harmonic(freq=100..4000Hz, damping=0.02, points=30, modes=3)
+        }}"#
+    );
+    let exec_h = execute_spec(parse_dsl(&dsl_hm).unwrap(), None).unwrap();
+    let tmp_html = std::env::temp_dir().join("voigt_v34_frf.html");
+    write_html_for_executed(&tmp_html, &exec_h).unwrap();
+    let html = std::fs::read_to_string(&tmp_html).unwrap();
+    assert!(html.contains("FRF Sweep") && html.contains("<polyline"));
+    assert!(!html.contains("https://") && !html.contains("http://"));
+
+    let _ = std::fs::remove_file(&tmp_stp);
+    let _ = std::fs::remove_file(&tmp_html);
+}

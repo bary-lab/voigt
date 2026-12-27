@@ -37,10 +37,14 @@ where
                 s.spawn(move || f_ref(lo, hi))
             })
             .collect();
-        handles
-            .into_iter()
-            .map(|h| h.join().expect("worker thread panicked"))
-            .collect()
+        let mut out = Vec::with_capacity(handles.len());
+        for h in handles {
+            match h.join() {
+                Ok(v) => out.push(v),
+                Err(payload) => std::panic::resume_unwind(payload),
+            }
+        }
+        out
     })
 }
 
@@ -101,7 +105,10 @@ where
             .collect();
         let mut all = Vec::new();
         for h in handles {
-            all.extend(h.join().expect("worker thread panicked"));
+            match h.join() {
+                Ok(v) => all.extend(v),
+                Err(payload) => std::panic::resume_unwind(payload),
+            }
         }
         all
     })

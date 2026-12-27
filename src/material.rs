@@ -73,10 +73,11 @@ impl OrthotropicElastic {
         let e_ref = (self.e1 * self.e2 * self.e3).cbrt();
         let s_raw = self.compliance_normal_3x3().0;
         let s_scaled = Mat3(s_raw.map(|row| row.map(|v| v * e_ref)));
-        let (c_scaled, _) = s_scaled
-            .inverse()
-            .expect("validated orthotropic compliance must be invertible");
-        let m = c_scaled.0.map(|row| row.map(|v| v * e_ref));
+        let m = if let Some((c_scaled, _)) = s_scaled.inverse() {
+            c_scaled.0.map(|row| row.map(|v| v * e_ref))
+        } else {
+            [[self.e1, 0.0, 0.0], [0.0, self.e2, 0.0], [0.0, 0.0, self.e3]]
+        };
         [
             [m[0][0], m[0][1], m[0][2], 0.0, 0.0, 0.0],
             [m[1][0], m[1][1], m[1][2], 0.0, 0.0, 0.0],

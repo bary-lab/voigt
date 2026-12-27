@@ -220,3 +220,18 @@
 - **全平台 CI 与自动化发布工作流（`.github/workflows/ci.yml`, `.github/workflows/release.yml`）**：
   - CI 新增 `windows-latest` 三平台矩阵验证；新增 `release.yml`，在推送 `v*` 标签时自动构建并发布 `macos-arm64`、`linux-x86_64`、`windows-x86_64` 双版本（`release-lite` + `release`）二进制及 `SHA256SUMS.txt`。
 - **全红线验收**：`RUSTFLAGS="-D warnings" cargo clippy --all-targets -- -D warnings` 零警告、`RUSTFLAGS="-D warnings" cargo test` **49/49 全绿**、`0 unsafe`、唯一外部依赖 `flate2`、`release-lite` 体积 **816 KB**（严格 `<= 920 KB`）、`release` 体积 **1.19 MB**。
+
+
+## v3.4.0 — 编译期 `#![forbid(unsafe_code)]` + 生产零 `unwrap`、ISO 10303-21 STEP AP242 CAD 原生导入、谐响应 FRF 与高周疲劳寿命分析
+- **编译期内存安全与零生产 `unwrap/expect` 硬化**：
+  - 在 `src/lib.rs` 与 `src/main.rs` 根部加入 `#![forbid(unsafe_code)]`（对齐 `bary-lab/kyrn` 最高安全标准）。
+  - 彻底清除全库 9 个文件共 20 处生产代码 `.unwrap()/.expect()`（替换为显式累加游标、`Result` 传播、`binary_search` 安全匹配与 `std::panic::resume_unwind`），静态审计确认生产代码 `PRODUCTION_UNWRAP_EXPECT_COUNT=0`。
+- **ISO 10303-21 STEP AP242 纯 Rust CAD 解析导入器（`src/step_io.rs`）**：
+  - 零新增依赖实现 STEP AP242 ASCII 解析器与解析曲面三角化器：支持 `CARTESIAN_POINT`、`DIRECTION`、`AXIS2_PLACEMENT_3D`、`VERTEX_POINT`、`EDGE_CURVE`（`LINE` / `CIRCLE`）、`ORIENTED_EDGE`、`EDGE_LOOP`、`FACE_OUTER_BOUND`/`FACE_BOUND`、`ADVANCED_FACE`（`PLANE` / `CYLINDRICAL_SURFACE`）与自动毫米/米/英寸单位识别。
+  - 内置 Eberly 内孔桥接三角化与圆柱圆周同相位对齐缝合，直接产出 100% 水密闭合 `TriMesh` 并自动识别内部圆柱通孔为 `NamedHole` 语义锚点；全链路接入 `.vgt` DSL（`geometry: step("part.stp")`）、CLI `voigt inspect` 与 MCP `voigt_inspect` / `voigt_mesh`。
+- **模态叠加谐响应 FRF 与高周疲劳寿命审计（`src/harmonic.rs`）**：
+  - 在 `ModeShape` 记录精确 $M$-正交归一化系数 `m_norm_scale`，实现零冗余计算的模态叠加稳态谐响应扫频（`solve: harmonic(freq=10..500Hz, damping=0.02)`）：自动向扫频网格注入各阶共振频率点，精确输出复数位移幅值/相位、共振放大倍数 $Q \approx 1/(2\zeta)$、JSON `frf_sweep` 数据与零 CDN HTML5 3D 查看器内嵌 FRF 曲线图。
+  - 实现高周疲劳寿命审计（`fatigue(cycles=1e6, R=-1)`）：内置 14 种材料 Marin/Shigley 耐久极限 $S_e$、Basquin S-N 预测寿命 $N_f$ 与 Modified Goodman / Soderberg 疲劳安全系数，全链路接入 DSL、JSON、HTML5、CLI 与 MCP `voigt_eval`。
+- **黄金解析基准与全红线验收**：
+  - 新增 `golden_harmonic_frf_resonant_magnification_and_fatigue_goodman`（实测共振放大 `24.96x` vs 精确 `25.00x`，误差 **0.15%**，相位 `90.0°`；Goodman/Soderberg 安全系数误差 **0.0000%**）与 `golden_step_ap242_import_dsl_solve_and_mcp`（完整 STEP AP242 水密导入 → 轴承孔静力 + 疲劳 + FRF HTML5 闭环）。
+  - 全量验收：`RUSTFLAGS="-D warnings" cargo clippy --all-targets -- -D warnings` 零警告、`RUSTFLAGS="-D warnings" cargo test` **53/53 全绿**、`release-lite` 体积 **865 KB**（严格 `<= 920 KB`）、`release` 体积 **1.27 MB**。
