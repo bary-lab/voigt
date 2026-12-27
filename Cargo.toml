@@ -5,6 +5,11 @@ edition = "2024"
 description = "World-class AI-native headless pure-Rust 3D Finite Element Analysis (FEA) engine for structural, thermal, modal, and topology optimization."
 license = "MIT"
 rust-version = "1.85"
+readme = "README.md"
+repository = "https://github.com/bary-lab/voigt"
+homepage = "https://github.com/bary-lab/voigt"
+keywords = ["fea", "fem", "simulation", "topology-optimization", "mcp"]
+categories = ["science", "simulation", "mathematics"]
 
 [dependencies]
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
