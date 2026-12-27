@@ -1,4 +1,4 @@
-use std::time::Instant;
+use crate::parallel::Timer;
 
 use crate::amg::AmgPreconditioner;
 use crate::element::element_thermal_matrices;
@@ -394,7 +394,7 @@ pub fn solve_thermal_steady(
     mesh: &VolumeMesh,
     problem: &ThermalProblem,
 ) -> Result<ThermalResult> {
-    let t0 = Instant::now();
+    let t0 = Timer::now();
     let AssembledThermal {
         mut k,
         c: _c,
@@ -414,9 +414,9 @@ pub fn solve_thermal_steady(
         k.check_constraint_sufficiency(1, &fixed_dofs)?;
     }
     k.apply_dirichlet(&mut rhs, &fixed_pairs);
-    let assembly_time_ms = t0.elapsed().as_secs_f64() * 1e3;
+    let assembly_time_ms = t0.elapsed_ms();
 
-    let t1 = Instant::now();
+    let t1 = Timer::now();
     let mut temps = vec![0.0; mesh.num_nodes()];
     for &(dof, val) in &fixed_pairs {
         temps[dof] = val;
@@ -428,7 +428,7 @@ pub fn solve_thermal_steady(
         problem.pcg_tol,
         problem.pcg_max_iters,
     )?;
-    let solve_time_ms = t1.elapsed().as_secs_f64() * 1e3;
+    let solve_time_ms = t1.elapsed_ms();
 
     Ok(build_thermal_result(
         mesh,
@@ -460,7 +460,7 @@ pub fn solve_thermal_transient(
         ));
     }
     let theta = theta.clamp(0.5, 1.0);
-    let t0 = Instant::now();
+    let t0 = Timer::now();
     let AssembledThermal {
         k,
         c,
@@ -476,9 +476,9 @@ pub fn solve_thermal_transient(
     let b_mat = c.add_scaled(1.0 / dt_s, &k, -(1.0 - theta));
     let mut dummy_rhs = vec![0.0; mesh.num_nodes()];
     a_eff.apply_dirichlet(&mut dummy_rhs, &fixed_pairs);
-    let assembly_time_ms = t0.elapsed().as_secs_f64() * 1e3;
+    let assembly_time_ms = t0.elapsed_ms();
 
-    let t1 = Instant::now();
+    let t1 = Timer::now();
     let mut temps = vec![initial_temp_c; mesh.num_nodes()];
     for &(dof, val) in &fixed_pairs {
         temps[dof] = val;
@@ -593,7 +593,7 @@ pub fn solve_thermal_transient(
             avg_temp_c: sum_t / temps.len().max(1) as f64,
         });
     }
-    let solve_time_ms = t1.elapsed().as_secs_f64() * 1e3;
+    let solve_time_ms = t1.elapsed_ms();
 
     let final_result = build_thermal_result(
         mesh,

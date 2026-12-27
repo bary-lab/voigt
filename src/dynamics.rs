@@ -1,5 +1,5 @@
 use std::f64::consts::PI;
-use std::time::Instant;
+use crate::parallel::Timer;
 
 use crate::amg::AmgPreconditioner;
 use crate::element::element_stress_recovery;
@@ -273,7 +273,7 @@ pub fn solve_transient_dynamic(
         ));
     }
 
-    let t0 = Instant::now();
+    let t0 = Timer::now();
     let (k_orig, _vol) = assemble_structural_stiffness(
         mesh,
         &problem.material,
@@ -571,6 +571,6 @@ pub fn solve_transient_dynamic(
         peak_nodal_von_mises: peak_nodal_vm,
         total_mass_kg,
         solver_name,
-        solve_time_ms: t0.elapsed().as_secs_f64() * 1e3,
+        solve_time_ms: t0.elapsed_ms(),
     })
 }

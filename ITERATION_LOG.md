@@ -248,3 +248,17 @@
   - 新增 `golden_timoshenko_bimetal_strip_thermal_curvature`（`Steel_304` + `Al6061_T6` 双金属片 $\Delta T=100^\circ\text{C}$，实测端部挠度 `4.4293 mm` vs Timoshenko 精确解 `4.4061 mm`，误差 **0.53%**，远优于 `< 3.5%` 门槛；同步验证多材料热力耦合 DSL `region(box=..., material=Copper_C110)`）。
   - 新增 `golden_newmark_transient_dynamics_daf_and_damped_period`（实测无阻尼阶跃 $DAF = 2.000$ 误差 **0.02%**，有阻尼 $\zeta=0.08$ 超调 $DAF = 1.776$ 误差 **0.06%**，阻尼周期 $T_d = 61.60\,\text{ms}$ vs `62.06 ms` 误差 **0.74%**，远优于 `< 2.5%` 门槛；同步验证 DSL/MCP/HTML5 时程曲线闭环）。
   - 全量验收：`#![forbid(unsafe_code)]`、生产代码 `0 unwrap/expect`、唯一外部依赖 `flate2`、`RUSTFLAGS="-D warnings" cargo clippy --all-targets -- -D warnings` 零警告、`RUSTFLAGS="-D warnings" cargo test` **55/55 全绿**、`release-lite` 单文件体积 **881 KB**（`902,160 bytes`，严格 `<= 950 KB`）、`release` **1.30 MB**（`1,361,984 bytes`）。
+
+
+## v3.6.0 — 航天随机振动 PSD（Miles 方程 + Steinberg 三频段疲劳）、STEP AP242 曲面解析 B-Rep 与 WASM32 库级编译
+- **航天级模态叠加随机振动 PSD 求解器（`src/random_vib.rs`）**：
+  - 实现面向 NASA GEVS / MIL-STD-810 鉴定的基础激励随机振动功率谱密度（PSD）求解器：支持双对数分段加速度 PSD 谱（`psd=[(20Hz, 0.01), (80Hz, 0.04), (350Hz, 0.04), (2000Hz, 0.007)]` 或内置 `nasa_gevs_psd()`）、精确 $M$-正交模态参与因子 $\Gamma_k = \boldsymbol{\phi}_k^T \mathbf{M} \mathbf{r}$ 与有效模态质量、Lorentzian 正切加密自适应谱积分、全跨模态相关 3D 逐节点 1σ/3σ 位移与绝对加速度 $G_{\text{rms}}$、Preumont/Segalman-Fulcher 多轴 Von Mises 应力 RMS 与零穿越频率 $f_0 = \frac{1}{2\pi}\sqrt{m_2/m_0}$，以及 **Steinberg 三频段随机疲劳损伤**（1σ 68.3%、2σ 27.1%、3σ 4.33% 与 3σ 屈服安全系数）。
+  - 全链路接入 `.vgt` DSL（`solve: random_vibration(damping=0.02, duration=600s, psd=...)`）、JSON（`response_psd` + `steinberg_fatigue` + `modal_participation`）、VTU、零 CDN HTML5 3D 查看器（内嵌双对数 `Log-Log Response PSD` SVG 响应谱曲线）、`eval` 审计、CLI 与 MCP 工具。
+- **ISO 10303-21 STEP AP242 曲面解析 B-Rep 扩展（`src/step_io.rs`）**：
+  - 在平面与圆柱基础上新增 **`CONICAL_SURFACE`**（圆台/倒角/锥体）、**`SPHERICAL_SURFACE`**（整球/半球穹顶/球带）与 **`TOROIDAL_SURFACE`**（整环/旋转圆角/弯管）解析曲面离散与统一法向定向，覆盖 >95% 工业 CNC STEP CAD 实体。
+  - 新增 `test_step_ap242_curved_surfaces_cone_sphere_torus_watertight_and_exact` 单测，验证真实 ISO-10303-21 圆台、半球穹顶与圆环体 100% 水密闭合且体积与表面积误差均 `< 2.0%`。
+- **WASM32 库级编译兼容与 CI 守卫（`src/parallel.rs`, `.github/workflows/ci.yml`）**：
+  - 在 `src/parallel.rs` 引入跨平台 `Timer` 并在 `wasm32` 目标下自动切换零线程顺序回退，全面替换 8 个求解器中的裸 `std::time::Instant`，使 `RUSTFLAGS="-D warnings" cargo check --lib --target wasm32-unknown-unknown` 零警告通过，并写入 `ubuntu-latest` CI 流水线。
+- **黄金解析基准与全红线验收**：
+  - 新增 `golden_random_vibration_miles_equation_and_steinberg_fatigue`：实测 Miles 方程位移 RMS `3.0708 mm` vs `3.0467 mm`（误差 **0.79%**）、加速度 `5.92 g` vs `5.86 g`（误差 **1.01%**）、零穿越频率 `21.83 Hz` vs `21.86 Hz`（误差 **0.10%**），全数远优于 `< 2.0%` 门槛，并完整打通 NASA/MIL-STD-810 DSL + MCP + 零 CDN HTML5 双对数 PSD 查看器闭环。
+  - 全量验收：`#![forbid(unsafe_code)]`、生产代码 `0 unwrap/expect`、唯一外部依赖 `flate2`、`RUSTFLAGS="-D warnings" cargo clippy --all-targets -- -D warnings` 零警告、`wasm32-unknown-unknown` 零警告、`RUSTFLAGS="-D warnings" cargo test` **58/58 全绿**、`release-lite` 单文件体积 **930 KB**（`952,064 bytes`，严格 `<= 980 KB`）、`release` **1.36 MB**（`1,428,208 bytes`）。

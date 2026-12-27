@@ -1,4 +1,4 @@
-use std::time::Instant;
+use crate::parallel::Timer;
 
 use crate::element::{HEX8_CORNERS, hex8_shape, jacobian_from_dn, tet10_shape};
 use crate::error::{Result, VoigtError};
@@ -548,8 +548,8 @@ pub fn solve_nonlinear_static(
         ));
     }
 
-    let t_total = Instant::now();
-    let t_asm = Instant::now();
+    let t_total = Timer::now();
+    let t_asm = Timer::now();
     let (kin, total_gp, total_volume) = precompute_tl_kinematics(mesh)?;
     let (node_nbrs, row_ptr, col_idx) = build_nodal_csr_pattern(mesh);
     let (f_ext, _nodal_dt) = assemble_structural_rhs(mesh, &problem.material, &problem.loads, None)?;
@@ -592,9 +592,9 @@ pub fn solve_nonlinear_static(
         );
         init_asm.kt.check_constraint_sufficiency(3, &fixed_dofs)?;
     }
-    let assembly_time_ms = t_asm.elapsed().as_secs_f64() * 1e3;
+    let assembly_time_ms = t_asm.elapsed_ms();
 
-    let t_solve = Instant::now();
+    let t_solve = Timer::now();
     let n_steps = problem.config.num_steps.max(1);
     let mut targets: Vec<f64> = (1..=n_steps)
         .map(|s| s as f64 / n_steps as f64)
@@ -760,7 +760,7 @@ pub fn solve_nonlinear_static(
         });
         target_idx += 1;
     }
-    let solve_time_ms = t_solve.elapsed().as_secs_f64() * 1e3;
+    let solve_time_ms = t_solve.elapsed_ms();
 
     // Post-process displacements, reactions, Cauchy stresses, Tsai-Wu & ZZ error
     let mut displacements = Vec::with_capacity(n_nodes);
@@ -1016,7 +1016,7 @@ pub fn solve_nonlinear_static(
         min_det_f: final_min_j,
         load_steps,
         total_nr_iterations,
-        total_time_ms: t_total.elapsed().as_secs_f64() * 1e3,
+        total_time_ms: t_total.elapsed_ms(),
     })
 }
 

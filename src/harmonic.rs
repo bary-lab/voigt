@@ -1,5 +1,5 @@
 use std::f64::consts::TAU;
-use std::time::Instant;
+use crate::parallel::Timer;
 
 use crate::error::{Result, VoigtError};
 use crate::material::Material;
@@ -90,7 +90,7 @@ pub fn solve_harmonic(mesh: &VolumeMesh, problem: &HarmonicProblem) -> Result<Ha
             "Harmonic damping ratio must be positive finite".into(),
         ));
     }
-    let t0 = Instant::now();
+    let t0 = Timer::now();
     let mut modal_prob = ModalProblem::new(problem.material.clone(), problem.num_modes.max(1));
     modal_prob.constraints = problem.constraints.clone();
     modal_prob.point_masses = problem.point_masses.clone();
@@ -276,7 +276,7 @@ pub fn solve_harmonic(mesh: &VolumeMesh, problem: &HarmonicProblem) -> Result<Ha
         peak_node,
         peak_displacements,
         total_mass_kg: modal.total_mass_kg,
-        solve_time_ms: t0.elapsed().as_secs_f64() * 1e3,
+        solve_time_ms: t0.elapsed_ms(),
     })
 }
 

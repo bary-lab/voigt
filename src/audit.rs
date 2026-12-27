@@ -9,6 +9,7 @@ use crate::math::Vec3;
 use crate::mesh::VolumeMesh;
 use crate::modal::ModalResult;
 use crate::plastic::PlasticResult;
+use crate::random_vib::RandomVibResult;
 use crate::structural::StaticResult;
 use crate::thermal::ThermalResult;
 
@@ -304,6 +305,13 @@ pub fn audit_executed_simulation(exec: &ExecutedSimulation) -> EngineeringAudit 
                 _ => 2.0,
             };
             audit_transient_dynamic(&exec.spec.name, td, target)
+        }
+        SimulationOutcome::RandomVibration(rv) => {
+            let target = match exec.spec.solve {
+                SolveSpec::RandomVibration { target_fos, .. } => target_fos,
+                _ => 1.5,
+            };
+            audit_random_vibration(&exec.spec.name, rv, target)
         }
         SimulationOutcome::TopOpt(top) => audit_static(
             &format!("{}_topopt", exec.spec.name),
@@ -1013,6 +1021,93 @@ pub fn audit_transient_dynamic(
                 td.peak_von_mises_pos.x * 1e3,
                 td.peak_von_mises_pos.y * 1e3,
                 td.peak_von_mises_pos.z * 1e3,
+            ],
+        }],
+        recommendations: recs,
+        material_alternatives: Vec::new(),
+    }
+}
+
+/// Deterministic NASA GEVS / MIL-STD-810 Random Vibration PSD & Steinberg Fatigue Audit.
+pub fn audit_random_vibration(
+    model_name: &str,
+    rv: &RandomVibResult,
+    target_fos: f64,
+) -> EngineeringAudit {
+    let fos = rv.steinberg.fos_3sigma;
+    let dmg = rv.steinberg.total_damage;
+    let verdict = if fos >= target_fos && dmg < 0.7 {
+        AuditVerdict::Pass
+    } else if fos >= 1.0 && dmg < 1.0 {
+        AuditVerdict::Warning
+    } else {
+        AuditVerdict::Fail
+    };
+    let score = if verdict == AuditVerdict::Pass {
+        95
+    } else if verdict == AuditVerdict::Warning {
+        72
+    } else {
+        30
+    };
+    let mut recs = Vec::new();
+    if dmg >= 1.0 || fos < target_fos {
+        recs.push(RedesignAction {
+            category: "RANDOM_VIBRATION".into(),
+            priority: if dmg >= 1.0 || fos < 1.0 {
+                "CRITICAL"
+            } else {
+                "RECOMMENDED"
+            }
+            .into(),
+            summary: format!(
+                "3-sigma Von Mises {:.1} MPa (FoS={:.2}x) and Steinberg 3-band damage D={:.3} over {:.0}s (peak {:.1} Grms)",
+                rv.max_vm_3sigma_pa * 1e-6,
+                fos,
+                dmg,
+                rv.steinberg.duration_s,
+                rv.max_accel_1sigma_g
+            ),
+            quantitative_detail: format!(
+                "Input {:.2} Grms amplified to {:.2} Grms at f0={:.1} Hz (zeta={:.3}). Increase primary stiffness to push f1 above PSD plateau or add constrained-layer viscoelastic damping.",
+                rv.input_grms,
+                rv.max_accel_1sigma_g,
+                rv.steinberg.zero_crossing_hz,
+                rv.damping_ratio
+            ),
+        });
+    }
+    EngineeringAudit {
+        model_name: model_name.into(),
+        analysis: "random_vibration_psd".into(),
+        verdict,
+        score_0_100: score,
+        target_safety_factor: target_fos,
+        min_safety_factor: Some(fos),
+        yield_ratio: if fos > 1e-6 { Some(1.0 / fos) } else { None },
+        max_von_mises_mpa: Some(rv.max_vm_3sigma_pa * 1e-6),
+        max_displacement_mm: Some(rv.max_disp_3sigma_m * 1e3),
+        stress_concentration_est: None,
+        zz_error_pct: None,
+        max_tsai_wu_index: None,
+        max_eq_plastic_strain: None,
+        plastic_zone_pct: None,
+        max_green_strain: None,
+        harmonic_peak_freq_hz: rv.modal_participation.first().map(|m| m.freq_hz),
+        harmonic_peak_q: Some(0.5 / rv.damping_ratio.max(1e-4)),
+        fatigue: None,
+        adaptive_history: Vec::new(),
+        max_temp_c: None,
+        thermal_margin_c: None,
+        first_natural_freq_hz: rv.modal_participation.first().map(|m| m.freq_hz),
+        hotspots: vec![HotspotInfo {
+            rank: 1,
+            value: rv.max_vm_3sigma_pa * 1e-6,
+            unit: "MPa (3-sigma)".into(),
+            position_mm: [
+                rv.peak_vm_pos.x * 1e3,
+                rv.peak_vm_pos.y * 1e3,
+                rv.peak_vm_pos.z * 1e3,
             ],
         }],
         recommendations: recs,

@@ -12,10 +12,11 @@ use voigt::error::Result;
 use voigt::export::{
     attach_adaptive_history_json, attach_fatigue_json, harmonic_result_to_json,
     modal_result_to_json, nonlinear_static_result_to_json, plastic_result_to_json,
-    static_result_to_json, thermal_result_to_json, topopt_result_to_json,
-    transient_dynamic_result_to_json, vtu_fields_from_dynamic, vtu_fields_from_harmonic,
-    vtu_fields_from_modal, vtu_fields_from_plastic, vtu_fields_from_static,
-    vtu_fields_from_thermal, write_html_for_executed, write_vtu,
+    random_vib_result_to_json, static_result_to_json, thermal_result_to_json,
+    topopt_result_to_json, transient_dynamic_result_to_json, vtu_fields_from_dynamic,
+    vtu_fields_from_harmonic, vtu_fields_from_modal, vtu_fields_from_plastic,
+    vtu_fields_from_random_vib, vtu_fields_from_static, vtu_fields_from_thermal,
+    write_html_for_executed, write_vtu,
 };
 use voigt::geometry::{TriMesh, builtin_part};
 use voigt::harmonic::evaluate_fatigue;
@@ -366,6 +367,23 @@ fn run_cli() -> Result<()> {
                         write_vtu(Path::new(p), &exec.mesh, &vtu_fields_from_dynamic(td))?;
                     }
                     transient_dynamic_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, td)
+                }
+                SimulationOutcome::RandomVibration(rv) => {
+                    println!(
+                        "  [Random Vib PSD] in={:.2} Grms | out={:.2} Grms | 1s/3s_disp={:.3}/{:.3} mm | 3s_VM={:.2} MPa | FoS_3s={:.2}x | Steinberg_D={:.4} ({:.1} ms)",
+                        rv.input_grms,
+                        rv.max_accel_1sigma_g,
+                        rv.max_disp_1sigma_m * 1e3,
+                        rv.max_disp_3sigma_m * 1e3,
+                        rv.max_vm_3sigma_pa * 1e-6,
+                        rv.steinberg.fos_3sigma,
+                        rv.steinberg.total_damage,
+                        rv.solve_time_ms
+                    );
+                    if let Some(ref p) = out_vtu {
+                        write_vtu(Path::new(p), &exec.mesh, &vtu_fields_from_random_vib(rv))?;
+                    }
+                    random_vib_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, rv)
                 }
                 SimulationOutcome::TopOpt(tp) => {
                     println!(

@@ -15,6 +15,7 @@ use crate::mesh::{Element, VolumeMesh};
 use crate::modal::ModalResult;
 use crate::nonlinear::NonlinearStaticResult;
 use crate::plastic::PlasticResult;
+use crate::random_vib::RandomVibResult;
 use crate::report_gfx::auto_deform_scale;
 use crate::structural::StaticResult;
 use crate::thermal::ThermalResult;
@@ -232,6 +233,23 @@ pub fn vtu_fields_from_dynamic(td: &TransientDynamicResult) -> VtuFields {
             ("PeakDisplacement_mm".into(), mag_mm),
         ],
         point_vectors: vec![("PeakDisplacement_m".into(), td.peak_displacements.clone())],
+        cell_scalars: Vec::new(),
+    }
+}
+
+/// Build VTU field bundle from Random Vibration PSD (1σ/3σ Von Mises, Grms & displacement).
+pub fn vtu_fields_from_random_vib(rv: &RandomVibResult) -> VtuFields {
+    let vm_1s: Vec<f64> = rv.nodal_vm_1sigma_pa.iter().map(|&v| v * 1e-6).collect();
+    let vm_3s: Vec<f64> = rv.nodal_vm_3sigma_pa.iter().map(|&v| v * 1e-6).collect();
+    let d_1s_mm: Vec<f64> = rv.nodal_disp_1sigma_m.iter().map(|&v| v * 1e3).collect();
+    VtuFields {
+        point_scalars: vec![
+            ("VonMises_3Sigma_MPa".into(), vm_3s),
+            ("VonMises_1Sigma_MPa".into(), vm_1s),
+            ("Accel_Grms".into(), rv.nodal_accel_1sigma_g.clone()),
+            ("Disp_1Sigma_mm".into(), d_1s_mm),
+        ],
+        point_vectors: vec![("Disp_3Sigma_m".into(), rv.nodal_disp_3sigma_vec.clone())],
         cell_scalars: Vec::new(),
     }
 }
@@ -637,6 +655,144 @@ pub fn harmonic_result_to_json(
         .collect();
     m.insert("frf_sweep".into(), JsonValue::Array(sweep_arr));
     m.insert("solve_time_ms".into(), JsonValue::Number(round4(hm.solve_time_ms)));
+    JsonValue::Object(m)
+}
+
+/// Export Modal-Superposition Random Vibration PSD & Steinberg Fatigue results as structured JSON.
+pub fn random_vib_result_to_json(
+    model_name: &str,
+    mesh: &VolumeMesh,
+    mat: &Material,
+    rv: &RandomVibResult,
+) -> JsonValue {
+    let mut m = BTreeMap::new();
+    m.insert("schema".into(), JsonValue::String("voigt.report.v1".into()));
+    m.insert(
+        "analysis".into(),
+        JsonValue::String("random_vibration_psd".into()),
+    );
+    m.insert("model".into(), JsonValue::String(model_name.into()));
+    m.insert("material".into(), JsonValue::String(mat.id.clone()));
+    m.insert("nodes".into(), JsonValue::Number(mesh.num_nodes() as f64));
+    m.insert(
+        "elements".into(),
+        JsonValue::Number(mesh.num_elements() as f64),
+    );
+    m.insert("damping_ratio".into(), JsonValue::Number(round4(rv.damping_ratio)));
+    m.insert("input_grms".into(), JsonValue::Number(round4(rv.input_grms)));
+    m.insert(
+        "max_disp_1sigma_mm".into(),
+        JsonValue::Number(round6(rv.max_disp_1sigma_m * 1e3)),
+    );
+    m.insert(
+        "max_disp_3sigma_mm".into(),
+        JsonValue::Number(round6(rv.max_disp_3sigma_m * 1e3)),
+    );
+    m.insert(
+        "max_accel_1sigma_g".into(),
+        JsonValue::Number(round4(rv.max_accel_1sigma_g)),
+    );
+    m.insert(
+        "max_accel_3sigma_g".into(),
+        JsonValue::Number(round4(rv.max_accel_3sigma_g)),
+    );
+    m.insert(
+        "max_vm_1sigma_mpa".into(),
+        JsonValue::Number(round4(rv.max_vm_1sigma_pa * 1e-6)),
+    );
+    m.insert(
+        "max_vm_3sigma_mpa".into(),
+        JsonValue::Number(round4(rv.max_vm_3sigma_pa * 1e-6)),
+    );
+    m.insert(
+        "total_mass_kg".into(),
+        JsonValue::Number(round6(rv.total_mass_kg)),
+    );
+
+    let mut st = BTreeMap::new();
+    st.insert(
+        "duration_s".into(),
+        JsonValue::Number(round4(rv.steinberg.duration_s)),
+    );
+    st.insert(
+        "zero_crossing_hz".into(),
+        JsonValue::Number(round4(rv.steinberg.zero_crossing_hz)),
+    );
+    st.insert(
+        "total_cycles".into(),
+        JsonValue::Number(rv.steinberg.total_cycles.round()),
+    );
+    st.insert(
+        "damage_1sigma".into(),
+        JsonValue::Number(round6(rv.steinberg.damage_1sigma)),
+    );
+    st.insert(
+        "damage_2sigma".into(),
+        JsonValue::Number(round6(rv.steinberg.damage_2sigma)),
+    );
+    st.insert(
+        "damage_3sigma".into(),
+        JsonValue::Number(round6(rv.steinberg.damage_3sigma)),
+    );
+    st.insert(
+        "total_damage".into(),
+        JsonValue::Number(round6(rv.steinberg.total_damage)),
+    );
+    st.insert("passes".into(), JsonValue::Bool(rv.steinberg.passes));
+    st.insert(
+        "fos_3sigma".into(),
+        JsonValue::Number(round4(rv.steinberg.fos_3sigma)),
+    );
+    m.insert("steinberg_fatigue".into(), JsonValue::Object(st));
+
+    let mp_arr: Vec<JsonValue> = rv
+        .modal_participation
+        .iter()
+        .map(|mp| {
+            let mut mm = BTreeMap::new();
+            mm.insert("mode".into(), JsonValue::Number(mp.mode_number as f64));
+            mm.insert("freq_hz".into(), JsonValue::Number(round4(mp.freq_hz)));
+            mm.insert("gamma".into(), JsonValue::Number(round6(mp.gamma)));
+            mm.insert(
+                "effective_mass_kg".into(),
+                JsonValue::Number(round6(mp.effective_mass_kg)),
+            );
+            mm.insert(
+                "mass_fraction".into(),
+                JsonValue::Number(round4(mp.mass_fraction)),
+            );
+            JsonValue::Object(mm)
+        })
+        .collect();
+    m.insert("modal_participation".into(), JsonValue::Array(mp_arr));
+
+    let psd_arr: Vec<JsonValue> = rv
+        .response_psd
+        .iter()
+        .map(|p| {
+            let mut pm = BTreeMap::new();
+            pm.insert("freq_hz".into(), JsonValue::Number(round4(p.freq_hz)));
+            pm.insert(
+                "input_accel_g2_hz".into(),
+                JsonValue::Number(round6(p.input_accel_g2_hz)),
+            );
+            pm.insert(
+                "resp_accel_g2_hz".into(),
+                JsonValue::Number(round6(p.resp_accel_g2_hz)),
+            );
+            pm.insert(
+                "resp_disp_mm2_hz".into(),
+                JsonValue::Number(round6(p.resp_disp_m2_hz * 1e6)),
+            );
+            pm.insert(
+                "resp_vm_mpa2_hz".into(),
+                JsonValue::Number(round6(p.resp_vm_mpa2_hz)),
+            );
+            JsonValue::Object(pm)
+        })
+        .collect();
+    m.insert("response_psd".into(), JsonValue::Array(psd_arr));
+    m.insert("solve_time_ms".into(), JsonValue::Number(round4(rv.solve_time_ms)));
     JsonValue::Object(m)
 }
 
@@ -1210,6 +1366,44 @@ pub fn write_html_for_executed(path: &Path, exec: &ExecutedSimulation) -> Result
             };
             write_html_viewer(path, &exec.mesh, &vm_mpa, Some(&td.peak_displacements), &meta)
         }
+        SimulationOutcome::RandomVibration(rv) => {
+            let vm3_mpa: Vec<f64> = rv.nodal_vm_3sigma_pa.iter().map(|&v| v * 1e-6).collect();
+            let psd_svg = build_psd_log_log_svg(rv);
+            let meta = HtmlViewerMeta {
+                title,
+                analysis: format!(
+                    "Random Vibration PSD (In {:.1} / Out {:.1} Grms)",
+                    rv.input_grms, rv.max_accel_1sigma_g
+                ),
+                material: mat_id,
+                field_name: "3-Sigma Von Mises".into(),
+                unit: "MPa".into(),
+                min_val: 0.0,
+                max_val: (rv.max_vm_3sigma_pa * 1e-6).max(1e-4),
+                fos: Some(rv.steinberg.fos_3sigma),
+                zz_error_pct: None,
+                max_disp_mm: rv.max_disp_3sigma_m * 1e3,
+                hotspot_mm: [
+                    rv.peak_vm_pos.x * 1e3,
+                    rv.peak_vm_pos.y * 1e3,
+                    rv.peak_vm_pos.z * 1e3,
+                ],
+                default_deform_scale: auto_deform_scale(&exec.mesh, rv.max_disp_3sigma_m),
+                solver: format!("Modal PSD (zeta={:.3})", rv.damping_ratio),
+                extra_kpi: Some((
+                    "Steinberg Damage D".into(),
+                    format!("{:.4}", rv.steinberg.total_damage),
+                )),
+                extra_svg: Some(psd_svg),
+            };
+            write_html_viewer(
+                path,
+                &exec.mesh,
+                &vm3_mpa,
+                Some(&rv.nodal_disp_3sigma_vec),
+                &meta,
+            )
+        }
         SimulationOutcome::TopOpt(tp) => {
             let r = &tp.optimized_static;
             let vm: Vec<f64> = r.nodal_von_mises.iter().map(|&v| v * 1e-6).collect();
@@ -1268,6 +1462,62 @@ fn build_frf_svg(hm: &HarmonicResult) -> String {
         <text x='8' y='14' fill='#94a3b8' font-size='9'>Peak {:.1}Hz (Q={:.1}x)</text>\
         </svg></div>",
         f_min, f_max, hm.peak_freq_hz, hm.peak_amplification_q
+    )
+}
+
+fn build_psd_log_log_svg(rv: &RandomVibResult) -> String {
+    if rv.response_psd.len() < 2 {
+        return String::new();
+    }
+    let f_min = rv.response_psd.first().map(|p| p.freq_hz).unwrap_or(1.0).max(1e-3);
+    let f_max = rv
+        .response_psd
+        .last()
+        .map(|p| p.freq_hz)
+        .unwrap_or(1000.0)
+        .max(f_min * 1.1);
+    let lf0 = f_min.log10();
+    let lf1 = f_max.log10();
+    let mut s_lo = f64::INFINITY;
+    let mut s_hi = f64::NEG_INFINITY;
+    for p in &rv.response_psd {
+        for &v in &[p.input_accel_g2_hz, p.resp_accel_g2_hz] {
+            if v > 1e-12 {
+                s_lo = s_lo.min(v);
+                s_hi = s_hi.max(v);
+            }
+        }
+    }
+    if !(s_lo.is_finite() && s_hi.is_finite() && s_hi > 0.0) {
+        return String::new();
+    }
+    let ls0 = (s_lo * 0.5).max(1e-12).log10();
+    let ls1 = (s_hi * 2.0).max(s_lo * 10.0).log10();
+    let span_f = (lf1 - lf0).max(1e-6);
+    let span_s = (ls1 - ls0).max(1e-6);
+
+    let mut in_pts = String::new();
+    let mut resp_pts = String::new();
+    for p in &rv.response_psd {
+        let x = 8.0 + ((p.freq_hz.max(1e-3).log10() - lf0) / span_f).clamp(0.0, 1.0) * 244.0;
+        let yi = 78.0
+            - ((p.input_accel_g2_hz.max(1e-12).log10() - ls0) / span_s).clamp(0.0, 1.0) * 64.0;
+        let yr = 78.0
+            - ((p.resp_accel_g2_hz.max(1e-12).log10() - ls0) / span_s).clamp(0.0, 1.0) * 64.0;
+        let _ = write!(in_pts, "{x:.1},{yi:.1} ");
+        let _ = write!(resp_pts, "{x:.1},{yr:.1} ");
+    }
+    format!(
+        "<div class='ctl'><div style='font-weight:600;color:#e2e8f0'>Log-Log Response PSD ({:.0}..{:.0} Hz)</div>\
+        <svg viewBox='0 0 260 88' style='width:100%;height:88px;background:#0b1120;border:1px solid #243452;border-radius:4px'>\
+        <polyline fill='none' stroke='#64748b' stroke-dasharray='3,2' stroke-width='1.5' points='{in_pts}'/>\
+        <polyline fill='none' stroke='#22d3ee' stroke-width='2' points='{resp_pts}'/>\
+        <text x='8' y='13' fill='#94a3b8' font-size='9'>Out {:.1} Grms | 3s VM {:.1} MPa</text>\
+        </svg></div>",
+        f_min,
+        f_max,
+        rv.max_accel_1sigma_g,
+        rv.max_vm_3sigma_pa * 1e-6
     )
 }
 

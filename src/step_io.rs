@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::f64::consts::TAU;
+use std::f64::consts::{FRAC_PI_2, PI, TAU};
 use std::fs;
 use std::path::Path;
 
@@ -39,7 +39,8 @@ pub fn import_step_file(path: &Path) -> Result<StepImportResult> {
     import_step_str(&text)
 }
 
-/// Parse an ISO 10303-21 STEP AP242 ASCII string and tessellate planar & cylindrical B-Rep faces.
+/// Parse an ISO 10303-21 STEP AP242 ASCII string and tessellate planar, cylindrical, conical,
+/// spherical, and toroidal B-Rep faces.
 pub fn import_step_str(input: &str) -> Result<StepImportResult> {
     let stripped = strip_block_comments(input);
     let data_slice = extract_data_section(&stripped);
@@ -119,13 +120,43 @@ pub fn import_step_str(input: &str) -> Result<StepImportResult> {
                     holes.push(hole);
                 }
             }
+            "CONICAL_SURFACE" => {
+                tessellate_conical_face(
+                    &entities,
+                    unit_scale,
+                    &bound_ids,
+                    surf,
+                    same_sense,
+                    &mut raw_tris,
+                )?;
+            }
+            "SPHERICAL_SURFACE" => {
+                tessellate_spherical_face(
+                    &entities,
+                    unit_scale,
+                    &bound_ids,
+                    surf,
+                    same_sense,
+                    &mut raw_tris,
+                )?;
+            }
+            "TOROIDAL_SURFACE" => {
+                tessellate_toroidal_face(
+                    &entities,
+                    unit_scale,
+                    &bound_ids,
+                    surf,
+                    same_sense,
+                    &mut raw_tris,
+                )?;
+            }
             _ => {}
         }
     }
 
     if raw_tris.is_empty() {
         return Err(VoigtError::Geometry(
-            "STEP tessellator produced zero triangles (supported surfaces: PLANE, CYLINDRICAL_SURFACE)".into(),
+            "STEP tessellator produced zero triangles (supported surfaces: PLANE, CYLINDRICAL_SURFACE, CONICAL_SURFACE, SPHERICAL_SURFACE, TOROIDAL_SURFACE)".into(),
         ));
     }
 
@@ -819,6 +850,578 @@ fn tessellate_cylindrical_face(
     Ok(None)
 }
 
+#[inline]
+fn push_oriented_tri(out_tris: &mut Vec<[Vec3; 3]>, a: Vec3, b: Vec3, c: Vec3, target_n: Vec3) {
+    let n = (b - a).cross(c - a);
+    if n.norm() <= 1e-18 {
+        return;
+    }
+    if n.dot(target_n) >= 0.0 {
+        out_tris.push([a, b, c]);
+    } else {
+        out_tris.push([a, c, b]);
+    }
+}
+
+/// Tessellate ISO 10303-21 `CONICAL_SURFACE(name, #AXIS2_PLACEMENT_3D, radius, semi_angle)`
+/// covering full 360° frustums, pointed cones, tapers/chamfers, and partial conical sectors.
+fn tessellate_conical_face(
+    entities: &HashMap<u64, StepEntity>,
+    scale: f64,
+    bound_ids: &[u64],
+    surf: &StepEntity,
+    same_sense: bool,
+    out_tris: &mut Vec<[Vec3; 3]>,
+) -> Result<()> {
+    let s_args = split_step_args(&surf.args);
+    let Some(ax_id) = s_args.get(1).and_then(|s| parse_ref(s)) else {
+        return Ok(());
+    };
+    let Some(ax) = eval_axis2_placement_3d(entities, ax_id, scale) else {
+        return Ok(());
+    };
+    let Some(r0) = s_args
+        .get(2)
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .map(|r| r * scale)
+    else {
+        return Ok(());
+    };
+    let Some(semi_angle) = s_args.get(3).and_then(|s| s.trim().parse::<f64>().ok()) else {
+        return Ok(());
+    };
+
+    let loops = extract_face_loops(entities, bound_ids, scale);
+    if loops.is_empty() {
+        return Ok(());
+    }
+
+    let tan_a = semi_angle.tan();
+    let (sin_a, cos_a) = semi_angle.sin_cos();
+
+    let mut z_min = f64::INFINITY;
+    let mut z_max = f64::NEG_INFINITY;
+    let mut seam_pt = None;
+    let mut has_full_circle = false;
+    for l in &loops {
+        if l.has_full_circle {
+            has_full_circle = true;
+        }
+        if seam_pt.is_none() {
+            seam_pt = l.circle_seam_pt;
+        }
+        for &p in &l.points {
+            let z = (p - ax.origin).dot(ax.z_dir);
+            z_min = z_min.min(z);
+            z_max = z_max.max(z);
+        }
+    }
+    let height = z_max - z_min;
+    if !(height.is_finite() && height > 1e-9) {
+        return Ok(());
+    }
+
+    let is_full_360 = has_full_circle || loops.len() >= 2;
+    if is_full_360 {
+        let th0 = seam_pt
+            .map(|p| {
+                let d = p - ax.origin;
+                d.dot(ax.y_dir).atan2(d.dot(ax.x_dir))
+            })
+            .unwrap_or(0.0);
+
+        let r_bot = (r0 + z_min * tan_a).max(0.0);
+        let r_top = (r0 + z_max * tan_a).max(0.0);
+        let eps_r = (r_bot.max(r_top) * 1e-6).max(1e-9);
+        let bot_apex = ax.origin + ax.z_dir * z_min;
+        let top_apex = ax.origin + ax.z_dir * z_max;
+
+        let mut bot = Vec::with_capacity(CIRCLE_SEGMENTS);
+        let mut top = Vec::with_capacity(CIRCLE_SEGMENTS);
+        for k in 0..CIRCLE_SEGMENTS {
+            let th = th0 + TAU * (k as f64 / CIRCLE_SEGMENTS as f64);
+            let (s, c) = th.sin_cos();
+            let er = ax.x_dir * c + ax.y_dir * s;
+            bot.push(bot_apex + er * r_bot);
+            top.push(top_apex + er * r_top);
+        }
+
+        for k in 0..CIRCLE_SEGMENTS {
+            let kn = (k + 1) % CIRCLE_SEGMENTS;
+            let th_mid = th0 + TAU * ((k as f64 + 0.5) / CIRCLE_SEGMENTS as f64);
+            let (sm, cm) = th_mid.sin_cos();
+            let er_mid = ax.x_dir * cm + ax.y_dir * sm;
+            let n_out = (er_mid * cos_a - ax.z_dir * sin_a).normalized();
+            let target_n = if same_sense { n_out } else { -n_out };
+
+            if r_bot <= eps_r && r_top > eps_r {
+                push_oriented_tri(out_tris, bot_apex, top[k], top[kn], target_n);
+            } else if r_top <= eps_r && r_bot > eps_r {
+                push_oriented_tri(out_tris, bot[k], bot[kn], top_apex, target_n);
+            } else if r_bot > eps_r && r_top > eps_r {
+                push_oriented_tri(out_tris, bot[k], bot[kn], top[kn], target_n);
+                push_oriented_tri(out_tris, bot[k], top[kn], top[k], target_n);
+            }
+        }
+    } else {
+        // Partial conical sector: unwrap (theta * r_mid, z) and ear-clip triangulate
+        let r_mid = (r0 + 0.5 * (z_min + z_max) * tan_a).abs().max(1e-4);
+        let pts = &loops[0].points;
+        let mut poly: Vec<([f64; 2], Vec3)> = Vec::with_capacity(pts.len());
+        let mut prev_th: Option<f64> = None;
+        for &p in pts {
+            let d = p - ax.origin;
+            let z = d.dot(ax.z_dir);
+            let mut th = d.dot(ax.y_dir).atan2(d.dot(ax.x_dir));
+            if let Some(pth) = prev_th {
+                while th - pth > PI {
+                    th -= TAU;
+                }
+                while th - pth < -PI {
+                    th += TAU;
+                }
+            }
+            prev_th = Some(th);
+            poly.push(([th * r_mid, z], p));
+        }
+        if polygon_area_2d(&poly) < 0.0 {
+            poly.reverse();
+        }
+        for [a, b, c] in ear_clip_triangulate(&poly) {
+            let cent = (a + b + c) * (1.0 / 3.0);
+            let d = cent - ax.origin;
+            let er = (d - ax.z_dir * d.dot(ax.z_dir)).normalized();
+            let n_out = (er * cos_a - ax.z_dir * sin_a).normalized();
+            let target_n = if same_sense { n_out } else { -n_out };
+            push_oriented_tri(out_tris, a, b, c, target_n);
+        }
+    }
+
+    Ok(())
+}
+
+/// Tessellate ISO 10303-21 `SPHERICAL_SURFACE(name, #AXIS2_PLACEMENT_3D, radius)`
+/// covering full spheres, hemispherical/partial domes, spherical zones, and curved patches.
+fn tessellate_spherical_face(
+    entities: &HashMap<u64, StepEntity>,
+    scale: f64,
+    bound_ids: &[u64],
+    surf: &StepEntity,
+    same_sense: bool,
+    out_tris: &mut Vec<[Vec3; 3]>,
+) -> Result<()> {
+    let s_args = split_step_args(&surf.args);
+    let Some(ax_id) = s_args.get(1).and_then(|s| parse_ref(s)) else {
+        return Ok(());
+    };
+    let Some(ax) = eval_axis2_placement_3d(entities, ax_id, scale) else {
+        return Ok(());
+    };
+    let Some(radius) = s_args
+        .get(2)
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .map(|r| r * scale)
+    else {
+        return Ok(());
+    };
+    if !(radius.is_finite() && radius > 1e-12) {
+        return Ok(());
+    }
+
+    let loops = extract_face_loops(entities, bound_ids, scale);
+    let mut seam_pt = None;
+    let mut has_full_circle = false;
+    let mut circle_lats: Vec<(f64, f64)> = Vec::new(); // (latitude_phi, signed_xy_area)
+
+    for l in &loops {
+        if l.has_full_circle {
+            has_full_circle = true;
+        }
+        if seam_pt.is_none() {
+            seam_pt = l.circle_seam_pt;
+        }
+        if l.has_full_circle && l.points.len() >= 3 {
+            let mut sum_phi = 0.0;
+            let mut poly_xy = Vec::with_capacity(l.points.len());
+            for &p in &l.points {
+                let d = p - ax.origin;
+                let sin_phi = (d.dot(ax.z_dir) / radius).clamp(-1.0, 1.0);
+                sum_phi += sin_phi.asin();
+                poly_xy.push(([d.dot(ax.x_dir), d.dot(ax.y_dir)], p));
+            }
+            let mean_phi = sum_phi / l.points.len() as f64;
+            circle_lats.push((mean_phi, polygon_area_2d(&poly_xy)));
+        }
+    }
+
+    let is_revolved_360 = loops.is_empty() || has_full_circle || loops.len() >= 2;
+    if is_revolved_360 {
+        let (phi_min, phi_max) = if circle_lats.len() >= 2 {
+            let mut lo = f64::INFINITY;
+            let mut hi = f64::NEG_INFINITY;
+            for &(phi, _) in &circle_lats {
+                lo = lo.min(phi);
+                hi = hi.max(phi);
+            }
+            if (hi - lo) < 1e-5 {
+                (-FRAC_PI_2, FRAC_PI_2)
+            } else {
+                (lo, hi)
+            }
+        } else if circle_lats.len() == 1 {
+            let (phi0, area_xy) = circle_lats[0];
+            // On an outward sphere (same_sense=.T.), CCW loop around +Z bounds the upper cap (phi >= phi0).
+            let upper_cap = if same_sense {
+                area_xy >= 0.0
+            } else {
+                area_xy < 0.0
+            };
+            if upper_cap {
+                (phi0, FRAC_PI_2)
+            } else {
+                (-FRAC_PI_2, phi0)
+            }
+        } else {
+            (-FRAC_PI_2, FRAC_PI_2)
+        };
+
+        let th0 = seam_pt
+            .map(|p| {
+                let d = p - ax.origin;
+                d.dot(ax.y_dir).atan2(d.dot(ax.x_dir))
+            })
+            .unwrap_or(0.0);
+
+        let n_lon = CIRCLE_SEGMENTS;
+        let n_lat = (((phi_max - phi_min) / PI) * 16.0).ceil().clamp(4.0, 24.0) as usize;
+
+        let mut rings: Vec<Vec<Vec3>> = Vec::with_capacity(n_lat + 1);
+        let mut is_pole: Vec<bool> = Vec::with_capacity(n_lat + 1);
+
+        for i in 0..=n_lat {
+            let phi = phi_min + (phi_max - phi_min) * (i as f64 / n_lat as f64);
+            let (sp, cp) = phi.sin_cos();
+            if cp.abs() < 1e-6 {
+                let pole = ax.origin + ax.z_dir * (radius * sp.signum());
+                rings.push(vec![pole]);
+                is_pole.push(true);
+            } else {
+                let mut ring = Vec::with_capacity(n_lon);
+                for k in 0..n_lon {
+                    let th = th0 + TAU * (k as f64 / n_lon as f64);
+                    let (st, ct) = th.sin_cos();
+                    let er = ax.x_dir * ct + ax.y_dir * st;
+                    ring.push(ax.origin + er * (radius * cp) + ax.z_dir * (radius * sp));
+                }
+                rings.push(ring);
+                is_pole.push(false);
+            }
+        }
+
+        for i in 0..n_lat {
+            let p_bot = is_pole[i];
+            let p_top = is_pole[i + 1];
+            if p_bot && p_top {
+                continue;
+            }
+            for k in 0..n_lon {
+                let kn = (k + 1) % n_lon;
+                if p_bot {
+                    let a = rings[i][0];
+                    let b = rings[i + 1][k];
+                    let c = rings[i + 1][kn];
+                    let cent = (a + b + c) * (1.0 / 3.0);
+                    let n_out = (cent - ax.origin).normalized();
+                    let target_n = if same_sense { n_out } else { -n_out };
+                    push_oriented_tri(out_tris, a, b, c, target_n);
+                } else if p_top {
+                    let a = rings[i][k];
+                    let b = rings[i][kn];
+                    let c = rings[i + 1][0];
+                    let cent = (a + b + c) * (1.0 / 3.0);
+                    let n_out = (cent - ax.origin).normalized();
+                    let target_n = if same_sense { n_out } else { -n_out };
+                    push_oriented_tri(out_tris, a, b, c, target_n);
+                } else {
+                    let a = rings[i][k];
+                    let b = rings[i][kn];
+                    let c = rings[i + 1][kn];
+                    let d = rings[i + 1][k];
+                    let cent1 = (a + b + c) * (1.0 / 3.0);
+                    let n1 = (cent1 - ax.origin).normalized();
+                    push_oriented_tri(out_tris, a, b, c, if same_sense { n1 } else { -n1 });
+                    let cent2 = (a + c + d) * (1.0 / 3.0);
+                    let n2 = (cent2 - ax.origin).normalized();
+                    push_oriented_tri(out_tris, a, c, d, if same_sense { n2 } else { -n2 });
+                }
+            }
+        }
+    } else {
+        // Partial spherical patch: unwrap (theta, phi) and ear-clip triangulate
+        let pts = &loops[0].points;
+        let mut poly: Vec<([f64; 2], Vec3)> = Vec::with_capacity(pts.len());
+        let mut prev_th: Option<f64> = None;
+        for &p in pts {
+            let d = p - ax.origin;
+            let phi = (d.dot(ax.z_dir) / radius).clamp(-1.0, 1.0).asin();
+            let mut th = d.dot(ax.y_dir).atan2(d.dot(ax.x_dir));
+            if let Some(pth) = prev_th {
+                while th - pth > PI {
+                    th -= TAU;
+                }
+                while th - pth < -PI {
+                    th += TAU;
+                }
+            }
+            prev_th = Some(th);
+            poly.push(([th * radius, phi * radius], p));
+        }
+        if polygon_area_2d(&poly) < 0.0 {
+            poly.reverse();
+        }
+        for [a, b, c] in ear_clip_triangulate(&poly) {
+            let cent = (a + b + c) * (1.0 / 3.0);
+            let n_out = (cent - ax.origin).normalized();
+            push_oriented_tri(out_tris, a, b, c, if same_sense { n_out } else { -n_out });
+        }
+    }
+
+    Ok(())
+}
+
+/// Tessellate ISO 10303-21 `TOROIDAL_SURFACE(name, #AXIS2_PLACEMENT_3D, major_radius, minor_radius)`
+/// covering full closed tori, 360° revolved fillet bands, and partial pipe elbows/fillets.
+fn tessellate_toroidal_face(
+    entities: &HashMap<u64, StepEntity>,
+    scale: f64,
+    bound_ids: &[u64],
+    surf: &StepEntity,
+    same_sense: bool,
+    out_tris: &mut Vec<[Vec3; 3]>,
+) -> Result<()> {
+    let s_args = split_step_args(&surf.args);
+    let Some(ax_id) = s_args.get(1).and_then(|s| parse_ref(s)) else {
+        return Ok(());
+    };
+    let Some(ax) = eval_axis2_placement_3d(entities, ax_id, scale) else {
+        return Ok(());
+    };
+    let Some(maj_r) = s_args
+        .get(2)
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .map(|r| r * scale)
+    else {
+        return Ok(());
+    };
+    let Some(min_r) = s_args
+        .get(3)
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .map(|r| r * scale)
+    else {
+        return Ok(());
+    };
+    if !(maj_r.is_finite() && min_r.is_finite() && maj_r > 1e-12 && min_r > 1e-12) {
+        return Ok(());
+    }
+
+    let torus_pt_and_n = |u: f64, v: f64| -> (Vec3, Vec3) {
+        let (su, cu) = u.sin_cos();
+        let (sv, cv) = v.sin_cos();
+        let er = ax.x_dir * cu + ax.y_dir * su;
+        let pt = ax.origin + er * (maj_r + min_r * cv) + ax.z_dir * (min_r * sv);
+        let n_out = (er * cv + ax.z_dir * sv).normalized();
+        (pt, n_out)
+    };
+
+    let loops = extract_face_loops(entities, bound_ids, scale);
+
+    // Case 1: Full closed torus (empty bounds or degenerate seam-only loops)
+    if loops.is_empty() {
+        let n_u = CIRCLE_SEGMENTS;
+        let n_v = 24usize;
+        let mut grid = vec![vec![Vec3::ZERO; n_v]; n_u];
+        for (iu, row) in grid.iter_mut().enumerate() {
+            let u = TAU * (iu as f64 / n_u as f64);
+            for (iv, slot) in row.iter_mut().enumerate() {
+                let v = TAU * (iv as f64 / n_v as f64);
+                *slot = torus_pt_and_n(u, v).0;
+            }
+        }
+        for iu in 0..n_u {
+            let iun = (iu + 1) % n_u;
+            let u_mid = TAU * ((iu as f64 + 0.5) / n_u as f64);
+            for iv in 0..n_v {
+                let ivn = (iv + 1) % n_v;
+                let v_mid = TAU * ((iv as f64 + 0.5) / n_v as f64);
+                let n_out = torus_pt_and_n(u_mid, v_mid).1;
+                let target_n = if same_sense { n_out } else { -n_out };
+                let a = grid[iu][iv];
+                let b = grid[iun][iv];
+                let c = grid[iun][ivn];
+                let d = grid[iu][ivn];
+                push_oriented_tri(out_tris, a, b, c, target_n);
+                push_oriented_tri(out_tris, a, c, d, target_n);
+            }
+        }
+        return Ok(());
+    }
+
+    // Check for 360° coaxial fillet band (2 full circles around ax.z_dir at distinct minor angles v1, v2)
+    let mut coaxial_vs: Vec<(f64, Option<Vec3>)> = Vec::new();
+    for l in &loops {
+        if l.has_full_circle && l.points.len() >= 3 {
+            let mut z_lo = f64::INFINITY;
+            let mut z_hi = f64::NEG_INFINITY;
+            let mut v_sum_s = 0.0;
+            let mut v_sum_c = 0.0;
+            for &p in &l.points {
+                let d = p - ax.origin;
+                let z = d.dot(ax.z_dir);
+                let rad = (d - ax.z_dir * z).norm();
+                z_lo = z_lo.min(z);
+                z_hi = z_hi.max(z);
+                let v = z.atan2(rad - maj_r);
+                v_sum_s += v.sin();
+                v_sum_c += v.cos();
+            }
+            if (z_hi - z_lo) < min_r * 1e-2 {
+                coaxial_vs.push((v_sum_s.atan2(v_sum_c), l.circle_seam_pt));
+            }
+        }
+    }
+
+    if coaxial_vs.len() >= 2 {
+        let v0 = coaxial_vs[0].0;
+        let mut dv = coaxial_vs[1].0 - v0;
+        while dv <= -PI {
+            dv += TAU;
+        }
+        while dv > PI {
+            dv -= TAU;
+        }
+        if dv.abs() < 1e-6 {
+            dv = TAU;
+        }
+        let u0 = coaxial_vs[0]
+            .1
+            .or(coaxial_vs[1].1)
+            .map(|p| {
+                let d = p - ax.origin;
+                d.dot(ax.y_dir).atan2(d.dot(ax.x_dir))
+            })
+            .unwrap_or(0.0);
+
+        let n_u = CIRCLE_SEGMENTS;
+        let n_v = ((dv.abs() / TAU) * 24.0).ceil().clamp(4.0, 24.0) as usize;
+        let mut grid = vec![vec![Vec3::ZERO; n_v + 1]; n_u];
+        for (iu, row) in grid.iter_mut().enumerate() {
+            let u = u0 + TAU * (iu as f64 / n_u as f64);
+            for (iv, slot) in row.iter_mut().enumerate() {
+                let v = v0 + dv * (iv as f64 / n_v as f64);
+                *slot = torus_pt_and_n(u, v).0;
+            }
+        }
+        for iu in 0..n_u {
+            let iun = (iu + 1) % n_u;
+            let u_mid = u0 + TAU * ((iu as f64 + 0.5) / n_u as f64);
+            for iv in 0..n_v {
+                let v_mid = v0 + dv * ((iv as f64 + 0.5) / n_v as f64);
+                let n_out = torus_pt_and_n(u_mid, v_mid).1;
+                let target_n = if same_sense { n_out } else { -n_out };
+                let a = grid[iu][iv];
+                let b = grid[iun][iv];
+                let c = grid[iun][iv + 1];
+                let d = grid[iu][iv + 1];
+                push_oriented_tri(out_tris, a, b, c, target_n);
+                push_oriented_tri(out_tris, a, c, d, target_n);
+            }
+        }
+        return Ok(());
+    }
+
+    // General partial torus / pipe elbow: extract (u, v) bounds from loops and tessellate structured UV grid
+    let mut u_lo = f64::INFINITY;
+    let mut u_hi = f64::NEG_INFINITY;
+    let mut v_lo = f64::INFINITY;
+    let mut v_hi = f64::NEG_INFINITY;
+    let mut all_v_full = false;
+    for l in &loops {
+        if l.has_full_circle {
+            all_v_full = true;
+        }
+        let mut prev_u: Option<f64> = None;
+        let mut prev_v: Option<f64> = None;
+        for &p in &l.points {
+            let d = p - ax.origin;
+            let z = d.dot(ax.z_dir);
+            let mut u = d.dot(ax.y_dir).atan2(d.dot(ax.x_dir));
+            let rad = (d - ax.z_dir * z).norm();
+            let mut v = z.atan2(rad - maj_r);
+            if let Some(pu) = prev_u {
+                while u - pu > PI {
+                    u -= TAU;
+                }
+                while u - pu < -PI {
+                    u += TAU;
+                }
+            }
+            if let Some(pv) = prev_v {
+                while v - pv > PI {
+                    v -= TAU;
+                }
+                while v - pv < -PI {
+                    v += TAU;
+                }
+            }
+            prev_u = Some(u);
+            prev_v = Some(v);
+            u_lo = u_lo.min(u);
+            u_hi = u_hi.max(u);
+            v_lo = v_lo.min(v);
+            v_hi = v_hi.max(v);
+        }
+    }
+
+    let du = (u_hi - u_lo).clamp(1e-4, TAU);
+    let (v_start, dv, wrap_v) = if all_v_full || (v_hi - v_lo) > TAU - 0.1 {
+        (0.0, TAU, true)
+    } else {
+        (v_lo, (v_hi - v_lo).clamp(1e-4, TAU), false)
+    };
+    let wrap_u = du > TAU - 0.1;
+    let n_u = ((du / TAU) * CIRCLE_SEGMENTS as f64).ceil().clamp(4.0, 32.0) as usize;
+    let n_v = ((dv / TAU) * 24.0).ceil().clamp(4.0, 24.0) as usize;
+
+    let nu_pts = if wrap_u { n_u } else { n_u + 1 };
+    let nv_pts = if wrap_v { n_v } else { n_v + 1 };
+    let mut grid = vec![vec![Vec3::ZERO; nv_pts]; nu_pts];
+    for (iu, row) in grid.iter_mut().enumerate() {
+        let u = u_lo + du * (iu as f64 / n_u as f64);
+        for (iv, slot) in row.iter_mut().enumerate() {
+            let v = v_start + dv * (iv as f64 / n_v as f64);
+            *slot = torus_pt_and_n(u, v).0;
+        }
+    }
+    for iu in 0..n_u {
+        let iun = if wrap_u { (iu + 1) % n_u } else { iu + 1 };
+        let u_mid = u_lo + du * ((iu as f64 + 0.5) / n_u as f64);
+        for iv in 0..n_v {
+            let ivn = if wrap_v { (iv + 1) % n_v } else { iv + 1 };
+            let v_mid = v_start + dv * ((iv as f64 + 0.5) / n_v as f64);
+            let n_out = torus_pt_and_n(u_mid, v_mid).1;
+            let target_n = if same_sense { n_out } else { -n_out };
+            let a = grid[iu][iv];
+            let b = grid[iun][iv];
+            let c = grid[iun][ivn];
+            let d = grid[iu][ivn];
+            push_oriented_tri(out_tris, a, b, c, target_n);
+            push_oriented_tri(out_tris, a, c, d, target_n);
+        }
+    }
+
+    Ok(())
+}
+
 fn polygon_area_2d(poly: &[([f64; 2], Vec3)]) -> f64 {
     let n = poly.len();
     if n < 3 {
@@ -1162,5 +1765,138 @@ END-ISO-10303-21;
             exact_vol,
             vol_err * 100.0
         );
+    }
+
+    #[test]
+    fn test_step_ap242_curved_surfaces_cone_sphere_torus_watertight_and_exact() {
+        // 1. Conical frustum: r_bot = 20 mm (z=0), r_top = 10 mm (z=30 mm), semi_angle = -atan(10/30)
+        //    Exact volume = (pi * h / 3) * (R^2 + R*r + r^2)
+        //    Exact area   = pi * (R^2 + r^2 + (R + r) * sqrt(h^2 + (R - r)^2))
+        let semi_angle = -(10.0_f64 / 30.0_f64).atan();
+        let step_cone = format!(
+            r#"ISO-10303-21;
+HEADER;
+FILE_SCHEMA(('AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF'));
+ENDSEC;
+DATA;
+#1 = (LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.));
+#10 = CARTESIAN_POINT('',(0.,0.,0.));
+#11 = CARTESIAN_POINT('',(0.,0.,30.));
+#12 = CARTESIAN_POINT('',(20.,0.,0.));
+#13 = CARTESIAN_POINT('',(10.,0.,30.));
+#14 = VERTEX_POINT('',#12);
+#15 = VERTEX_POINT('',#13);
+#20 = DIRECTION('',(1.,0.,0.));
+#21 = DIRECTION('',(0.,0.,1.));
+#22 = DIRECTION('',(0.,0.,-1.));
+#30 = AXIS2_PLACEMENT_3D('',#10,#21,#20);
+#31 = AXIS2_PLACEMENT_3D('',#11,#21,#20);
+#32 = AXIS2_PLACEMENT_3D('',#10,#22,#20);
+#40 = CONICAL_SURFACE('taper_wall',#30,20.,{semi_angle:.10});
+#41 = PLANE('bot_cap',#32);
+#42 = PLANE('top_cap',#31);
+#50 = CIRCLE('',#30,20.);
+#51 = CIRCLE('',#31,10.);
+#60 = EDGE_CURVE('',#14,#14,#50,.T.);
+#61 = EDGE_CURVE('',#15,#15,#51,.T.);
+#70 = ORIENTED_EDGE('',*,*,#60,.T.);
+#71 = ORIENTED_EDGE('',*,*,#61,.T.);
+#72 = EDGE_LOOP('',(#70));
+#73 = EDGE_LOOP('',(#71));
+#80 = FACE_OUTER_BOUND('',#72,.T.);
+#81 = FACE_OUTER_BOUND('',#73,.T.);
+#90 = ADVANCED_FACE('cone_side',(#80,#81),#40,.T.);
+#91 = ADVANCED_FACE('bot_cap',(#80),#41,.T.);
+#92 = ADVANCED_FACE('top_cap',(#81),#42,.T.);
+ENDSEC;
+END-ISO-10303-21;"#
+        );
+        let cone_res = import_step_str(&step_cone).unwrap();
+        let cone_audit = cone_res.trimesh.audit();
+        assert!(
+            cone_audit.is_watertight,
+            "STEP conical frustum must be watertight (boundary={}, non_manifold={})",
+            cone_audit.boundary_edges, cone_audit.non_manifold_edges
+        );
+        let (r1, r2, h) = (0.020_f64, 0.010_f64, 0.030_f64);
+        let cone_vol_exact = PI * h / 3.0 * (r1 * r1 + r1 * r2 + r2 * r2);
+        let cone_area_exact = PI * (r1 * r1 + r2 * r2 + (r1 + r2) * h.hypot(r1 - r2));
+        let cone_vol_err = (cone_audit.signed_volume - cone_vol_exact).abs() / cone_vol_exact;
+        let cone_area_err = (cone_audit.surface_area - cone_area_exact).abs() / cone_area_exact;
+        assert!(cone_vol_err < 0.02, "Cone vol err {:.2}%", cone_vol_err * 100.0);
+        assert!(cone_area_err < 0.02, "Cone area err {:.2}%", cone_area_err * 100.0);
+
+        // 2. Hemispherical dome (R = 25 mm) closed by planar base at z=0
+        //    Exact volume = (2/3) * pi * R^3; exact area = 3 * pi * R^2
+        let step_dome = r#"ISO-10303-21;
+HEADER;
+FILE_SCHEMA(('AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF'));
+ENDSEC;
+DATA;
+#1 = (LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.));
+#10 = CARTESIAN_POINT('',(0.,0.,0.));
+#11 = CARTESIAN_POINT('',(25.,0.,0.));
+#12 = VERTEX_POINT('',#11);
+#20 = DIRECTION('',(1.,0.,0.));
+#21 = DIRECTION('',(0.,0.,1.));
+#22 = DIRECTION('',(0.,0.,-1.));
+#30 = AXIS2_PLACEMENT_3D('',#10,#21,#20);
+#31 = AXIS2_PLACEMENT_3D('',#10,#22,#20);
+#40 = SPHERICAL_SURFACE('dome',#30,25.);
+#41 = PLANE('base',#31);
+#50 = CIRCLE('',#30,25.);
+#60 = EDGE_CURVE('',#12,#12,#50,.T.);
+#70 = ORIENTED_EDGE('',*,*,#60,.T.);
+#71 = EDGE_LOOP('',(#70));
+#80 = FACE_OUTER_BOUND('',#71,.T.);
+#90 = ADVANCED_FACE('dome',(#80),#40,.T.);
+#91 = ADVANCED_FACE('base',(#80),#41,.T.);
+ENDSEC;
+END-ISO-10303-21;"#;
+        let dome_res = import_step_str(step_dome).unwrap();
+        let dome_audit = dome_res.trimesh.audit();
+        assert!(
+            dome_audit.is_watertight,
+            "STEP hemispherical dome must be watertight (boundary={}, non_manifold={})",
+            dome_audit.boundary_edges, dome_audit.non_manifold_edges
+        );
+        let rs = 0.025_f64;
+        let dome_vol_exact = (2.0 / 3.0) * PI * rs.powi(3);
+        let dome_area_exact = 3.0 * PI * rs * rs;
+        let dome_vol_err = (dome_audit.signed_volume - dome_vol_exact).abs() / dome_vol_exact;
+        let dome_area_err = (dome_audit.surface_area - dome_area_exact).abs() / dome_area_exact;
+        assert!(dome_vol_err < 0.02, "Dome vol err {:.2}%", dome_vol_err * 100.0);
+        assert!(dome_area_err < 0.02, "Dome area err {:.2}%", dome_area_err * 100.0);
+
+        // 3. Full Toroidal Ring (R_major = 40 mm, r_minor = 10 mm)
+        //    Exact volume = 2 * pi^2 * R * r^2; exact area = 4 * pi^2 * R * r
+        let step_torus = r#"ISO-10303-21;
+HEADER;
+FILE_SCHEMA(('AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF'));
+ENDSEC;
+DATA;
+#1 = (LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.));
+#10 = CARTESIAN_POINT('',(0.,0.,0.));
+#20 = DIRECTION('',(1.,0.,0.));
+#21 = DIRECTION('',(0.,0.,1.));
+#30 = AXIS2_PLACEMENT_3D('',#10,#21,#20);
+#40 = TOROIDAL_SURFACE('torus_ring',#30,40.,10.);
+#90 = ADVANCED_FACE('torus_ring',(),#40,.T.);
+ENDSEC;
+END-ISO-10303-21;"#;
+        let torus_res = import_step_str(step_torus).unwrap();
+        let torus_audit = torus_res.trimesh.audit();
+        assert!(
+            torus_audit.is_watertight,
+            "STEP toroidal ring must be watertight (boundary={}, non_manifold={})",
+            torus_audit.boundary_edges, torus_audit.non_manifold_edges
+        );
+        let (rmaj, rmin) = (0.040_f64, 0.010_f64);
+        let torus_vol_exact = 2.0 * PI * PI * rmaj * rmin * rmin;
+        let torus_area_exact = 4.0 * PI * PI * rmaj * rmin;
+        let torus_vol_err = (torus_audit.signed_volume - torus_vol_exact).abs() / torus_vol_exact;
+        let torus_area_err = (torus_audit.surface_area - torus_area_exact).abs() / torus_area_exact;
+        assert!(torus_vol_err < 0.02, "Torus vol err {:.2}%", torus_vol_err * 100.0);
+        assert!(torus_area_err < 0.02, "Torus area err {:.2}%", torus_area_err * 100.0);
     }
 }

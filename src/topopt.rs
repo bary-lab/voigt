@@ -1,5 +1,5 @@
 use std::collections::{HashMap, VecDeque};
-use std::time::Instant;
+use crate::parallel::Timer;
 
 use crate::amg::AmgPreconditioner;
 use crate::element::element_structural_stiffness;
@@ -88,7 +88,7 @@ pub fn run_topology_optimization(
             cfg.volume_fraction
         )));
     }
-    let t_start = Instant::now();
+    let t_start = Timer::now();
     let n_elem = mesh.num_elements();
     let n_nodes = mesh.num_nodes();
     let n_dof = 3 * n_nodes;
@@ -642,7 +642,7 @@ pub fn run_topology_optimization(
         optimized_static,
         mass_reduction_pct,
         history,
-        total_time_ms: t_start.elapsed().as_secs_f64() * 1e3,
+        total_time_ms: t_start.elapsed_ms(),
     })
 }
 

@@ -1,4 +1,4 @@
-use std::time::Instant;
+use crate::parallel::Timer;
 
 use crate::amg::AmgPreconditioner;
 use crate::element::{
@@ -856,7 +856,7 @@ pub fn solve_static(mesh: &VolumeMesh, problem: &StaticProblem) -> Result<Static
     let n_nodes = mesh.num_nodes();
     let n_dof = 3 * n_nodes;
 
-    let t_asm = Instant::now();
+    let t_asm = Timer::now();
     let (k_orig, total_volume) = assemble_structural_stiffness(
         mesh,
         &problem.material,
@@ -914,10 +914,10 @@ pub fn solve_static(mesh: &VolumeMesh, problem: &StaticProblem) -> Result<Static
     check_dofs.dedup();
     k_orig.check_constraint_sufficiency(3, &check_dofs)?;
 
-    let assembly_time_ms = t_asm.elapsed().as_secs_f64() * 1e3;
+    let assembly_time_ms = t_asm.elapsed_ms();
 
     // Solve linear system (or iterative active-set unilateral compression-only contact)
-    let t_solve = Instant::now();
+    let t_solve = Timer::now();
     let mut u = problem
         .initial_guess
         .clone()
@@ -1001,7 +1001,7 @@ pub fn solve_static(mesh: &VolumeMesh, problem: &StaticProblem) -> Result<Static
             }
         }
     }
-    let solve_time_ms = t_solve.elapsed().as_secs_f64() * 1e3;
+    let solve_time_ms = t_solve.elapsed_ms();
 
     let contact_active_nodes = active_contact.iter().filter(|&&a| a).count();
     let contact_detached_nodes = active_contact.len() - contact_active_nodes;

@@ -20,6 +20,7 @@ pub mod modal;
 pub mod nonlinear;
 pub mod parallel;
 pub mod plastic;
+pub mod random_vib;
 pub mod render;
 pub mod report_gfx;
 pub mod sparse;

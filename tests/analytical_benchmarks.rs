@@ -1839,3 +1839,137 @@ fn golden_newmark_transient_dynamics_daf_and_damped_period() {
     assert!(!html.contains("https://") && !html.contains("http://"));
     let _ = std::fs::remove_file(&tmp_html);
 }
+
+#[test]
+fn golden_random_vibration_miles_equation_and_steinberg_fatigue() {
+    use std::f64::consts::PI;
+    use voigt::mcp::handle_mcp_message;
+    use voigt::modal::PointMass;
+    use voigt::random_vib::{
+        PsdPoint, RandomVibProblem, STD_GRAVITY, solve_random_vibration,
+    };
+
+    // 1. SDOF-dominated tip-mass Al6061-T6 cantilever beam under flat white-noise base PSD
+    //    Beam: L=0.25m, h=0.015m, b=0.025m (m_beam ~ 0.253 kg) + 5.0 kg tip payload => Gamma_1*phi_tip ~ 1.00
+    let (l, h, b) = (0.25, 0.015, 0.025);
+    let mesh = VolumeMesh::structured_hex8_box(Vec3::ZERO, Vec3::new(l, h, b), 10, 2, 2);
+    let mat = lookup_material("Al6061_T6").unwrap();
+    let fixed = mesh.select_nodes(|_, p| p.x.abs() < 1e-9);
+    let tip_nodes = mesh.select_nodes(|_, p| (p.x - l).abs() < 1e-6);
+
+    let m_tip = 5.0; // kg
+    let per_node_mass = m_tip / tip_nodes.len() as f64;
+    let point_masses: Vec<PointMass> = tip_nodes
+        .iter()
+        .map(|&node| PointMass {
+            node,
+            mass_kg: per_node_mass,
+        })
+        .collect();
+
+    let s0_g2_hz = 0.04; // flat white-noise base PSD [g^2/Hz]
+    let zeta = 0.02_f64;
+    let q_factor = 0.5 / zeta; // Q = 25.0
+    let psd = vec![
+        PsdPoint {
+            freq_hz: 1.0,
+            g2_per_hz: s0_g2_hz,
+        },
+        PsdPoint {
+            freq_hz: 500.0,
+            g2_per_hz: s0_g2_hz,
+        },
+    ];
+
+    let mut prob = RandomVibProblem::new(mat.clone(), psd, zeta, 600.0);
+    prob.fix_nodes(&fixed);
+    prob.point_masses = point_masses;
+    prob.excitation_dir = Vec3::new(0.0, 1.0, 0.0);
+    prob.num_modes = 4;
+
+    let res = solve_random_vibration(&mesh, &prob).unwrap();
+    let f1 = res.modal_participation[0].freq_hz;
+    assert!(f1 > 5.0 && f1 < 100.0, "Unexpected f1={f1:.2} Hz");
+
+    // Exact Miles' Equation:
+    //   x_rms = (1 / (2*pi*f1)^2) * sqrt((pi/2) * f1 * Q * S_a(f1))
+    //   G_rms = sqrt((pi/2) * f1 * Q * S_0)
+    let sa_m2_s4_hz = s0_g2_hz * STD_GRAVITY * STD_GRAVITY;
+    let x_rms_miles = (1.0 / (2.0 * PI * f1).powi(2)) * ((PI * 0.5) * f1 * q_factor * sa_m2_s4_hz).sqrt();
+    let g_rms_miles = ((PI * 0.5) * f1 * q_factor * s0_g2_hz).sqrt();
+
+    let err_x = (res.max_disp_1sigma_m - x_rms_miles).abs() / x_rms_miles;
+    let err_g = (res.max_accel_1sigma_g - g_rms_miles).abs() / g_rms_miles;
+    let err_f0 = (res.steinberg.zero_crossing_hz - f1).abs() / f1;
+
+    println!(
+        "[Random Vib Miles] f1={f1:.2}Hz | x_rms={:.4}mm (Miles {:.4}mm, err={:.2}%) | G_rms={:.2}g (Miles {:.2}g, err={:.2}%) | f0={:.2}Hz (err={:.2}%) | 3s_VM={:.1}MPa | Steinberg D={:.4}",
+        res.max_disp_1sigma_m * 1e3,
+        x_rms_miles * 1e3,
+        err_x * 100.0,
+        res.max_accel_1sigma_g,
+        g_rms_miles,
+        err_g * 100.0,
+        res.steinberg.zero_crossing_hz,
+        err_f0 * 100.0,
+        res.max_vm_3sigma_pa * 1e-6,
+        res.steinberg.total_damage
+    );
+
+    assert!(
+        err_x < 0.02,
+        "Miles x_rms error {:.2}% >= 2.0%",
+        err_x * 100.0
+    );
+    assert!(
+        err_g < 0.02,
+        "Miles G_rms error {:.2}% >= 2.0%",
+        err_g * 100.0
+    );
+    assert!(
+        err_f0 < 0.02,
+        "Zero-crossing f0 error {:.2}% >= 2.0%",
+        err_f0 * 100.0
+    );
+    assert!((res.max_disp_3sigma_m - 3.0 * res.max_disp_1sigma_m).abs() < 1e-12);
+    assert!((res.max_vm_3sigma_pa - 3.0 * res.max_vm_1sigma_pa).abs() < 1e-6);
+
+    // Verify exact Steinberg 3-band summation & Basquin formula consistency
+    let d_sum = res.steinberg.damage_1sigma + res.steinberg.damage_2sigma + res.steinberg.damage_3sigma;
+    assert!((res.steinberg.total_damage - d_sum).abs() < 1e-12);
+    assert!(res.steinberg.total_damage > 0.0);
+
+    // 2. End-to-end NASA/MIL-STD-810 piecewise log-log PSD DSL + MCP + zero-CDN HTML5 Log-Log SVG + eval
+    let tmp_html = std::env::temp_dir().join("voigt_v36_random_psd.html");
+    let tmp_html_str = tmp_html.to_string_lossy().replace('\\', "\\\\");
+    let dsl_psd = r#"model "avionics_bracket_psd" {
+  geometry: box(160mm, 12mm, 30mm)
+  mesh: hex8(size=12mm)
+  material: Al6061_T6
+  fix(face="left")
+  point_mass(face="right", mass=0.25kg)
+  solve: random_vibration(damping=0.02, duration=600s, psd=[(20Hz, 0.01), (80Hz, 0.04), (350Hz, 0.04), (2000Hz, 0.007)])
+}"#;
+    let escaped = dsl_psd
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n");
+    let req_solve = format!(
+        r#"{{"jsonrpc":"2.0","id":36,"method":"tools/call","params":{{"name":"voigt_solve","arguments":{{"dsl":"{escaped}","out_html":"{tmp_html_str}"}}}}}}"#
+    );
+    let resp_solve = handle_mcp_message(&req_solve).unwrap().to_json_string();
+    assert!(resp_solve.contains("random_vibration_psd"));
+    assert!(resp_solve.contains("steinberg_fatigue"));
+    assert!(resp_solve.contains("response_psd"));
+
+    let html = std::fs::read_to_string(&tmp_html).unwrap();
+    assert!(html.contains("Log-Log Response PSD") && html.contains("<polyline"));
+    assert!(!html.contains("https://") && !html.contains("http://"));
+    let _ = std::fs::remove_file(&tmp_html);
+
+    let req_eval = format!(
+        r#"{{"jsonrpc":"2.0","id":37,"method":"tools/call","params":{{"name":"voigt_eval","arguments":{{"dsl":"{escaped}"}}}}}}"#
+    );
+    let resp_eval = handle_mcp_message(&req_eval).unwrap().to_json_string();
+    assert!(resp_eval.contains("random_vibration_psd"));
+}

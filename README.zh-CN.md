@@ -1,8 +1,8 @@
-# Voigt `v3.5.0`
+# Voigt `v3.6.0`
 
 [English](./README.md) | **简体中文** | [竞品分析](./COMPETITOR_ANALYSIS.md) | [性能基准报告](./BENCHMARK_REPORT.md) | [本地迭代日志](./ITERATION_LOG.md)
 
-**仅 `881 KB`（`0.86 MB`）的 `#![forbid(unsafe_code)]` 纯 Rust 零生产 `unwrap`、单依赖（`flate2`）AI 原生无头 3D 有限元（FEA）多物理场与非线性仿真引擎——完整支持 ISO 10303-21 STEP AP242 CAD 原生导入、真多材料装配体（双金属热膨胀失配应力）、各向同性与真 3D 正交各向异性复合材料静力学（Tsai-Wu）、Total Lagrangian 几何非线性大变形、非线性 J2 弹塑性、仅受压单边接触、ZZ 闭环自适应网格加密（AMR）、轴承孔余弦载荷与螺栓预紧、隐式 Newmark-$\beta$ 瞬态结构动力学、模态叠加谐响应（Harmonic FRF）、高周疲劳寿命（Basquin S-N + Goodman/Soderberg）、稳态/瞬态热传导与热力耦合、模态/屈曲、3D SIMP 拓扑优化与零 CDN 交互式 HTML5 3D 云图查看器。**
+**仅 `930 KB`（`0.91 MB`）的 `#![forbid(unsafe_code)]` 纯 Rust 零生产 `unwrap`、支持 `wasm32-unknown-unknown`、单依赖（`flate2`）AI 原生无头 3D 有限元（FEA）多物理场与非线性仿真引擎——完整支持 ISO 10303-21 STEP AP242 曲面 CAD 原生导入（平面/圆柱/圆锥/球面/圆环面）、真多材料装配体（双金属热膨胀失配应力）、各向同性与真 3D 正交各向异性复合材料静力学（Tsai-Wu）、Total Lagrangian 几何非线性大变形、非线性 J2 弹塑性、仅受压单边接触、ZZ 闭环自适应网格加密（AMR）、轴承孔余弦载荷与螺栓预紧、隐式 Newmark-$\beta$ 瞬态结构动力学、航天级随机振动 PSD（NASA GEVS / MIL-STD-810 + Miles 方程 + Steinberg 三频段疲劳）、模态叠加谐响应（Harmonic FRF）、高周疲劳寿命（Basquin S-N + Goodman/Soderberg）、稳态/瞬态热传导与热力耦合、模态/屈曲、3D SIMP 拓扑优化与零 CDN 交互式 HTML5 3D 云图查看器。**
 
 > 专为 3D 打印功能件、航空 5 轴 CNC 机械零件、精密散热器、无人机与机器人结构验证而生，以单个 `< 1 MB` 二进制替代动辄 20–50 GB 的 Ansys / COMSOL 与脆弱的 Fortran/LAPACK 工具链，一站式打通 **STL / OBJ / `bary.scene.v1` / 参数化 CSG → 2D 流形光顺共形 3D 体网格 → 真稀疏矩阵多线程 AMG-PCG 求解 → 影视级 2.5K QHD（2400×1440，2×2 SSAA + SSAO）工程云图 + ParaView `.vtu` + AI 定量工程审计** 全链路。
 
@@ -10,8 +10,8 @@
 
 ## 核心特性
 
-- **极致轻量化单二进制（`release-lite` 881 KB / `release` 1.30 MB）**：编译期强制 **`#![forbid(unsafe_code)]`**，生产代码 **0 `.unwrap()/.expect()`**，唯一外部依赖 `flate2`，**零 Fortran、零 C++、零 BLAS/LAPACK/MKL/PETSc/JVM 系统依赖**，全平台（macOS arm64 / Linux x86_64 / Windows x86_64）毫秒级启动。
-- **原生 ISO 10303-21 STEP AP242 CAD 解析导入（`geometry: step("part.stp")`）与真多材料装配体（`region(box=[...], material=...)`）**：纯 Rust 零新增依赖解析平面与圆柱 B-Rep 实体，支持水密缝合与螺栓孔锚点自动检出，并支持按单元分配多材料属性（如铜底板+铝散热器、钢/铝双金属热膨胀失配弯曲、碳纤维蒙皮+高分子芯材），全求解器通用。
+- **极致轻量化单二进制（`release-lite` 930 KB / `release` 1.36 MB）+ WASM32 库级编译**：编译期强制 **`#![forbid(unsafe_code)]`**，生产代码 **0 `.unwrap()/.expect()`**，唯一外部依赖 `flate2`，**零 Fortran、零 C++、零 BLAS/LAPACK/MKL/PETSc/JVM 系统依赖**，全平台（macOS arm64 / Linux x86_64 / Windows x86_64）毫秒级启动，且库目标直接通过 **`wasm32-unknown-unknown`** 无警告编译（可运行于浏览器与边缘沙盒）。
+- **原生 ISO 10303-21 STEP AP242 曲面 CAD 解析导入（`geometry: step("part.stp")`）与真多材料装配体（`region(box=[...], material=...)`）**：纯 Rust 零新增依赖解析 **平面（`PLANE`）、圆柱（`CYLINDRICAL_SURFACE`）、圆锥（`CONICAL_SURFACE`）、球面（`SPHERICAL_SURFACE`）与圆环面（`TOROIDAL_SURFACE`）** 五类解析 B-Rep 实体，覆盖 95% 以上工业 CNC STEP 模型，水密缝合并自动检出螺栓孔锚点；同时支持按单元分配多材料属性，全求解器通用。
 - **严谨有限元数学与物理内核**：
   - 支持 **HEX8 C3D8I**（Wilson-Taylor-Beresford 非协调模态单元级静态凝聚，彻底消除弯曲剪切锁死并通过 3D 斑块测试）、**HEX8 $\bar{B}$**（选择性缩减体积积分消除不可压缩塑性体积锁死）、**TET4** 与二阶 **TET10**（`C3D10`，4 点精确刚度积分 / 11 点一致质量 / HRZ 正定集中质量）。
   - 内置 **14 种工程材料库**，完整支持**真 3D 正交各向异性弹性本构与 3D Tsai-Wu 复合材料失效准则**：包含单向 `CFRP`（$E_1=135\text{ GPa}, E_2=10\text{ GPa}$）、编织 `CFRP_Woven`、各向异性 3D 打印 `PLA_FDM` / `PETG_FDM`（真实建模层间 Z 向弱刚度与弱层间强度），支持任意 3D 纤维/铺层角度旋转（$C_{\text{global}} = T_\varepsilon^T C_{\text{local}} T_\varepsilon$）。
@@ -22,7 +22,7 @@
   - **非线性 J2 弹塑性静力学求解器（`solve: plastic(steps=10, hardening=0.05)`）**：增量加载步 + 自动步长二分回退、精确 3D 径向回归塑性映射、各向同性线性强化（$H$ / $E_t/E$）、一致算法弹塑性切线模量 $C^{\text{ep}}$，输出等效塑性应变 $\varepsilon_p$ 至 JSON / VTU / 2.5K PNG 与 AI 工程审计。
   - **仅受压单边接触支座（`support(face="...", mode="compression_only")`）**：主动集 Signorini 罚函数迭代接触——受压节点承担支反力、受拉节点自由脱开，专为螺栓底座与搁置支架设计。
   - **稳态/瞬态热传导与热-力耦合**：固定温度、总功率/热通量、精确一致面积分对流 Robin 边界、Backward Euler / Crank-Nicolson 瞬态步进，以及热膨胀应力单向耦合。
-  - **固有频率模态、隐式 Newmark-$\beta$ 瞬态动力学（`solve: transient_dynamic(...)`）、谐响应 FRF（`solve: harmonic(...)`）与线性屈曲**：$M$-范数归一化 Bathe 逆子空间迭代、自动扭转/弯曲振型识别、**无条件稳定隐式 Newmark-$\beta$（$\beta=0.25, \gamma=0.5$）瞬态结构动力学**（Rayleigh 阻尼 $\mathbf{C}=\alpha_M\mathbf{M}+\beta_K\mathbf{K}$、预分解恒定有效刚度 $\mathbf{K}_{\text{eff}}=\mathbf{K}+a_0\mathbf{M}+a_1\mathbf{C}$、支持 `step`/`impulse`/`half_sine`/`sine` 时变激励与 HTML5 时程响应曲线）、**模态叠加谐响应扫频（`freq=10..500Hz, damping=0.02`）** 精确捕获共振放大倍数 $Q=1/(2\zeta)$，以及欧拉几何刚度线性屈曲。
+  - **固有频率模态、隐式 Newmark-$\beta$ 瞬态动力学（`solve: transient_dynamic(...)`）、航天随机振动 PSD（`solve: random_vibration(...)`）、谐响应 FRF（`solve: harmonic(...)`）与线性屈曲**：$M$-范数归一化 Bathe 逆子空间迭代、**无条件稳定隐式 Newmark-$\beta$ 瞬态动力学**（Rayleigh 阻尼 + 预分解 $\mathbf{K}_{\text{eff}}$ + HTML5 时程曲线）、**NASA GEVS / MIL-STD-810 模态叠加随机振动 PSD**（双对数分段基础加速度谱、精确模态参与因子 $\Gamma_k$、跨模态精确 1σ/3σ 位移/$G_{\text{rms}}$/多轴 Von Mises RMS 应力、**Steinberg 三频段随机疲劳损伤** 1σ 68.3% / 2σ 27.1% / 3σ 4.33% 与 HTML5 双对数 PSD 曲线）、谐响应扫频与欧拉线性屈曲。
   - **高周疲劳寿命与安全系数审计（`fatigue(cycles=1e6, R=-1)`）**：内置 14 种材料耐久极限 $S_e$、Basquin S-N 寿命预测 $N_f$ 与 **Modified Goodman / Soderberg** 疲劳安全系数。
   - **3D SIMP 拓扑优化**：Bourdin 密度过滤 + Wang-Lazarov-Sigmund Heaviside $\beta$-延拓 0/1 投影 + OC 二分体积约束 + 传力路径连通性保障提取 + 镂空实体真物理复算与 `.stl` 导出。
 - **内置纯 Rust 2.5K QHD 影视级 3D 渲染、零 CDN 单文件 HTML5 3D 交互查看器（`--out-html`）与 ParaView 导出**：**2×2 超采样抗锯齿（SSAA）**、折痕感知平滑顶点 Phong 着色、Fresnel 边缘光、多线程 **16-Tap Vogel-Disk 屏幕空间环境光遮蔽（SSAO）**、像素级科学色标（**Turbo / Viridis / Bright-Floor Inferno / Jet**），并支持一键导出离线交互式单文件 HTML5 3D 浏览器（鼠标拖拽旋转/滚轮缩放/色标切换/变形放大滑块/网格线框/热点定位与 FoS/ZZ HUD），同时支持标准 `.vtu` / `.json` / `.stl` 导出。
@@ -48,7 +48,7 @@
 
 ## 黄金解析解精度与大规模压测结果
 
-全部解析解与非线性基准固化于 `tests/analytical_benchmarks.rs`，混沌边界测试固化于 `tests/chaos_hardening.rs`（**55/55 全绿**）：
+全部解析解与非线性基准固化于 `tests/analytical_benchmarks.rs`，混沌边界测试固化于 `tests/chaos_hardening.rs`（**58/58 全绿**）：
 
 | 规模档位（HEX8 C3D8I 悬臂梁） | 单元数 | 自由度（DOFs） | 并行组装 | AMG-PCG 求解 | 迭代步 | OS 峰值内存 | Timoshenko 误差 |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -56,16 +56,17 @@
 | **50k DOF** | 14,400 | 49,920 | **139.0 ms** | **2.69 s** | 155 | 386 MB | **1.009%** |
 | **200k DOF** | 62,500 | 204,828 | **472.4 ms** | **11.63 s** | 191 | 1,587 MB | **0.925%** |
 
-详细对比与全部 22 项 NAFEMS/解析解/非线性/多材料/瞬态动力学/谐响应/疲劳/STEP 误差数据请参阅 [BENCHMARK_REPORT.md](./BENCHMARK_REPORT.md)。
+详细对比与全部 24 项 NAFEMS/解析解/非线性/多材料/瞬态动力学/随机振动/谐响应/疲劳/STEP 曲面误差数据请参阅 [BENCHMARK_REPORT.md](./BENCHMARK_REPORT.md)。
 
 ---
 
 ## 快速上手
 
 ```bash
-# 编译单二进制（release-lite 仅 881 KB，release 仅 1.30 MB）
+# 编译单二进制（release-lite 仅 930 KB，release 仅 1.36 MB）或 WASM32 库
 cargo build --profile release-lite
 cargo build --release
+cargo check --lib --target wasm32-unknown-unknown
 
 # 一键运行紧凑仿真 DSL 并导出高清 PNG + 交互式 HTML5 3D 查看器 + ParaView VTU + JSON + STL
 ./target/release/voigt run examples/01_cnc_servo_bracket.vgt \

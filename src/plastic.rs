@@ -1,4 +1,4 @@
-use std::time::Instant;
+use crate::parallel::Timer;
 
 use crate::element::{
     HEX8_CORNERS, compute_zz_error_estimator, eval_strain, hex8_shape, jacobian_from_dn,
@@ -664,8 +664,8 @@ pub fn solve_plastic(mesh: &VolumeMesh, problem: &PlasticProblem) -> Result<Plas
         return Err(VoigtError::Mesh("Cannot run plastic solve on empty mesh".into()));
     }
 
-    let t_total = Instant::now();
-    let t_asm = Instant::now();
+    let t_total = Timer::now();
+    let t_asm = Timer::now();
     let (kin, total_gp, total_volume) = precompute_kinematics(mesh, problem.config.use_b_bar)?;
     let (node_nbrs, row_ptr, col_idx) = build_nodal_csr_pattern(mesh);
     let (f_ext, _nodal_dt) = assemble_structural_rhs(mesh, &problem.material, &problem.loads, None)?;
@@ -713,10 +713,10 @@ pub fn solve_plastic(mesh: &VolumeMesh, problem: &PlasticProblem) -> Result<Plas
         );
         k0.check_constraint_sufficiency(3, &fixed_dofs)?;
     }
-    let assembly_time_ms = t_asm.elapsed().as_secs_f64() * 1e3;
+    let assembly_time_ms = t_asm.elapsed_ms();
 
     // Incremental load stepping with automatic 1-level sub-stepping bisection on difficult steps
-    let t_solve = Instant::now();
+    let t_solve = Timer::now();
     let n_steps = problem.config.num_steps.max(1);
     let mut load_steps = Vec::with_capacity(n_steps);
     let mut total_nr_iterations = 0usize;
@@ -908,7 +908,7 @@ pub fn solve_plastic(mesh: &VolumeMesh, problem: &PlasticProblem) -> Result<Plas
         });
         target_idx += 1;
     }
-    let solve_time_ms = t_solve.elapsed().as_secs_f64() * 1e3;
+    let solve_time_ms = t_solve.elapsed_ms();
 
     // Post-process displacements, stresses, equivalent plastic strain, reactions, and ZZ error
     let mut displacements = Vec::with_capacity(n_nodes);
@@ -1114,7 +1114,7 @@ pub fn solve_plastic(mesh: &VolumeMesh, problem: &PlasticProblem) -> Result<Plas
         tangent_modulus_ratio,
         load_steps,
         total_nr_iterations,
-        total_time_ms: t_total.elapsed().as_secs_f64() * 1e3,
+        total_time_ms: t_total.elapsed_ms(),
     })
 }
 

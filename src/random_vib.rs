@@ -1,0 +1,769 @@
+use std::f64::consts::{PI, TAU};
+
+use crate::element::element_stress_recovery;
+use crate::error::{Result, VoigtError};
+use crate::harmonic::material_endurance_limit_pa;
+use crate::material::Material;
+use crate::math::{StressTensor, Vec3};
+use crate::mesh::VolumeMesh;
+use crate::modal::{ModalProblem, PointMass, assemble_structural_mass, solve_modal};
+use crate::parallel::Timer;
+use crate::structural::NodeConstraint;
+
+/// Standard gravity [m/s^2] for converting PSD from g^2/Hz to (m/s^2)^2/Hz.
+pub const STD_GRAVITY: f64 = 9.80665;
+
+/// Single breakpoint `(freq_hz, g^2/Hz)` on a log-log piecewise base-acceleration PSD specification.
+#[derive(Debug, Clone, Copy)]
+pub struct PsdPoint {
+    pub freq_hz: f64,
+    pub g2_per_hz: f64,
+}
+
+/// NASA GEVS (GSFC-STD-7000) general environmental qualification random vibration PSD (14.1 Grms).
+pub fn nasa_gevs_psd() -> Vec<PsdPoint> {
+    vec![
+        PsdPoint {
+            freq_hz: 20.0,
+            g2_per_hz: 0.026,
+        },
+        PsdPoint {
+            freq_hz: 50.0,
+            g2_per_hz: 0.16,
+        },
+        PsdPoint {
+            freq_hz: 800.0,
+            g2_per_hz: 0.16,
+        },
+        PsdPoint {
+            freq_hz: 2000.0,
+            g2_per_hz: 0.026,
+        },
+    ]
+}
+
+/// Specification for Modal-Superposition Base-Excitation Random Vibration PSD analysis
+/// (NASA GEVS / MIL-STD-810 + Steinberg 3-Band Fatigue).
+#[derive(Debug, Clone)]
+pub struct RandomVibProblem {
+    pub material: Material,
+    pub constraints: Vec<NodeConstraint>,
+    pub point_masses: Vec<PointMass>,
+    /// Log-log piecewise base-acceleration PSD breakpoints `(freq_hz, g^2/Hz)`.
+    pub psd_curve: Vec<PsdPoint>,
+    /// Base excitation direction (automatically normalized; default +Y `[0, 1, 0]`).
+    pub excitation_dir: Vec3,
+    /// Uniform modal viscous damping ratio zeta (e.g. 0.02 => Q = 25).
+    pub damping_ratio: f64,
+    /// Exposure duration [s] for Steinberg 3-band random vibration fatigue damage (e.g. 600 s).
+    pub duration_s: f64,
+    /// Number of lowest natural modes retained in modal superposition (default 8).
+    pub num_modes: usize,
+    pub incompatible_modes: bool,
+}
+
+impl RandomVibProblem {
+    pub fn new(material: Material, psd_curve: Vec<PsdPoint>, damping_ratio: f64, duration_s: f64) -> Self {
+        Self {
+            material,
+            constraints: Vec::new(),
+            point_masses: Vec::new(),
+            psd_curve,
+            excitation_dir: Vec3::new(0.0, 1.0, 0.0),
+            damping_ratio: damping_ratio.clamp(1e-4, 0.99),
+            duration_s: duration_s.max(1.0),
+            num_modes: 8,
+            incompatible_modes: true,
+        }
+    }
+
+    pub fn fix_nodes(&mut self, nodes: &[usize]) {
+        for &n in nodes {
+            self.constraints.push(NodeConstraint::fixed_all(n));
+        }
+    }
+}
+
+/// Modal participation summary along the base-excitation direction.
+#[derive(Debug, Clone)]
+pub struct ModalParticipation {
+    pub mode_number: usize,
+    pub freq_hz: f64,
+    /// M-orthonormal modal participation factor Gamma_r = phi_r^T * M * r [sqrt(kg)].
+    pub gamma: f64,
+    /// Effective modal mass Gamma_r^2 [kg].
+    pub effective_mass_kg: f64,
+    /// Fraction of total structural mass participated by this mode.
+    pub mass_fraction: f64,
+}
+
+/// Single frequency point on the computed response Power Spectral Density (PSD) curves.
+#[derive(Debug, Clone)]
+pub struct PsdSweepPoint {
+    pub freq_hz: f64,
+    /// Input base acceleration PSD [g^2/Hz].
+    pub input_accel_g2_hz: f64,
+    /// Relative displacement PSD at the peak-displacement node [m^2/Hz].
+    pub resp_disp_m2_hz: f64,
+    /// Absolute acceleration PSD at the peak-acceleration node [g^2/Hz].
+    pub resp_accel_g2_hz: f64,
+    /// Multiaxial Von Mises stress PSD at the peak-stress node [MPa^2/Hz].
+    pub resp_vm_mpa2_hz: f64,
+}
+
+/// Steinberg 3-Band Random Vibration Fatigue Damage evaluation (1σ 68.3%, 2σ 27.1%, 3σ 4.33%).
+#[derive(Debug, Clone)]
+pub struct SteinbergFatigue {
+    pub duration_s: f64,
+    /// Zero-crossing / apparent frequency f_0 = (1 / 2pi) * sqrt(m_2 / m_0) [Hz].
+    pub zero_crossing_hz: f64,
+    /// Total positive zero-crossing cycles N_total = f_0 * T.
+    pub total_cycles: f64,
+    pub damage_1sigma: f64,
+    pub damage_2sigma: f64,
+    pub damage_3sigma: f64,
+    /// Cumulative Miner's damage D = D_1 + D_2 + D_3 (passes when D < 1.0).
+    pub total_damage: f64,
+    pub passes: bool,
+    /// Yield safety factor against 3-sigma peak Von Mises stress: Sy / (3 * sigma_vm_1sigma).
+    pub fos_3sigma: f64,
+    pub endurance_limit_mpa: f64,
+}
+
+/// Complete output of a Modal-Superposition Random Vibration PSD solve.
+#[derive(Debug, Clone)]
+pub struct RandomVibResult {
+    /// Input base acceleration overall Grms = sqrt(integral S_a(f) df).
+    pub input_grms: f64,
+    pub max_disp_1sigma_m: f64,
+    pub max_disp_3sigma_m: f64,
+    pub peak_disp_node: usize,
+    pub max_accel_1sigma_g: f64,
+    pub max_accel_3sigma_g: f64,
+    pub peak_accel_node: usize,
+    pub max_vm_1sigma_pa: f64,
+    pub max_vm_3sigma_pa: f64,
+    pub peak_vm_node: usize,
+    pub peak_vm_pos: Vec3,
+    pub nodal_disp_1sigma_m: Vec<f64>,
+    /// Signed 3-sigma displacement envelope vector field for 3D visualization & VTU/HTML5 export.
+    pub nodal_disp_3sigma_vec: Vec<Vec3>,
+    pub nodal_accel_1sigma_g: Vec<f64>,
+    pub nodal_vm_1sigma_pa: Vec<f64>,
+    pub nodal_vm_3sigma_pa: Vec<f64>,
+    pub modal_participation: Vec<ModalParticipation>,
+    pub response_psd: Vec<PsdSweepPoint>,
+    pub steinberg: SteinbergFatigue,
+    pub damping_ratio: f64,
+    pub excitation_dir: Vec3,
+    pub total_mass_kg: f64,
+    pub solve_time_ms: f64,
+}
+
+/// Evaluate log-log piecewise PSD curve [g^2/Hz] at frequency `f_hz` (0 outside curve bounds).
+pub fn eval_psd_log_log(sorted_curve: &[PsdPoint], f_hz: f64) -> f64 {
+    if sorted_curve.is_empty() {
+        return 0.0;
+    }
+    if sorted_curve.len() == 1 {
+        return if (f_hz - sorted_curve[0].freq_hz).abs() < 1e-9 {
+            sorted_curve[0].g2_per_hz.max(0.0)
+        } else {
+            0.0
+        };
+    }
+    let f0 = sorted_curve[0].freq_hz;
+    let f1 = sorted_curve[sorted_curve.len() - 1].freq_hz;
+    if f_hz < f0 - 1e-12 || f_hz > f1 + 1e-12 {
+        return 0.0;
+    }
+    if f_hz <= f0 {
+        return sorted_curve[0].g2_per_hz.max(0.0);
+    }
+    if f_hz >= f1 {
+        return sorted_curve[sorted_curve.len() - 1].g2_per_hz.max(0.0);
+    }
+    // Binary search for segment [a, b]
+    let pos = sorted_curve.partition_point(|p| p.freq_hz < f_hz);
+    let idx = pos.saturating_sub(1).min(sorted_curve.len() - 2);
+    let a = sorted_curve[idx];
+    let b = sorted_curve[idx + 1];
+    if (b.freq_hz - a.freq_hz).abs() < 1e-12 {
+        return a.g2_per_hz.max(0.0);
+    }
+    if a.freq_hz > 0.0 && b.freq_hz > a.freq_hz && a.g2_per_hz > 0.0 && b.g2_per_hz > 0.0 {
+        let slope = (b.g2_per_hz / a.g2_per_hz).ln() / (b.freq_hz / a.freq_hz).ln();
+        a.g2_per_hz * (f_hz / a.freq_hz).powf(slope)
+    } else {
+        let t = (f_hz - a.freq_hz) / (b.freq_hz - a.freq_hz);
+        (a.g2_per_hz + t * (b.g2_per_hz - a.g2_per_hz)).max(0.0)
+    }
+}
+
+/// Von Mises bilinear form `a^T A b` for 6-component Voigt stresses `[sxx, syy, szz, txy, tyz, tzx]`.
+#[inline]
+fn von_mises_bilinear(a: &[f64; 6], b: &[f64; 6]) -> f64 {
+    a[0] * b[0]
+        + a[1] * b[1]
+        + a[2] * b[2]
+        - 0.5 * (a[0] * b[1] + a[1] * b[0])
+        - 0.5 * (a[1] * b[2] + a[2] * b[1])
+        - 0.5 * (a[2] * b[0] + a[0] * b[2])
+        + 3.0 * (a[3] * b[3] + a[4] * b[4] + a[5] * b[5])
+}
+
+/// Compute Steinberg 3-Band Random Vibration Fatigue Damage from 1-sigma Von Mises stress [Pa],
+/// apparent zero-crossing frequency `f0_hz`, exposure `duration_s`, and material properties.
+pub fn evaluate_steinberg_fatigue(
+    mat: &Material,
+    sigma_vm_1sigma_pa: f64,
+    zero_crossing_hz: f64,
+    duration_s: f64,
+) -> SteinbergFatigue {
+    let sut = mat.ultimate_strength.max(mat.yield_strength).max(1.0);
+    let sy = mat.yield_strength.max(1.0);
+    let se = material_endurance_limit_pa(mat).max(1.0);
+
+    // Basquin S-N law: S(N) = A * N^b anchored at (10^3, 0.90*Sut) and (10^6, Se)
+    let s1000 = (0.90 * sut).max(se * 1.01);
+    let b = -(1.0 / 3.0) * (s1000 / se).log10();
+    let a = (s1000 * s1000) / se;
+
+    let n_total = (zero_crossing_hz.max(0.0) * duration_s.max(0.0)).max(0.0);
+    let band_damage = |frac: f64, sigma_pa: f64| -> f64 {
+        let n_band = frac * n_total;
+        if n_band <= 0.0 || sigma_pa <= 1.0 {
+            return 0.0;
+        }
+        let n_allow = if sigma_pa >= sut {
+            1.0
+        } else {
+            (sigma_pa / a).powf(1.0 / b).max(1.0)
+        };
+        n_band / n_allow
+    };
+
+    let s1 = sigma_vm_1sigma_pa.max(0.0);
+    let d1 = band_damage(0.683, s1);
+    let d2 = band_damage(0.271, 2.0 * s1);
+    let d3 = band_damage(0.0433, 3.0 * s1);
+    let total_damage = d1 + d2 + d3;
+
+    let sigma_3 = 3.0 * s1;
+    let fos_3sigma = if sigma_3 > 1e-6 {
+        (sy / sigma_3).min(999.0)
+    } else {
+        999.0
+    };
+
+    SteinbergFatigue {
+        duration_s,
+        zero_crossing_hz,
+        total_cycles: n_total,
+        damage_1sigma: d1,
+        damage_2sigma: d2,
+        damage_3sigma: d3,
+        total_damage,
+        passes: total_damage < 1.0 && fos_3sigma >= 1.0,
+        fos_3sigma,
+        endurance_limit_mpa: se * 1e-6,
+    }
+}
+
+/// Solve 3D Modal-Superposition Random Vibration Power Spectral Density (PSD) analysis
+/// with exact cross-modal correlation, nodal 1σ/3σ displacement, acceleration (Grms),
+/// Preumont/Segalman-Fulcher multiaxial Von Mises stress RMS, and Steinberg 3-band fatigue.
+pub fn solve_random_vibration(
+    mesh: &VolumeMesh,
+    problem: &RandomVibProblem,
+) -> Result<RandomVibResult> {
+    if !(problem.damping_ratio.is_finite() && problem.damping_ratio > 0.0) {
+        return Err(VoigtError::InvalidInput(
+            "Random vibration damping ratio must be positive finite".into(),
+        ));
+    }
+    if problem.psd_curve.len() < 2 {
+        return Err(VoigtError::InvalidInput(
+            "Random vibration PSD curve requires at least 2 (freq_hz, g^2/Hz) breakpoints".into(),
+        ));
+    }
+    let dir = problem.excitation_dir.normalized();
+    if dir.norm() < 0.5 {
+        return Err(VoigtError::InvalidInput(
+            "Random vibration excitation direction must be non-zero".into(),
+        ));
+    }
+
+    let mut curve = problem.psd_curve.clone();
+    curve.sort_by(|a, b| a.freq_hz.total_cmp(&b.freq_hz));
+    let f_min = curve[0].freq_hz;
+    let f_max = curve[curve.len() - 1].freq_hz;
+    if !(f_min > 0.0 && f_max > f_min && f_min.is_finite() && f_max.is_finite()) {
+        return Err(VoigtError::InvalidInput(
+            "Random vibration PSD frequencies must be positive finite and strictly spanning f_min < f_max".into(),
+        ));
+    }
+    for p in &curve {
+        if !(p.g2_per_hz.is_finite() && p.g2_per_hz >= 0.0) {
+            return Err(VoigtError::InvalidInput(
+                "Random vibration PSD amplitudes must be non-negative finite".into(),
+            ));
+        }
+    }
+
+    let t0 = Timer::now();
+    let n_nodes = mesh.num_nodes();
+    let n_dof = 3 * n_nodes;
+
+    // 1. Solve natural modes & assemble consistent mass matrix for exact modal participation Gamma_r
+    let mut modal_prob = ModalProblem::new(problem.material.clone(), problem.num_modes.max(1));
+    modal_prob.constraints = problem.constraints.clone();
+    modal_prob.point_masses = problem.point_masses.clone();
+    modal_prob.incompatible_modes = problem.incompatible_modes;
+
+    let modal = solve_modal(mesh, &modal_prob)?;
+    let (m_full, total_mass_kg) =
+        assemble_structural_mass(mesh, &problem.material, true, &problem.point_masses)?;
+
+    // Build rigid-body unit influence vector r along excitation direction
+    let mut r_vec = vec![0.0; n_dof];
+    for i in 0..n_nodes {
+        r_vec[3 * i] = dir.x;
+        r_vec[3 * i + 1] = dir.y;
+        r_vec[3 * i + 2] = dir.z;
+    }
+    let mut mr = vec![0.0; n_dof];
+    m_full.spmv(&r_vec, &mut mr);
+
+    let m_count = modal.modes.len();
+    let mut omega_r = vec![0.0; m_count];
+    let mut gamma_r = vec![0.0; m_count];
+    let mut phi_modes: Vec<Vec<Vec3>> = Vec::with_capacity(m_count);
+    let mut modal_participation = Vec::with_capacity(m_count);
+
+    for (r, mode) in modal.modes.iter().enumerate() {
+        omega_r[r] = mode.omega_rad_s;
+        let sc = mode.m_norm_scale;
+        let mut phi = Vec::with_capacity(n_nodes);
+        let mut g_dot = 0.0;
+        for (ni, &d) in mode.displacements.iter().enumerate() {
+            let p = d * sc;
+            g_dot += p.x * mr[3 * ni] + p.y * mr[3 * ni + 1] + p.z * mr[3 * ni + 2];
+            phi.push(p);
+        }
+        gamma_r[r] = g_dot;
+        phi_modes.push(phi);
+        let m_eff = g_dot * g_dot;
+        modal_participation.push(ModalParticipation {
+            mode_number: mode.mode_index,
+            freq_hz: mode.frequency_hz,
+            gamma: g_dot,
+            effective_mass_kg: m_eff,
+            mass_fraction: if total_mass_kg > 1e-15 {
+                m_eff / total_mass_kg
+            } else {
+                0.0
+            },
+        });
+    }
+
+    // 2. Recover exact 6-component Voigt modal stress fields psi_r(node) for each M-orthonormal mode
+    let multi = mesh.is_multi_material();
+    let d_table: Vec<[[f64; 6]; 6]> = if multi {
+        mesh.materials
+            .iter()
+            .map(Material::elasticity_matrix_voigt)
+            .collect()
+    } else {
+        vec![problem.material.elasticity_matrix_voigt()]
+    };
+
+    let mut modal_stresses: Vec<Vec<[f64; 6]>> = Vec::with_capacity(m_count);
+    for phi in &phi_modes {
+        let mut u_flat = vec![0.0; n_dof];
+        for (ni, &p) in phi.iter().enumerate() {
+            u_flat[3 * ni] = p.x;
+            u_flat[3 * ni + 1] = p.y;
+            u_flat[3 * ni + 2] = p.z;
+        }
+        let mut acc = vec![[0.0; 6]; n_nodes];
+        let mut wt = vec![0.0; n_nodes];
+        for (ei, elem) in mesh.elements.iter().enumerate() {
+            let mat_e = mesh.material_for_element(ei, &problem.material);
+            let d_e = if multi {
+                &d_table[mesh.material_index_for_element(ei)]
+            } else {
+                &d_table[0]
+            };
+            let (_c, node_s, vol) = element_stress_recovery(
+                elem,
+                &mesh.nodes,
+                mat_e,
+                d_e,
+                &u_flat,
+                None,
+                problem.incompatible_modes,
+            )?;
+            let w = vol.max(1e-24);
+            for (&ni, ns) in elem.nodes().iter().zip(node_s.iter()) {
+                for (a, &sv) in acc[ni].iter_mut().zip(ns.voigt.iter()) {
+                    *a += sv * w;
+                }
+                wt[ni] += w;
+            }
+        }
+        let mut nodal_s = Vec::with_capacity(n_nodes);
+        for i in 0..n_nodes {
+            let inv = if wt[i] > 1e-30 { 1.0 / wt[i] } else { 0.0 };
+            nodal_s.push(acc[i].map(|v| v * inv));
+        }
+        modal_stresses.push(nodal_s);
+    }
+
+    // 3. Build adaptive Lorentzian-clustered + log-spaced frequency integration grid
+    let zeta = problem.damping_ratio;
+    let mut freqs = Vec::with_capacity(220 + m_count * 64 + curve.len());
+    for p in &curve {
+        freqs.push(p.freq_hz);
+    }
+    let n_log = 180usize;
+    let ln0 = f_min.ln();
+    let ln1 = f_max.ln();
+    for i in 0..=n_log {
+        let t = i as f64 / n_log as f64;
+        freqs.push((ln0 + t * (ln1 - ln0)).exp());
+    }
+    // Lorentzian tangent-clustered sampling around every modal peak in [f_min, f_max]
+    // df/dtheta = zeta * fr * sec^2(theta) cancels the resonant Lorentzian peak exactly!
+    let n_peak = 60usize;
+    let th_lim = 0.5 * PI - 0.04;
+    for mp in &modal_participation {
+        let fr = mp.freq_hz;
+        if fr > 0.0 {
+            let bw = (zeta * fr).max(1e-3);
+            for k in 0..=n_peak {
+                let th = -th_lim + 2.0 * th_lim * (k as f64 / n_peak as f64);
+                let f = fr + bw * th.tan();
+                if f >= f_min && f <= f_max {
+                    freqs.push(f);
+                }
+            }
+        }
+    }
+    freqs.sort_by(|a, b| a.total_cmp(b));
+    freqs.dedup_by(|a, b| (*a - *b).abs() <= (a.abs() * 1e-9).max(1e-9));
+
+    // 4. Integrate exact modal cross-spectral matrices over the frequency grid
+    //    I0[r][s] = int Re(H_r * H_s^*) * S_acc_m2(f) df            (disp & stress m_0)
+    //    I2[r][s] = int omega^2 Re(H_r * H_s^*) * S_acc_m2(f) df    (stress m_2 for f_0)
+    //    J_g[r]   = int (-omega^2) Re(H_r) * S_acc_g2(f) df         (base-mode accel cross-term)
+    //    K_g[r][s]= int omega^4 Re(H_r * H_s^*) * S_acc_g2(f) df    (relative accel term)
+    let g2 = STD_GRAVITY * STD_GRAVITY;
+    let eval_h = |omega: f64| -> Vec<(f64, f64)> {
+        let mut h = Vec::with_capacity(m_count);
+        for r in 0..m_count {
+            let wr = omega_r[r];
+            if wr <= 1e-12 {
+                h.push((0.0, 0.0));
+                continue;
+            }
+            let dr = wr * wr - omega * omega;
+            let di = 2.0 * zeta * wr * omega;
+            let denom = (dr * dr + di * di).max(1e-30);
+            let num = -gamma_r[r];
+            // num / (dr + i*di) = num * (dr - i*di) / denom
+            h.push((num * dr / denom, -num * di / denom));
+        }
+        h
+    };
+
+    let mut i_base_g2 = 0.0;
+    let mut i0 = vec![vec![0.0; m_count]; m_count];
+    let mut i2 = vec![vec![0.0; m_count]; m_count];
+    let mut j_g = vec![0.0; m_count];
+    let mut k_g = vec![vec![0.0; m_count]; m_count];
+
+    let n_f = freqs.len();
+    let mut s_g_arr = Vec::with_capacity(n_f);
+    let mut h_arr = Vec::with_capacity(n_f);
+    for &f in &freqs {
+        s_g_arr.push(eval_psd_log_log(&curve, f));
+        h_arr.push(eval_h(TAU * f));
+    }
+
+    for k in 0..n_f.saturating_sub(1) {
+        let f_a = freqs[k];
+        let f_b = freqs[k + 1];
+        let df = f_b - f_a;
+        if df <= 0.0 {
+            continue;
+        }
+        let sa_g = s_g_arr[k];
+        let sb_g = s_g_arr[k + 1];
+        i_base_g2 += 0.5 * (sa_g + sb_g) * df;
+
+        let wa = TAU * f_a;
+        let wb = TAU * f_b;
+        let wa2 = wa * wa;
+        let wb2 = wb * wb;
+        let wa4 = wa2 * wa2;
+        let wb4 = wb2 * wb2;
+        let ha = &h_arr[k];
+        let hb = &h_arr[k + 1];
+
+        for r in 0..m_count {
+            let ja = -wa2 * ha[r].0 * sa_g;
+            let jb = -wb2 * hb[r].0 * sb_g;
+            j_g[r] += 0.5 * (ja + jb) * df;
+
+            for s in r..m_count {
+                let re_a = ha[r].0 * ha[s].0 + ha[r].1 * ha[s].1;
+                let re_b = hb[r].0 * hb[s].0 + hb[r].1 * hb[s].1;
+                let v0 = 0.5 * (re_a * sa_g + re_b * sb_g) * g2 * df;
+                let v2 = 0.5 * (wa2 * re_a * sa_g + wb2 * re_b * sb_g) * g2 * df;
+                let vk = 0.5 * (wa4 * re_a * sa_g + wb4 * re_b * sb_g) * df;
+                i0[r][s] += v0;
+                i2[r][s] += v2;
+                k_g[r][s] += vk;
+                if s != r {
+                    i0[s][r] += v0;
+                    i2[s][r] += v2;
+                    k_g[s][r] += vk;
+                }
+            }
+        }
+    }
+
+    let input_grms = i_base_g2.max(0.0).sqrt();
+
+    // 5. Evaluate exact nodal 1σ RMS displacement, absolute acceleration (Grms), and Von Mises stress
+    let mut nodal_disp_1sigma_m = vec![0.0; n_nodes];
+    let mut nodal_accel_1sigma_g = vec![0.0; n_nodes];
+    let mut nodal_vm_1sigma_pa = vec![0.0; n_nodes];
+    let mut nodal_vm_3sigma_pa = vec![0.0; n_nodes];
+
+    let mut max_disp_1s = 0.0_f64;
+    let mut peak_disp_node = 0usize;
+    let mut max_accel_1s = 0.0_f64;
+    let mut peak_accel_node = 0usize;
+    let mut max_vm_1s = 0.0_f64;
+    let mut peak_vm_node = 0usize;
+
+    for ni in 0..n_nodes {
+        let mut disp_var = 0.0;
+        let mut acc_var = i_base_g2;
+        let mut vm_var = 0.0;
+
+        for r in 0..m_count {
+            let pr = phi_modes[r][ni];
+            acc_var += 2.0 * j_g[r] * dir.dot(pr);
+            let sr = &modal_stresses[r][ni];
+            for s in 0..m_count {
+                let ps = phi_modes[s][ni];
+                let pdot = pr.dot(ps);
+                disp_var += pdot * i0[r][s];
+                acc_var += pdot * k_g[r][s];
+                vm_var += von_mises_bilinear(sr, &modal_stresses[s][ni]) * i0[r][s];
+            }
+        }
+
+        let d1 = disp_var.max(0.0).sqrt();
+        let a1 = acc_var.max(0.0).sqrt();
+        let v1 = vm_var.max(0.0).sqrt();
+        nodal_disp_1sigma_m[ni] = d1;
+        nodal_accel_1sigma_g[ni] = a1;
+        nodal_vm_1sigma_pa[ni] = v1;
+        nodal_vm_3sigma_pa[ni] = 3.0 * v1;
+
+        if d1 > max_disp_1s {
+            max_disp_1s = d1;
+            peak_disp_node = ni;
+        }
+        if a1 > max_accel_1s {
+            max_accel_1s = a1;
+            peak_accel_node = ni;
+        }
+        if v1 > max_vm_1s {
+            max_vm_1s = v1;
+            peak_vm_node = ni;
+        }
+    }
+
+    // Build signed 3-sigma displacement envelope vector field oriented along dominant modal contribution
+    let dom_mode = (0..m_count)
+        .max_by(|&a, &b| i0[a][a].total_cmp(&i0[b][b]))
+        .unwrap_or(0);
+    let mut nodal_disp_3sigma_vec = Vec::with_capacity(n_nodes);
+    for ni in 0..n_nodes {
+        let mag3 = 3.0 * nodal_disp_1sigma_m[ni];
+        let v_dir = if dom_mode < m_count {
+            let p = phi_modes[dom_mode][ni];
+            if p.norm() > 1e-24 {
+                p.normalized()
+            } else {
+                dir
+            }
+        } else {
+            dir
+        };
+        nodal_disp_3sigma_vec.push(v_dir * mag3);
+    }
+
+    // 6. Compute exact spectral moments m_0 & m_2 at peak stress node for Steinberg zero-crossing frequency f_0
+    let mut m0_vm = 0.0;
+    let mut m2_vm = 0.0;
+    for r in 0..m_count {
+        let sr = &modal_stresses[r][peak_vm_node];
+        for s in 0..m_count {
+            let quad = von_mises_bilinear(sr, &modal_stresses[s][peak_vm_node]);
+            m0_vm += quad * i0[r][s];
+            m2_vm += quad * i2[r][s];
+        }
+    }
+    let zero_crossing_hz = if m0_vm > 1e-30 && m2_vm > 0.0 {
+        (m2_vm / m0_vm).sqrt() / TAU
+    } else {
+        modal_participation.first().map(|m| m.freq_hz).unwrap_or(0.0)
+    };
+
+    // Determine governing material at peak stress node (multi-material safe)
+    let peak_mat = if multi {
+        let mut chosen = &problem.material;
+        let mut min_sy = f64::INFINITY;
+        for (ei, elem) in mesh.elements.iter().enumerate() {
+            if elem.nodes().contains(&peak_vm_node) {
+                let me = mesh.material_for_element(ei, &problem.material);
+                if me.yield_strength < min_sy {
+                    min_sy = me.yield_strength;
+                    chosen = me;
+                }
+            }
+        }
+        chosen
+    } else {
+        &problem.material
+    };
+
+    let steinberg = evaluate_steinberg_fatigue(peak_mat, max_vm_1s, zero_crossing_hz, problem.duration_s);
+
+    // 7. Build compact representative response PSD sweep (~140 points) for JSON & log-log HTML5 SVG
+    let stride = (n_f / 140).max(1);
+    let mut response_psd = Vec::with_capacity((n_f / stride) + m_count * 4 + curve.len());
+    for (k, &f) in freqs.iter().enumerate() {
+        let is_bp = curve.iter().any(|p| (p.freq_hz - f).abs() <= f * 1e-5 + 1e-9);
+        let is_near_peak = modal_participation
+            .iter()
+            .any(|mp| mp.freq_hz > 0.0 && (mp.freq_hz - f).abs() <= (zeta * mp.freq_hz * 1.5).max(1e-3));
+        if k == 0 || k + 1 == n_f || k % stride == 0 || is_bp || is_near_peak {
+            let sg = s_g_arr[k];
+            let sm2 = sg * g2;
+            let omega = TAU * f;
+            let w2 = omega * omega;
+            let h = &h_arr[k];
+
+            // Displacement PSD at peak_disp_node
+            let mut du_re = Vec3::ZERO;
+            let mut du_im = Vec3::ZERO;
+            // Acceleration transmissibility at peak_accel_node
+            let mut acc_re = dir;
+            let mut acc_im = Vec3::ZERO;
+            // Stress transfer vector at peak_vm_node
+            let mut st_re = [0.0; 6];
+            let mut st_im = [0.0; 6];
+
+            for r in 0..m_count {
+                let (hr, hi) = h[r];
+                let pd = phi_modes[r][peak_disp_node];
+                du_re += pd * hr;
+                du_im += pd * hi;
+
+                let pa = phi_modes[r][peak_accel_node];
+                acc_re += pa * (-w2 * hr);
+                acc_im += pa * (-w2 * hi);
+
+                let sr = &modal_stresses[r][peak_vm_node];
+                for c in 0..6 {
+                    st_re[c] += sr[c] * hr;
+                    st_im[c] += sr[c] * hi;
+                }
+            }
+
+            let resp_disp = (du_re.norm_sq() + du_im.norm_sq()) * sm2;
+            let resp_accel = (acc_re.norm_sq() + acc_im.norm_sq()) * sg;
+            let vm_re = StressTensor::from_voigt(st_re);
+            let vm_im = StressTensor::from_voigt(st_im);
+            let resp_vm_pa2 =
+                (von_mises_bilinear(&vm_re.voigt, &vm_re.voigt) + von_mises_bilinear(&vm_im.voigt, &vm_im.voigt))
+                    * sm2;
+
+            response_psd.push(PsdSweepPoint {
+                freq_hz: f,
+                input_accel_g2_hz: sg,
+                resp_disp_m2_hz: resp_disp.max(0.0),
+                resp_accel_g2_hz: resp_accel.max(0.0),
+                resp_vm_mpa2_hz: (resp_vm_pa2 * 1e-12).max(0.0),
+            });
+        }
+    }
+
+    Ok(RandomVibResult {
+        input_grms,
+        max_disp_1sigma_m: max_disp_1s,
+        max_disp_3sigma_m: 3.0 * max_disp_1s,
+        peak_disp_node,
+        max_accel_1sigma_g: max_accel_1s,
+        max_accel_3sigma_g: 3.0 * max_accel_1s,
+        peak_accel_node,
+        max_vm_1sigma_pa: max_vm_1s,
+        max_vm_3sigma_pa: 3.0 * max_vm_1s,
+        peak_vm_node,
+        peak_vm_pos: mesh.nodes[peak_vm_node],
+        nodal_disp_1sigma_m,
+        nodal_disp_3sigma_vec,
+        nodal_accel_1sigma_g,
+        nodal_vm_1sigma_pa,
+        nodal_vm_3sigma_pa,
+        modal_participation,
+        response_psd,
+        steinberg,
+        damping_ratio: zeta,
+        excitation_dir: dir,
+        total_mass_kg,
+        solve_time_ms: t0.elapsed_ms(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::material::lookup_material;
+
+    #[test]
+    fn test_psd_log_log_interpolation_and_steinberg() {
+        let curve = vec![
+            PsdPoint {
+                freq_hz: 20.0,
+                g2_per_hz: 0.01,
+            },
+            PsdPoint {
+                freq_hz: 80.0,
+                g2_per_hz: 0.04,
+            },
+            PsdPoint {
+                freq_hz: 350.0,
+                g2_per_hz: 0.04,
+            },
+        ];
+        // Geometric midpoint of (20, 0.01) and (80, 0.04) is f=40 => S=0.02 exact!
+        assert!((eval_psd_log_log(&curve, 40.0) - 0.02).abs() < 1e-12);
+        assert!((eval_psd_log_log(&curve, 200.0) - 0.04).abs() < 1e-12);
+        assert_eq!(eval_psd_log_log(&curve, 10.0), 0.0);
+
+        let al = lookup_material("Al6061_T6").unwrap();
+        let st = evaluate_steinberg_fatigue(&al, 40.0e6, 100.0, 600.0);
+        assert!((st.total_cycles - 60_000.0).abs() < 1e-6);
+        assert!(st.total_damage > 0.0 && st.total_damage < 1.0);
+        assert!(st.passes);
+        assert!((st.fos_3sigma - al.yield_strength / 120.0e6).abs() < 1e-6);
+    }
+}

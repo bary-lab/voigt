@@ -8,10 +8,10 @@
 
 | 构建配置 | 优化参数 | 实测二进制大小 | 相对 3.0 MB 红线余量 | 对比 Ansys Mechanical (~45 GB) |
 | :--- | :--- | ---: | ---: | ---: |
-| **`release-lite`** | `opt-level = "z"`, `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`, `strip = true` | **881 KB (0.86 MB)** | **严格低于 950 KB / 3.0 MB 红线** | **~52,000× 更小** |
-| **`release`** | `opt-level = 3`, `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`, `strip = true` | **1,330 KB (1.30 MB)** | **2.31× 低于 3.0 MB 红线** | **~34,000× 更小** |
+| **`release-lite`** | `opt-level = "z"`, `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`, `strip = true` | **930 KB (0.91 MB)** | **严格低于 980 KB / 3.0 MB 红线** | **~50,000× 更小** |
+| **`release`** | `opt-level = 3`, `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`, `strip = true` | **1,395 KB (1.36 MB)** | **2.20× 低于 3.0 MB 红线** | **~33,000× 更小** |
 
-> 全量内嵌：ISO 10303-21 STEP AP242/STL/OBJ/`bary.scene.v1`/CSG 导入 + 2D 流形光顺共形 HEX8/TET4/TET10 体网格生成 + 真多材料装配体（双金属热应力）/各向同性/真 3D 正交各向异性（Tsai-Wu）/Total Lagrangian 几何非线性大变形/非线性 J2 弹塑性/仅受压单边接触/ZZ 闭环自适应加密（AMR）/轴承孔余弦载荷与螺栓预紧力/隐式 Newmark-$\beta$ 瞬态动力学/模态叠加谐响应 FRF/高周疲劳（Basquin+Goodman/Soderberg）/稳态瞬态热传导/热力耦合/模态/线性屈曲/SIMP 拓扑优化求解器 + 多级 AMG-PCG + 纯 Rust 2.5K QHD 3D PNG 渲染器 + 零 CDN 单文件 HTML5 3D 交互查看器 + VTK `.vtu` 导出 + 紧凑 DSL + AI 工程审计 + Slim 5 工具 MCP 服务器（`#![forbid(unsafe_code)]`，生产 `0 unwrap`，唯一依赖 `flate2`）。
+> 全量内嵌：ISO 10303-21 STEP AP242（平面/圆柱/圆锥/球面/圆环面）/STL/OBJ/`bary.scene.v1`/CSG 导入 + 2D 流形光顺共形 HEX8/TET4/TET10 体网格生成 + 真多材料装配体（双金属热应力）/各向同性/真 3D 正交各向异性（Tsai-Wu）/Total Lagrangian 几何非线性大变形/非线性 J2 弹塑性/仅受压单边接触/ZZ 闭环自适应加密（AMR）/轴承孔余弦载荷与螺栓预紧力/隐式 Newmark-$\beta$ 瞬态动力学/NASA GEVS 随机振动 PSD（Miles+Steinberg）/模态叠加谐响应 FRF/高周疲劳（Basquin+Goodman/Soderberg）/稳态瞬态热传导/热力耦合/模态/线性屈曲/SIMP 拓扑优化求解器 + 多级 AMG-PCG + 纯 Rust 2.5K QHD 3D PNG 渲染器 + 零 CDN 单文件 HTML5 3D 交互查看器 + VTK `.vtu` 导出 + 紧凑 DSL + AI 工程审计 + Slim 5 工具 MCP 服务器（`#![forbid(unsafe_code)]`，生产 `0 unwrap`，`wasm32-unknown-unknown` 兼容，唯一依赖 `flate2`）。
 
 ---
 
@@ -63,6 +63,8 @@
 | **B15. STEP AP242 导入端到端闭环** | ISO 10303-21 STEP AP242（带通孔平板）→ 体网格 → 静力/FRF/HTML5 | 水密闭合流形、精确体积 `<1%`、自动检出 `pin_hole` 螺栓孔 | `watertight=true`，自动识别 `pin_hole`，零 CDN HTML5 含 FRF 曲线 | **精确水密** | 全链路通过 | **PASS** |
 | **B16. Timoshenko 双金属片热弯曲** | 多材料热膨胀耦合（`Steel_304` + `Al6061_T6`，$\Delta T=100^\circ\text{C}$） | $\kappa=\frac{6(\alpha_2-\alpha_1)\Delta T(1+m)^2}{h[3(1+m)^2+(1+mn)(m^2+1/(mn))]}$，挠度 `4.4061 mm` | `4.4293 mm`（`max_VM = 39.5 MPa`，精确多材料质量 `0.01712 kg`） | **0.53%** | `< 3.5%` | **PASS** |
 | **B17. Newmark-$\beta$ 瞬态动力学** | 隐式 Newmark-$\beta$（$\beta=0.25, \gamma=0.5$，无阻尼与 $\zeta=0.08$ 阶跃加载） | 无阻尼 $DAF=2.000$；有阻尼 $DAF=1.777$、周期 $T_d=62.06\,\text{ms}$ | 无阻尼 `DAF=2.000`；有阻尼 `DAF=1.776`，`Td=61.60 ms` | **0.02% / 0.06% / 0.74%** | `< 2.5%` | **PASS** |
+| **B18. 航天随机振动 PSD（Miles + Steinberg）** | 模态叠加随机振动 PSD（白噪声 $0.04\,g^2/\text{Hz}$，$\zeta=0.02$，$600\,\text{s}$） | Miles 方程 $x_{\text{rms}}=3.0467\,\text{mm}$，$G_{\text{rms}}=5.86\,g$，$f_0=21.86\,\text{Hz}$ | `x_rms=3.0708 mm`，`G_rms=5.92 g`，`f0=21.83 Hz`，Steinberg `D=0.1497` | **0.79% / 1.01% / 0.10%** | `< 2.0%` | **PASS** |
+| **B19. STEP AP242 曲面解析 B-Rep** | `CONICAL_SURFACE` 圆台 + `SPHERICAL_SURFACE` 半球穹顶 + `TOROIDAL_SURFACE` 圆环 | 解析体积与表面积精确公式 + 零边界边水密流形 | 全部 3 种曲面 `watertight=true`，体积与表面积误差均 `< 2.0%` | **< 2.0%** | `< 2.0%` | **PASS** |
 
 ---
 

@@ -33,6 +33,12 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
       - name: Test
         run: cargo test
+      - name: Check WASM32 library
+        if: matrix.os == 'ubuntu-latest'
+        shell: bash
+        run: |
+          rustup target add wasm32-unknown-unknown
+          cargo check --lib --target wasm32-unknown-unknown
       - name: Build release-lite binary
         shell: bash
         run: |

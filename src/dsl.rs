@@ -15,6 +15,9 @@ use crate::nonlinear::{
     NonlinearStaticConfig, NonlinearStaticProblem, NonlinearStaticResult, solve_nonlinear_static,
 };
 use crate::plastic::{PlasticConfig, PlasticProblem, PlasticResult, solve_plastic};
+use crate::random_vib::{
+    PsdPoint, RandomVibProblem, RandomVibResult, nasa_gevs_psd, solve_random_vibration,
+};
 use crate::step_io::import_step_file;
 use crate::structural::{
     CompressionSupport, NodeConstraint, StaticProblem, StaticResult, StructuralLoad, solve_static,
@@ -69,6 +72,14 @@ pub enum SolveSpec {
         num_steps: usize,
         load_profile: DynamicLoadProfile,
         damping_ratio: f64,
+        target_fos: f64,
+    },
+    RandomVibration {
+        psd_curve: Vec<PsdPoint>,
+        excitation_dir: Vec3,
+        damping_ratio: f64,
+        duration_s: f64,
+        num_modes: usize,
         target_fos: f64,
     },
     TopOpt {
@@ -183,6 +194,7 @@ pub enum SimulationOutcome {
     Modal(ModalResult),
     Harmonic(Box<HarmonicResult>),
     TransientDynamic(Box<TransientDynamicResult>),
+    RandomVibration(Box<RandomVibResult>),
     TopOpt(Box<TopOptResult>),
 }
 
@@ -953,6 +965,26 @@ fn run_solve_on_mesh(
             prob.point_masses = point_masses;
             SimulationOutcome::TransientDynamic(Box::new(solve_transient_dynamic(mesh, &prob)?))
         }
+        SolveSpec::RandomVibration {
+            psd_curve,
+            excitation_dir,
+            damping_ratio,
+            duration_s,
+            num_modes,
+            ..
+        } => {
+            let mut prob = RandomVibProblem::new(
+                material.clone(),
+                psd_curve.clone(),
+                *damping_ratio,
+                *duration_s,
+            );
+            prob.constraints = constraints;
+            prob.point_masses = point_masses;
+            prob.excitation_dir = *excitation_dir;
+            prob.num_modes = *num_modes;
+            SimulationOutcome::RandomVibration(Box::new(solve_random_vibration(mesh, &prob)?))
+        }
         SolveSpec::TopOpt {
             volume_fraction,
             max_iters,
@@ -1534,6 +1566,69 @@ fn parse_solve_expr(val: &str, line_no: usize) -> Result<SolveSpec> {
                     target_fos: fos,
                 })
             }
+            "random_vibration" | "psd" | "random_vib" => {
+                let damping = map
+                    .get("damping")
+                    .or_else(|| map.get("zeta"))
+                    .map(|s| parse_value_with_unit(s, line_no))
+                    .transpose()?
+                    .unwrap_or(0.02);
+                let duration_s = map
+                    .get("duration")
+                    .or_else(|| map.get("time"))
+                    .map(|s| parse_value_with_unit(s, line_no))
+                    .transpose()?
+                    .unwrap_or(600.0);
+                let modes = map
+                    .get("modes")
+                    .map(|s| parse_value_with_unit(s, line_no))
+                    .transpose()?
+                    .unwrap_or(8.0) as usize;
+                let fos = map
+                    .get("safety_factor")
+                    .or_else(|| map.get("fos"))
+                    .map(|s| parse_value_with_unit(s, line_no))
+                    .transpose()?
+                    .unwrap_or(1.5);
+                let excitation_dir = if let Some(d_str) = map.get("dir").or_else(|| map.get("direction")) {
+                    parse_vec3_expr(d_str, line_no)?
+                } else if let Some(ax_str) = map.get("axis") {
+                    match unquote(ax_str)
+                        .unwrap_or_else(|| ax_str.clone())
+                        .to_ascii_lowercase()
+                        .as_str()
+                    {
+                        "x" | "+x" => Vec3::new(1.0, 0.0, 0.0),
+                        "-x" => Vec3::new(-1.0, 0.0, 0.0),
+                        "z" | "+z" => Vec3::new(0.0, 0.0, 1.0),
+                        "-z" => Vec3::new(0.0, 0.0, -1.0),
+                        "-y" => Vec3::new(0.0, -1.0, 0.0),
+                        _ => Vec3::new(0.0, 1.0, 0.0),
+                    }
+                } else {
+                    Vec3::new(0.0, 1.0, 0.0)
+                };
+                let psd_curve = if let Some(psd_str) = map.get("psd") {
+                    let norm = unquote(psd_str)
+                        .unwrap_or_else(|| psd_str.clone())
+                        .to_ascii_lowercase();
+                    if norm == "gevs" || norm == "nasa_gevs" {
+                        nasa_gevs_psd()
+                    } else {
+                        parse_psd_curve_expr(psd_str, line_no)?
+                    }
+                } else {
+                    nasa_gevs_psd()
+                };
+                Ok(SolveSpec::RandomVibration {
+                    psd_curve,
+                    excitation_dir,
+                    damping_ratio: damping.clamp(1e-4, 0.99),
+                    duration_s: duration_s.max(1.0),
+                    num_modes: modes.max(1),
+                    target_fos: fos,
+                })
+            }
             "topopt" | "simp" => {
                 let vf = map
                     .get("volume")
@@ -1575,11 +1670,59 @@ fn parse_solve_expr(val: &str, line_no: usize) -> Result<SolveSpec> {
                 num_modes: 4,
                 excitation_hz: None,
             }),
+            "random_vibration" | "psd" | "random_vib" => Ok(SolveSpec::RandomVibration {
+                psd_curve: nasa_gevs_psd(),
+                excitation_dir: Vec3::new(0.0, 1.0, 0.0),
+                damping_ratio: 0.02,
+                duration_s: 600.0,
+                num_modes: 8,
+                target_fos: 1.5,
+            }),
             other => Err(VoigtError::Parse(format!(
                 "Line {line_no}: invalid solve directive '{other}'"
             ))),
         }
     }
+}
+
+fn parse_psd_curve_expr(s: &str, line_no: usize) -> Result<Vec<PsdPoint>> {
+    let t = s.trim();
+    let inner = t
+        .strip_prefix('[')
+        .and_then(|r| r.strip_suffix(']'))
+        .ok_or_else(|| {
+            VoigtError::Parse(format!(
+                "Line {line_no}: expected psd=[(f1, s1), (f2, s2), ...], got '{s}'"
+            ))
+        })?;
+    let items = split_top_level_commas(inner);
+    let mut pts = Vec::with_capacity(items.len());
+    for item in items {
+        let pair = item
+            .trim()
+            .strip_prefix('(')
+            .and_then(|r| r.strip_suffix(')'))
+            .ok_or_else(|| {
+                VoigtError::Parse(format!(
+                    "Line {line_no}: expected (freq_hz, g2_per_hz) tuple in psd, got '{item}'"
+                ))
+            })?;
+        let parts = split_top_level_commas(pair);
+        if parts.len() != 2 {
+            return Err(VoigtError::Parse(format!(
+                "Line {line_no}: PSD breakpoint requires 2 values (freq, g^2/Hz), got '{item}'"
+            )));
+        }
+        let freq_hz = parse_value_with_unit(parts[0], line_no)?;
+        let g2_per_hz = parse_value_with_unit(parts[1], line_no)?;
+        pts.push(PsdPoint { freq_hz, g2_per_hz });
+    }
+    if pts.len() < 2 {
+        return Err(VoigtError::Parse(format!(
+            "Line {line_no}: psd curve requires at least 2 breakpoints"
+        )));
+    }
+    Ok(pts)
 }
 
 fn parse_box6_expr(s: &str, line_no: usize) -> Result<(Vec3, Vec3)> {

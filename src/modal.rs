@@ -1,4 +1,4 @@
-use std::time::Instant;
+use crate::parallel::Timer;
 
 use crate::amg::AmgPreconditioner;
 use crate::element::{element_geometric_stiffness, element_structural_mass};
@@ -358,7 +358,7 @@ pub fn solve_modal(mesh: &VolumeMesh, problem: &ModalProblem) -> Result<ModalRes
     let n_nodes = mesh.num_nodes();
     let n_dof = 3 * n_nodes;
 
-    let t0 = Instant::now();
+    let t0 = Timer::now();
     let (k_full, _vol) =
         assemble_structural_stiffness(mesh, &problem.material, problem.incompatible_modes, None)?;
     let (m_full, total_mass) = assemble_structural_mass(
@@ -403,9 +403,9 @@ pub fn solve_modal(mesh: &VolumeMesh, problem: &ModalProblem) -> Result<ModalRes
 
     let k_ff = extract_free_submatrix(&k_full, &dof_to_free, n_free);
     let m_ff = extract_free_submatrix(&m_full, &dof_to_free, n_free);
-    let assembly_time_ms = t0.elapsed().as_secs_f64() * 1e3;
+    let assembly_time_ms = t0.elapsed_ms();
 
-    let t1 = Instant::now();
+    let t1 = Timer::now();
     let req_modes = problem.num_modes.min(n_free);
     let p = (req_modes + 6).max(2 * req_modes).min(n_free);
 
@@ -491,7 +491,7 @@ pub fn solve_modal(mesh: &VolumeMesh, problem: &ModalProblem) -> Result<ModalRes
         }
         prev_evals.copy_from_slice(&evals[..req_modes]);
     }
-    let solve_time_ms = t1.elapsed().as_secs_f64() * 1e3;
+    let solve_time_ms = t1.elapsed_ms();
 
     // Build rigid-body unit translation vectors (r_x, r_y, r_z) in free DOF space for modal participation
     let mut rigid_vecs = [vec![0.0; n_free], vec![0.0; n_free], vec![0.0; n_free]];
@@ -605,7 +605,7 @@ pub fn solve_buckling(
     loads: Vec<StructuralLoad>,
     num_modes: usize,
 ) -> Result<BucklingResult> {
-    let t0 = Instant::now();
+    let t0 = Timer::now();
     let mut static_prob = StaticProblem::new(material.clone());
     static_prob.constraints = constraints.clone();
     static_prob.loads = loads;
@@ -767,6 +767,6 @@ pub fn solve_buckling(
 
     Ok(BucklingResult {
         modes,
-        solve_time_ms: t0.elapsed().as_secs_f64() * 1e3,
+        solve_time_ms: t0.elapsed_ms(),
     })
 }
