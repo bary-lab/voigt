@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
 use crate::error::{Result, VoigtError};
+use crate::material::Material;
 use crate::math::Vec3;
 
 /// Supported 3D solid finite element types.
@@ -105,6 +106,10 @@ pub struct VolumeMesh {
     pub surface_faces: Vec<SurfaceFace>,
     /// Optional per-element material density multiplier (used for SIMP topology optimization).
     pub element_densities: Option<Vec<f64>>,
+    /// Optional per-element material IDs indexing into `materials` for multi-material assemblies.
+    pub material_ids: Option<Vec<usize>>,
+    /// Material palette for multi-material assemblies (when empty, solvers use `problem.material`).
+    pub materials: Vec<Material>,
 }
 
 impl VolumeMesh {
@@ -114,9 +119,91 @@ impl VolumeMesh {
             elements,
             surface_faces: Vec::new(),
             element_densities: None,
+            material_ids: None,
+            materials: Vec::new(),
         };
         mesh.rebuild_surface_faces();
         mesh
+    }
+
+    /// Resolve active material for element `ei` (multi-material safe, zero overhead on single-material meshes).
+    #[inline]
+    pub fn material_for_element<'a>(&'a self, ei: usize, default_mat: &'a Material) -> &'a Material {
+        if let Some(ref ids) = self.material_ids {
+            if let Some(&mid) = ids.get(ei) {
+                if let Some(m) = self.materials.get(mid) {
+                    return m;
+                }
+            }
+        }
+        default_mat
+    }
+
+    /// Resolve material index for element `ei` (0 if single-material).
+    #[inline]
+    pub fn material_index_for_element(&self, ei: usize) -> usize {
+        self.material_ids
+            .as_ref()
+            .and_then(|ids| ids.get(ei).copied())
+            .filter(|&mid| mid < self.materials.len())
+            .unwrap_or(0)
+    }
+
+    /// True if this mesh has multiple distinct material regions assigned.
+    pub fn is_multi_material(&self) -> bool {
+        self.material_ids.is_some() && self.materials.len() > 1
+    }
+
+    /// Validate all materials in the assembly table (plus `default_mat`).
+    pub fn validate_materials(&self, default_mat: &Material) -> Result<()> {
+        default_mat.validate()?;
+        for m in &self.materials {
+            m.validate()?;
+        }
+        Ok(())
+    }
+
+    /// Assign `region_mat` to every element whose centroid falls inside axis-aligned box `[min, max]`.
+    /// Returns the number of elements assigned.
+    pub fn assign_material_box(
+        &mut self,
+        min: Vec3,
+        max: Vec3,
+        default_mat: &Material,
+        region_mat: Material,
+    ) -> usize {
+        if self.materials.is_empty() {
+            self.materials.push(default_mat.clone());
+        }
+        let n_elem = self.elements.len();
+        let ids = self.material_ids.get_or_insert_with(|| vec![0usize; n_elem]);
+        if ids.len() != n_elem {
+            ids.resize(n_elem, 0);
+        }
+        let mat_idx = self.materials.len();
+        self.materials.push(region_mat);
+        let lo = min.min_comp(max);
+        let hi = min.max_comp(max);
+        let mut count = 0usize;
+        for (ei, elem) in self.elements.iter().enumerate() {
+            let en = elem.nodes();
+            let mut c = Vec3::ZERO;
+            for &ni in en {
+                c += self.nodes[ni];
+            }
+            c = c * (1.0 / en.len().max(1) as f64);
+            if c.x >= lo.x - 1e-9
+                && c.x <= hi.x + 1e-9
+                && c.y >= lo.y - 1e-9
+                && c.y <= hi.y + 1e-9
+                && c.z >= lo.z - 1e-9
+                && c.z <= hi.z + 1e-9
+            {
+                ids[ei] = mat_idx;
+                count += 1;
+            }
+        }
+        count
     }
 
     pub fn num_nodes(&self) -> usize {

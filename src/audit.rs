@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use crate::dsl::{AdaptiveStep, ExecutedSimulation, SimulationOutcome, SolveSpec};
+use crate::dynamics::TransientDynamicResult;
 use crate::harmonic::{FatigueResult, HarmonicResult, evaluate_fatigue};
 use crate::json::JsonValue;
 use crate::material::{Material, builtin_materials};
@@ -297,6 +298,13 @@ pub fn audit_executed_simulation(exec: &ExecutedSimulation) -> EngineeringAudit 
             audit_modal(&exec.spec.name, &exec.material, modal, ex)
         }
         SimulationOutcome::Harmonic(hm) => audit_harmonic(&exec.spec.name, hm),
+        SimulationOutcome::TransientDynamic(td) => {
+            let target = match exec.spec.solve {
+                SolveSpec::TransientDynamic { target_fos, .. } => target_fos,
+                _ => 2.0,
+            };
+            audit_transient_dynamic(&exec.spec.name, td, target)
+        }
         SimulationOutcome::TopOpt(top) => audit_static(
             &format!("{}_topopt", exec.spec.name),
             &top.optimized_mesh,
@@ -928,6 +936,85 @@ pub fn audit_harmonic(model_name: &str, hm: &HarmonicResult) -> EngineeringAudit
         thermal_margin_c: None,
         first_natural_freq_hz: hm.modal_frequencies_hz.first().copied(),
         hotspots: Vec::new(),
+        recommendations: recs,
+        material_alternatives: Vec::new(),
+    }
+}
+
+/// Deterministic Implicit Newmark-beta Transient Dynamics Engineering Audit.
+pub fn audit_transient_dynamic(
+    model_name: &str,
+    td: &TransientDynamicResult,
+    target_fos: f64,
+) -> EngineeringAudit {
+    let fos = td.min_safety_factor;
+    let verdict = if fos >= target_fos {
+        AuditVerdict::Pass
+    } else if fos >= 1.15 {
+        AuditVerdict::Warning
+    } else {
+        AuditVerdict::Fail
+    };
+    let score = if fos >= target_fos {
+        96
+    } else if fos >= 1.15 {
+        74
+    } else {
+        32
+    };
+    let mut recs = Vec::new();
+    if fos < target_fos {
+        recs.push(RedesignAction {
+            category: "DYNAMIC_IMPACT".into(),
+            priority: if fos < 1.15 { "CRITICAL" } else { "RECOMMENDED" }.into(),
+            summary: format!(
+                "Peak transient dynamic stress {:.1} MPa at t={:.2} ms yields FoS={:.2}x < target {:.1}x",
+                td.peak_von_mises_pa * 1e-6,
+                td.peak_time_s * 1e3,
+                fos,
+                target_fos
+            ),
+            quantitative_detail: format!(
+                "Peak dynamic deflection {:.3} mm under '{}' load (zeta={:.3}). Add structural damping or stiffen load path to attenuate transient overshoot.",
+                td.peak_displacement_m * 1e3,
+                td.load_profile_name,
+                td.damping_ratio
+            ),
+        });
+    }
+    EngineeringAudit {
+        model_name: model_name.into(),
+        analysis: "transient_dynamic_newmark".into(),
+        verdict,
+        score_0_100: score,
+        target_safety_factor: target_fos,
+        min_safety_factor: Some(fos),
+        yield_ratio: if fos > 1e-6 { Some(1.0 / fos) } else { None },
+        max_von_mises_mpa: Some(td.peak_von_mises_pa * 1e-6),
+        max_displacement_mm: Some(td.peak_displacement_m * 1e3),
+        stress_concentration_est: None,
+        zz_error_pct: None,
+        max_tsai_wu_index: None,
+        max_eq_plastic_strain: None,
+        plastic_zone_pct: None,
+        max_green_strain: None,
+        harmonic_peak_freq_hz: None,
+        harmonic_peak_q: None,
+        fatigue: None,
+        adaptive_history: Vec::new(),
+        max_temp_c: None,
+        thermal_margin_c: None,
+        first_natural_freq_hz: None,
+        hotspots: vec![HotspotInfo {
+            rank: 1,
+            value: td.peak_von_mises_pa * 1e-6,
+            unit: "MPa".into(),
+            position_mm: [
+                td.peak_von_mises_pos.x * 1e3,
+                td.peak_von_mises_pos.y * 1e3,
+                td.peak_von_mises_pos.z * 1e3,
+            ],
+        }],
         recommendations: recs,
         material_alternatives: Vec::new(),
     }

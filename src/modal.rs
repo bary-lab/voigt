@@ -126,11 +126,12 @@ pub fn assemble_structural_mass(
     type MassChunk = Result<(Vec<(usize, usize, f64)>, f64)>;
     let chunks: Vec<MassChunk> = parallel_range_map(n_elem, 64, |lo, hi| {
         let mut triplets = Vec::with_capacity((hi - lo) * if lumped { 30 } else { 192 });
-        let mut vol_sum = 0.0;
+        let mut mass_sum = 0.0;
         for ei in lo..hi {
             let elem = &mesh.elements[ei];
-            let (me, vol) = element_structural_mass(elem, &mesh.nodes, mat.density, lumped)?;
-            vol_sum += vol;
+            let mat_e = mesh.material_for_element(ei, mat);
+            let (me, vol) = element_structural_mass(elem, &mesh.nodes, mat_e.density, lumped)?;
+            mass_sum += mat_e.density * vol;
             let en = elem.nodes();
             let m = en.len();
             if lumped {
@@ -156,14 +157,14 @@ pub fn assemble_structural_mass(
                 }
             }
         }
-        Ok((triplets, vol_sum))
+        Ok((triplets, mass_sum))
     });
 
     let mut builder = TripletBuilder::with_capacity(n_dof, n_dof, n_elem * 64);
-    let mut total_vol = 0.0;
+    let mut total_elem_mass = 0.0;
     for ch in chunks {
-        let (t, v) = ch?;
-        total_vol += v;
+        let (t, m_val) = ch?;
+        total_elem_mass += m_val;
         builder.extend_from(t);
     }
     let mut extra_mass = 0.0;
@@ -179,7 +180,7 @@ pub fn assemble_structural_mass(
             builder.add(3 * pm.node + d, 3 * pm.node + d, pm.mass_kg);
         }
     }
-    let total_mass = total_vol * mat.density + extra_mass;
+    let total_mass = total_elem_mass + extra_mass;
     Ok((builder.build_csr(), total_mass))
 }
 
@@ -353,7 +354,7 @@ fn init_subspace_vectors(n_free: usize, p: usize, m_diag: &[f64]) -> Vec<Vec<f64
 
 /// Solve 3D Modal Eigenvalue problem K * phi = omega^2 * M * phi using Bathe's Inverse Subspace Iteration.
 pub fn solve_modal(mesh: &VolumeMesh, problem: &ModalProblem) -> Result<ModalResult> {
-    problem.material.validate()?;
+    mesh.validate_materials(&problem.material)?;
     let n_nodes = mesh.num_nodes();
     let n_dof = 3 * n_nodes;
 

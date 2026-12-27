@@ -554,9 +554,7 @@ fn assemble_tangent_and_fint(
     col_idx: &[usize],
     u: &[f64],
     committed: &[GaussPlasticState],
-    bulk_k: f64,
-    mu: f64,
-    sigma_y0: f64,
+    default_mat: &Material,
     h_mod: f64,
 ) -> (CsrMatrix, Vec<f64>, Vec<GaussPlasticState>, Vec<[f64; 6]>) {
     let n_nodes = mesh.num_nodes();
@@ -569,6 +567,10 @@ fn assemble_tangent_and_fint(
         let mut out = Vec::with_capacity(hi - lo);
         for (ei, ek) in kin.iter().enumerate().take(hi).skip(lo) {
             let en = mesh.elements[ei].nodes();
+            let mat_e = mesh.material_for_element(ei, default_mat);
+            let bulk_k = mat_e.bulk_modulus();
+            let mu = mat_e.youngs_modulus / (2.0 * (1.0 + mat_e.poissons_ratio));
+            let sigma_y0 = mat_e.yield_strength;
             let m = ek.n_nodes;
             let dim = 3 * m;
             let mut ke = vec![0.0; dim * dim];
@@ -654,7 +656,7 @@ fn assemble_tangent_and_fint(
 /// Solve a 3D J2 Von Mises Elasto-Plastic nonlinear static problem with incremental load stepping,
 /// radial-return plasticity mapping, isotropic linear hardening, and consistent tangent Newton-Raphson.
 pub fn solve_plastic(mesh: &VolumeMesh, problem: &PlasticProblem) -> Result<PlasticResult> {
-    problem.material.validate()?;
+    mesh.validate_materials(&problem.material)?;
     let n_nodes = mesh.num_nodes();
     let n_dof = 3 * n_nodes;
     let n_elem = mesh.num_elements();
@@ -693,9 +695,6 @@ pub fn solve_plastic(mesh: &VolumeMesh, problem: &PlasticProblem) -> Result<Plas
     }
 
     // Check constraint sufficiency using initial elastic tangent
-    let bulk_k = problem.material.bulk_modulus();
-    let mu = problem.material.youngs_modulus / (2.0 * (1.0 + problem.material.poissons_ratio));
-    let sigma_y0 = problem.material.yield_strength;
     let h_mod = problem.config.hardening_modulus_pa.max(0.0);
 
     let mut committed = vec![GaussPlasticState::default(); total_gp];
@@ -709,9 +708,7 @@ pub fn solve_plastic(mesh: &VolumeMesh, problem: &PlasticProblem) -> Result<Plas
             &col_idx,
             &u,
             &committed,
-            bulk_k,
-            mu,
-            sigma_y0,
+            &problem.material,
             h_mod,
         );
         k0.check_constraint_sufficiency(3, &fixed_dofs)?;
@@ -774,9 +771,7 @@ pub fn solve_plastic(mesh: &VolumeMesh, problem: &PlasticProblem) -> Result<Plas
                 &col_idx,
                 &u_trial,
                 &committed,
-                bulk_k,
-                mu,
-                sigma_y0,
+                &problem.material,
                 h_mod,
             );
 
@@ -844,9 +839,7 @@ pub fn solve_plastic(mesh: &VolumeMesh, problem: &PlasticProblem) -> Result<Plas
                     &col_idx,
                     &u_trial,
                     &committed,
-                    bulk_k,
-                    mu,
-                    sigma_y0,
+                    &problem.material,
                     h_mod,
                 );
                 let mut r_sq = 0.0;

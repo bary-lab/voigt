@@ -3,6 +3,7 @@
 pub mod amg;
 pub mod audit;
 pub mod dsl;
+pub mod dynamics;
 pub mod element;
 pub mod error;
 pub mod export;

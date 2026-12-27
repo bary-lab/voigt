@@ -226,7 +226,15 @@ pub fn assemble_structural_stiffness(
 ) -> Result<(CsrMatrix, f64)> {
     let n_nodes = mesh.num_nodes();
     let n_dof = 3 * n_nodes;
-    let d_mat = mat.elasticity_matrix_voigt();
+    let multi = mesh.is_multi_material();
+    let d_table: Vec<[[f64; 6]; 6]> = if multi {
+        mesh.materials
+            .iter()
+            .map(Material::elasticity_matrix_voigt)
+            .collect()
+    } else {
+        vec![mat.elasticity_matrix_voigt()]
+    };
     let n_elem = mesh.num_elements();
     if n_elem == 0 || n_nodes == 0 {
         return Err(VoigtError::Mesh("Cannot assemble stiffness for empty mesh".into()));
@@ -284,8 +292,13 @@ pub fn assemble_structural_stiffness(
             for off in lo..hi {
                 let ei = batch_start + off;
                 let elem = &mesh.elements[ei];
+                let d_e = if multi {
+                    &d_table[mesh.material_index_for_element(ei)]
+                } else {
+                    &d_table[0]
+                };
                 let est =
-                    element_structural_stiffness(elem, &mesh.nodes, &d_mat, incompatible_modes)?;
+                    element_structural_stiffness(elem, &mesh.nodes, d_e, incompatible_modes)?;
                 v_sum += est.volume;
                 local.push((ei, est.ke, est.dim));
             }
@@ -565,10 +578,11 @@ pub fn assemble_structural_rhs(
             StructuralLoad::Gravity(g) => {
                 for (ei, elem) in mesh.elements.iter().enumerate() {
                     let density_scale = scale_per_elem.map(|s| s[ei]).unwrap_or(1.0);
+                    let mat_e = mesh.material_for_element(ei, mat);
                     let (diag_mass, _vol) = crate::element::element_structural_mass(
                         elem,
                         &mesh.nodes,
-                        mat.density * density_scale,
+                        mat_e.density * density_scale,
                         true,
                     )?;
                     for (local_i, &ni) in elem.nodes().iter().enumerate() {
@@ -593,7 +607,8 @@ pub fn assemble_structural_rhs(
                 let dt: Vec<f64> = nodal_temp_c.iter().map(|&t| t - *ref_temp_c).collect();
                 for (ei, elem) in mesh.elements.iter().enumerate() {
                     let scale = scale_per_elem.map(|s| s[ei]).unwrap_or(1.0);
-                    let f_th = element_thermal_load(elem, &mesh.nodes, mat, &dt)?;
+                    let mat_e = mesh.material_for_element(ei, mat);
+                    let f_th = element_thermal_load(elem, &mesh.nodes, mat_e, &dt)?;
                     for (local_i, &ni) in elem.nodes().iter().enumerate() {
                         rhs[3 * ni] += f_th[3 * local_i] * scale;
                         rhs[3 * ni + 1] += f_th[3 * local_i + 1] * scale;
@@ -837,7 +852,7 @@ fn build_compression_contact_nodes(
 /// Solve a 3D static structural problem (linear elastic, orthotropic composite, or unilateral
 /// compression-only active-set contact) end-to-end with ZZ error estimation & Tsai-Wu failure evaluation.
 pub fn solve_static(mesh: &VolumeMesh, problem: &StaticProblem) -> Result<StaticResult> {
-    problem.material.validate()?;
+    mesh.validate_materials(&problem.material)?;
     let n_nodes = mesh.num_nodes();
     let n_dof = 3 * n_nodes;
 
@@ -1034,13 +1049,24 @@ pub fn solve_static(mesh: &VolumeMesh, problem: &StaticProblem) -> Result<Static
         }
     }
 
-    // Stress recovery with volume-weighted nodal averaging
-    let d_mat = problem.material.elasticity_matrix_voigt();
+    // Stress recovery with volume-weighted nodal averaging (multi-material exact!)
+    let multi = mesh.is_multi_material();
+    let d_table: Vec<[[f64; 6]; 6]> = if multi {
+        mesh.materials
+            .iter()
+            .map(Material::elasticity_matrix_voigt)
+            .collect()
+    } else {
+        vec![problem.material.elasticity_matrix_voigt()]
+    };
+    let d_mat = d_table[0];
     let n_elem = mesh.num_elements();
     let mut elem_stresses = Vec::with_capacity(n_elem);
     let mut elem_vm = Vec::with_capacity(n_elem);
     let mut nodal_acc = vec![[0.0; 6]; n_nodes];
     let mut nodal_wt = vec![0.0; n_nodes];
+    let mut exact_mass_kg = 0.0;
+    let mut elem_min_fos = 999.0_f64;
 
     for (ei, elem) in mesh.elements.iter().enumerate() {
         let scale = problem
@@ -1048,17 +1074,28 @@ pub fn solve_static(mesh: &VolumeMesh, problem: &StaticProblem) -> Result<Static
             .as_ref()
             .map(|s| s[ei])
             .unwrap_or(1.0);
+        let mat_e = mesh.material_for_element(ei, &problem.material);
+        let d_e = if multi {
+            &d_table[mesh.material_index_for_element(ei)]
+        } else {
+            &d_table[0]
+        };
         let (center_s, node_s_list, vol) = element_stress_recovery(
             elem,
             &mesh.nodes,
-            &problem.material,
-            &d_mat,
+            mat_e,
+            d_e,
             &u,
             nodal_dt.as_deref(),
             problem.incompatible_modes,
         )?;
+        exact_mass_kg += vol * mat_e.density * scale;
         let scaled_center = StressTensor::from_voigt(center_s.voigt.map(|v| v * scale));
-        elem_vm.push(scaled_center.von_mises());
+        let c_vm = scaled_center.von_mises();
+        if c_vm > 1e-6 {
+            elem_min_fos = elem_min_fos.min(mat_e.yield_strength / c_vm);
+        }
+        elem_vm.push(c_vm);
         elem_stresses.push(scaled_center);
 
         let w = vol.max(1e-24);
@@ -1137,21 +1174,20 @@ pub fn solve_static(mesh: &VolumeMesh, problem: &StaticProblem) -> Result<Static
     };
     let min_safety_factor = if let Some(tw_fos) = min_tsai_wu_fos {
         tw_fos
+    } else if multi {
+        vm_fos.min(elem_min_fos)
     } else {
         vm_fos
     };
     let yield_ratio = if let Some(tw_fi) = max_tsai_wu_index {
         tw_fi.sqrt()
+    } else if multi && min_safety_factor > 1e-6 {
+        1.0 / min_safety_factor
     } else {
         max_vm / yield_s
     };
 
-    let effective_mass = if let Some(scales) = &problem.element_stiffness_scale {
-        let avg_scale = scales.iter().sum::<f64>() / scales.len().max(1) as f64;
-        total_volume * problem.material.density * avg_scale
-    } else {
-        total_volume * problem.material.density
-    };
+    let effective_mass = exact_mass_kg;
 
     Ok(StaticResult {
         displacements,

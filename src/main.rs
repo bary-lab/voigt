@@ -13,8 +13,9 @@ use voigt::export::{
     attach_adaptive_history_json, attach_fatigue_json, harmonic_result_to_json,
     modal_result_to_json, nonlinear_static_result_to_json, plastic_result_to_json,
     static_result_to_json, thermal_result_to_json, topopt_result_to_json,
-    vtu_fields_from_harmonic, vtu_fields_from_modal, vtu_fields_from_plastic,
-    vtu_fields_from_static, vtu_fields_from_thermal, write_html_for_executed, write_vtu,
+    transient_dynamic_result_to_json, vtu_fields_from_dynamic, vtu_fields_from_harmonic,
+    vtu_fields_from_modal, vtu_fields_from_plastic, vtu_fields_from_static,
+    vtu_fields_from_thermal, write_html_for_executed, write_vtu,
 };
 use voigt::geometry::{TriMesh, builtin_part};
 use voigt::harmonic::evaluate_fatigue;
@@ -350,6 +351,21 @@ fn run_cli() -> Result<()> {
                         write_vtu(Path::new(p), &exec.mesh, &vtu_fields_from_harmonic(hm))?;
                     }
                     harmonic_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, hm)
+                }
+                SimulationOutcome::TransientDynamic(td) => {
+                    println!(
+                        "  [Transient Newmark] peak_disp={:.3} mm @ t={:.2} ms | peak_VM={:.2} MPa | FoS={:.2}x | steps={} ({:.1} ms)",
+                        td.peak_displacement_m * 1e3,
+                        td.peak_time_s * 1e3,
+                        td.peak_von_mises_pa * 1e-6,
+                        td.min_safety_factor,
+                        td.time_history.len().saturating_sub(1),
+                        td.solve_time_ms
+                    );
+                    if let Some(ref p) = out_vtu {
+                        write_vtu(Path::new(p), &exec.mesh, &vtu_fields_from_dynamic(td))?;
+                    }
+                    transient_dynamic_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, td)
                 }
                 SimulationOutcome::TopOpt(tp) => {
                     println!(

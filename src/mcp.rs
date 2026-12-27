@@ -10,8 +10,9 @@ use crate::export::{
     attach_adaptive_history_json, attach_fatigue_json, harmonic_result_to_json,
     modal_result_to_json, nonlinear_static_result_to_json, plastic_result_to_json,
     static_result_to_json, thermal_result_to_json, topopt_result_to_json,
-    vtu_fields_from_harmonic, vtu_fields_from_modal, vtu_fields_from_plastic,
-    vtu_fields_from_static, vtu_fields_from_thermal, write_html_for_executed, write_vtu,
+    transient_dynamic_result_to_json, vtu_fields_from_dynamic, vtu_fields_from_harmonic,
+    vtu_fields_from_modal, vtu_fields_from_plastic, vtu_fields_from_static,
+    vtu_fields_from_thermal, write_html_for_executed, write_vtu,
 };
 use crate::geometry::{TriMesh, builtin_part};
 use crate::harmonic::evaluate_fatigue;
@@ -459,6 +460,13 @@ fn tool_solve(args: &JsonValue) -> Result<JsonValue> {
                     &vtu_fields_from_harmonic(hm),
                 )?;
             }
+            SimulationOutcome::TransientDynamic(td) => {
+                write_vtu(
+                    Path::new(vtu_path),
+                    &exec.mesh,
+                    &vtu_fields_from_dynamic(td),
+                )?;
+            }
             SimulationOutcome::TopOpt(tp) => {
                 write_vtu(
                     Path::new(vtu_path),
@@ -502,6 +510,9 @@ fn tool_solve(args: &JsonValue) -> Result<JsonValue> {
         }
         SimulationOutcome::Harmonic(hm) => {
             harmonic_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, hm)
+        }
+        SimulationOutcome::TransientDynamic(td) => {
+            transient_dynamic_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, td)
         }
         SimulationOutcome::TopOpt(tp) => {
             topopt_result_to_json(&exec.spec.name, &exec.material, tp)
@@ -679,6 +690,61 @@ fn tool_render(args: &JsonValue) -> Result<JsonValue> {
             render_static_report_png(
                 path,
                 &format!("{} (FRF {:.1} HZ)", exec.spec.name.to_uppercase(), hm.peak_freq_hz),
+                &exec.mesh,
+                &exec.material,
+                &dummy,
+                view,
+                cm,
+                None,
+            )?;
+        }
+        SimulationOutcome::TransientDynamic(td) => {
+            let dummy = crate::structural::StaticResult {
+                displacements: td.peak_displacements.clone(),
+                raw_u: Vec::new(),
+                nodal_stresses: Vec::new(),
+                nodal_von_mises: td.peak_nodal_von_mises.clone(),
+                element_stresses: Vec::new(),
+                element_von_mises: Vec::new(),
+                max_displacement: td.peak_displacement_m,
+                max_displacement_node: td.peak_displacement_node,
+                max_von_mises: td.peak_von_mises_pa,
+                max_von_mises_node: td.peak_von_mises_node,
+                max_von_mises_pos: td.peak_von_mises_pos,
+                max_principal_stress: 0.0,
+                min_principal_stress: 0.0,
+                min_safety_factor: td.min_safety_factor,
+                yield_ratio: if td.min_safety_factor > 1e-6 {
+                    1.0 / td.min_safety_factor
+                } else {
+                    0.0
+                },
+                nodal_tsai_wu: None,
+                max_tsai_wu_index: None,
+                min_tsai_wu_fos: None,
+                zz_error_pct: 0.0,
+                element_zz_error_pct: Vec::new(),
+                contact_active_nodes: 0,
+                contact_detached_nodes: 0,
+                contact_iterations: 0,
+                compliance: 0.0,
+                total_volume: 0.0,
+                total_mass_kg: td.total_mass_kg,
+                applied_force_sum: crate::math::Vec3::ZERO,
+                reaction_force_sum: crate::math::Vec3::ZERO,
+                assembly_time_ms: 0.0,
+                solve_time_ms: td.solve_time_ms,
+                iterations: td.time_history.len().saturating_sub(1),
+                relative_residual: 0.0,
+                solver_name: td.solver_name.clone(),
+            };
+            render_static_report_png(
+                path,
+                &format!(
+                    "{} (NEWMARK {:.1} MS)",
+                    exec.spec.name.to_uppercase(),
+                    td.peak_time_s * 1e3
+                ),
                 &exec.mesh,
                 &exec.material,
                 &dummy,

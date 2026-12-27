@@ -414,11 +414,12 @@ fn assemble_tl_system(
     row_ptr: &[usize],
     col_idx: &[usize],
     u: &[f64],
-    d_mat: &[[f64; 6]; 6],
+    d_table: &[[[f64; 6]; 6]],
     total_gp: usize,
 ) -> TlAssembly {
     let n_dof = 3 * mesh.num_nodes();
     let n_elem = mesh.num_elements();
+    let multi = mesh.is_multi_material() && d_table.len() > 1;
 
     type ChunkOut = (
         Vec<(usize, Vec<f64>, Vec<f64>, Vec<(usize, [f64; 6])>)>,
@@ -431,6 +432,11 @@ fn assemble_tl_system(
         let mut local_min_j = f64::INFINITY;
         for (ei, ek) in kin.iter().enumerate().take(hi).skip(lo) {
             let en = mesh.elements[ei].nodes();
+            let d_mat = if multi {
+                &d_table[mesh.material_index_for_element(ei)]
+            } else {
+                &d_table[0]
+            };
             let m = ek.n_nodes;
             let dim = 3 * m;
             let mut ke = vec![0.0; dim * dim];
@@ -532,7 +538,7 @@ pub fn solve_nonlinear_static(
     mesh: &VolumeMesh,
     problem: &NonlinearStaticProblem,
 ) -> Result<NonlinearStaticResult> {
-    problem.material.validate()?;
+    mesh.validate_materials(&problem.material)?;
     let n_nodes = mesh.num_nodes();
     let n_dof = 3 * n_nodes;
     let n_elem = mesh.num_elements();
@@ -547,7 +553,14 @@ pub fn solve_nonlinear_static(
     let (kin, total_gp, total_volume) = precompute_tl_kinematics(mesh)?;
     let (node_nbrs, row_ptr, col_idx) = build_nodal_csr_pattern(mesh);
     let (f_ext, _nodal_dt) = assemble_structural_rhs(mesh, &problem.material, &problem.loads, None)?;
-    let d_mat = problem.material.elasticity_matrix_voigt();
+    let d_table: Vec<[[f64; 6]; 6]> = if mesh.is_multi_material() {
+        mesh.materials
+            .iter()
+            .map(Material::elasticity_matrix_voigt)
+            .collect()
+    } else {
+        vec![problem.material.elasticity_matrix_voigt()]
+    };
 
     let mut fixed_map = vec![None::<f64>; n_dof];
     for c in &problem.constraints {
@@ -575,7 +588,7 @@ pub fn solve_nonlinear_static(
     let mut u = vec![0.0; n_dof];
     {
         let init_asm = assemble_tl_system(
-            mesh, &kin, &node_nbrs, &row_ptr, &col_idx, &u, &d_mat, total_gp,
+            mesh, &kin, &node_nbrs, &row_ptr, &col_idx, &u, &d_table, total_gp,
         );
         init_asm.kt.check_constraint_sufficiency(3, &fixed_dofs)?;
     }
@@ -625,7 +638,7 @@ pub fn solve_nonlinear_static(
         for iter in 0..problem.config.max_nr_iters {
             step_iters = iter + 1;
             let mut asm = assemble_tl_system(
-                mesh, &kin, &node_nbrs, &row_ptr, &col_idx, &u_trial, &d_mat, total_gp,
+                mesh, &kin, &node_nbrs, &row_ptr, &col_idx, &u_trial, &d_table, total_gp,
             );
             if asm.min_det_f <= 1e-6 || !asm.min_det_f.is_finite() {
                 converged = false;
@@ -676,7 +689,7 @@ pub fn solve_nonlinear_static(
 
             if iter + 1 == problem.config.max_nr_iters {
                 let asm_end = assemble_tl_system(
-                    mesh, &kin, &node_nbrs, &row_ptr, &col_idx, &u_trial, &d_mat, total_gp,
+                    mesh, &kin, &node_nbrs, &row_ptr, &col_idx, &u_trial, &d_table, total_gp,
                 );
                 let mut r_sq = 0.0;
                 for dof in 0..n_dof {
@@ -1015,7 +1028,7 @@ mod tests {
     #[test]
     fn test_tl_tangent_exact_finite_diff_and_rotation_invariance() {
         let mat = lookup_material("CFRP").unwrap().with_fiber_angle_deg(30.0);
-        let d = mat.elasticity_matrix_voigt();
+        let d = [mat.elasticity_matrix_voigt()];
         let mesh = VolumeMesh::structured_hex8_box(Vec3::ZERO, Vec3::new(0.2, 0.1, 0.15), 1, 1, 1);
         let (kin, total_gp, _) = precompute_tl_kinematics(&mesh).unwrap();
         let (nbrs, row_ptr, col_idx) = build_nodal_csr_pattern(&mesh);

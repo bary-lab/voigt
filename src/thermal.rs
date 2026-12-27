@@ -109,15 +109,12 @@ fn assemble_thermal_system(
     mesh: &VolumeMesh,
     problem: &ThermalProblem,
 ) -> Result<AssembledThermal> {
-    problem.material.validate()?;
+    mesh.validate_materials(&problem.material)?;
     let n = mesh.num_nodes();
     let n_elem = mesh.num_elements();
     if n == 0 || n_elem == 0 {
         return Err(VoigtError::Mesh("Cannot solve thermal on empty mesh".into()));
     }
-
-    let k_cond = problem.material.thermal_conductivity;
-    let rho_cp = problem.material.density * problem.material.specific_heat;
 
     type ThChunk = Result<(Vec<(usize, usize, f64)>, Vec<(usize, usize, f64)>, Vec<f64>)>;
     let chunks: Vec<ThChunk> = parallel_range_map(n_elem, 128, |lo, hi| {
@@ -126,6 +123,9 @@ fn assemble_thermal_system(
         let mut vol_per_elem = Vec::with_capacity(hi - lo);
         for ei in lo..hi {
             let elem = &mesh.elements[ei];
+            let mat_e = mesh.material_for_element(ei, &problem.material);
+            let k_cond = mat_e.thermal_conductivity;
+            let rho_cp = mat_e.density * mat_e.specific_heat;
             let (ke, ce, vol) = element_thermal_matrices(elem, &mesh.nodes, k_cond, rho_cp)?;
             vol_per_elem.push(vol);
             let en = elem.nodes();

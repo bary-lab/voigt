@@ -235,3 +235,16 @@
 - **黄金解析基准与全红线验收**：
   - 新增 `golden_harmonic_frf_resonant_magnification_and_fatigue_goodman`（实测共振放大 `24.96x` vs 精确 `25.00x`，误差 **0.15%**，相位 `90.0°`；Goodman/Soderberg 安全系数误差 **0.0000%**）与 `golden_step_ap242_import_dsl_solve_and_mcp`（完整 STEP AP242 水密导入 → 轴承孔静力 + 疲劳 + FRF HTML5 闭环）。
   - 全量验收：`RUSTFLAGS="-D warnings" cargo clippy --all-targets -- -D warnings` 零警告、`RUSTFLAGS="-D warnings" cargo test` **53/53 全绿**、`release-lite` 体积 **865 KB**（严格 `<= 920 KB`）、`release` 体积 **1.27 MB**。
+
+
+## v3.5.0 — 真多材料装配体（双金属片热膨胀失配弯曲）与隐式 Newmark-$\beta$ 瞬态结构动力学求解器
+- **真多材料装配体引擎（`src/mesh.rs`, `src/element.rs`, `src/structural.rs`, `src/thermal.rs`, `src/modal.rs`, `src/plastic.rs`, `src/nonlinear.rs`, `src/dsl.rs`）**：
+  - 在 `VolumeMesh` 新增可选逐单元材料索引 `material_ids: Option<Vec<usize>>` 与材料表 `materials: Vec<Material>`（单材料零开销 100% 向后兼容），并提供 `assign_material_box`、`material_for_element`、`validate_materials` 与精确多材料总质量计算。
+  - 在 `.vgt` DSL 新增 `region(box=[x0,y0,z0, x1,y1,z1], material=Copper_C110)` 区域材料声明语法，全链路贯通静力学（含重力/热载荷/ZZ 误差/多材料最小安全系数）、稳态/瞬态热传导、热力耦合、模态、谐响应、J2 弹塑性、Total Lagrangian 大变形与瞬态动力学求解器。
+- **隐式 Newmark-$\beta$ 瞬态结构动力学求解器（`src/dynamics.rs`）**：
+  - 实现无条件稳定 3D 隐式 Newmark-$\beta$（$\beta=0.25, \gamma=0.5$）时间积分求解器：支持 Rayleigh 阻尼（$\mathbf{C}=\alpha_M\mathbf{M}+\beta_K\mathbf{K}$，自动以一阶固有频率 $\omega_1$ 锚定 $\alpha_M=\zeta\omega_1,\;\beta_K=\zeta/\omega_1$）、预分解恒定有效刚度矩阵 $\mathbf{K}_{\text{eff}}=(1+a_1\beta_K)\mathbf{K}+(a_0+a_1\alpha_M)\mathbf{M}$（小规模 `SkylineLdlt` 一次分解重复回代，大规模复用 `Ic0`/`Amg`/`BlockJacobi` PCG）、初始加速度 $\mathbf{M}\mathbf{a}_0=g(0)\mathbf{F}_0$、以及 `step` / `impulse` / `half_sine` / `sine` 四种时变载荷曲线。
+  - 全链路接入 `.vgt` DSL（`solve: transient_dynamic(duration=0.05s, steps=50, load_type=step, damping=0.02)`，支持 `s`/`ms` 时间单位）、JSON（`time_history` 峰值位移/应力与峰值时刻）、VTU、零 CDN HTML5 3D 交互查看器（内嵌交互式时程响应 SVG 曲线）、`eval` 审计与 MCP 工具。
+- **黄金解析基准与全红线验收**：
+  - 新增 `golden_timoshenko_bimetal_strip_thermal_curvature`（`Steel_304` + `Al6061_T6` 双金属片 $\Delta T=100^\circ\text{C}$，实测端部挠度 `4.4293 mm` vs Timoshenko 精确解 `4.4061 mm`，误差 **0.53%**，远优于 `< 3.5%` 门槛；同步验证多材料热力耦合 DSL `region(box=..., material=Copper_C110)`）。
+  - 新增 `golden_newmark_transient_dynamics_daf_and_damped_period`（实测无阻尼阶跃 $DAF = 2.000$ 误差 **0.02%**，有阻尼 $\zeta=0.08$ 超调 $DAF = 1.776$ 误差 **0.06%**，阻尼周期 $T_d = 61.60\,\text{ms}$ vs `62.06 ms` 误差 **0.74%**，远优于 `< 2.5%` 门槛；同步验证 DSL/MCP/HTML5 时程曲线闭环）。
+  - 全量验收：`#![forbid(unsafe_code)]`、生产代码 `0 unwrap/expect`、唯一外部依赖 `flate2`、`RUSTFLAGS="-D warnings" cargo clippy --all-targets -- -D warnings` 零警告、`RUSTFLAGS="-D warnings" cargo test` **55/55 全绿**、`release-lite` 单文件体积 **881 KB**（`902,160 bytes`，严格 `<= 950 KB`）、`release` **1.30 MB**（`1,361,984 bytes`）。

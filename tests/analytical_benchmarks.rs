@@ -1605,3 +1605,237 @@ END-ISO-10303-21;
     let _ = std::fs::remove_file(&tmp_stp);
     let _ = std::fs::remove_file(&tmp_html);
 }
+
+/// Golden Benchmark 16: Multi-Material Assembly — Timoshenko (1925) Bi-Metal Strip Thermal Curvature!
+/// Bonded Steel_304 (bottom) + Al6061_T6 (top) cantilever strip under uniform DeltaT = +100 C.
+/// Exact analytical curvature:
+///   kappa = 6*(alpha2 - alpha1)*dT*(1+m)^2 / (h * [3*(1+m)^2 + (1+m*n)*(m^2 + 1/(m*n))])
+///   w_tip = kappa * L^2 / 2  (< 3.5% error!).
+#[test]
+fn golden_timoshenko_bimetal_strip_thermal_curvature() {
+    use voigt::dsl::{SimulationOutcome, execute_spec, parse_dsl};
+
+    let steel = lookup_material("Steel_304").unwrap(); // bottom layer (lower CTE: 17.3e-6 /K, E1 = 193 GPa)
+    let alu = lookup_material("Al6061_T6").unwrap(); // top layer (higher CTE: 23.6e-6 /K, E2 = 68.9 GPa)
+
+    let l = 0.20;
+    let h = 0.004; // 2mm Steel + 2mm Aluminum
+    let b = 0.004; // narrow strip matching Timoshenko 1D beam assumption
+    let dt = 100.0; // +100 C uniform heating
+
+    let m = 1.0_f64; // equal layer thickness ratio a1/a2 = 1
+    let n = steel.youngs_modulus / alu.youngs_modulus;
+    let d_alpha = alu.thermal_expansion - steel.thermal_expansion;
+    let kappa_exact = 6.0 * d_alpha * dt * (1.0 + m).powi(2)
+        / (h * (3.0 * (1.0 + m).powi(2) + (1.0 + m * n) * (m * m + 1.0 / (m * n))));
+    let w_exact = 0.5 * kappa_exact * l * l; // downward (-Y) bending since top layer expands more!
+
+    let mut mesh = VolumeMesh::structured_hex8_box(Vec3::ZERO, Vec3::new(l, h, b), 20, 4, 2);
+    let assigned = mesh.assign_material_box(
+        Vec3::new(0.0, 0.5 * h, 0.0),
+        Vec3::new(l, h, b),
+        &steel,
+        alu.clone(),
+    );
+    assert_eq!(assigned, mesh.num_elements() / 2);
+    assert!(mesh.is_multi_material());
+
+    let mut prob = StaticProblem::new(steel.clone());
+    // Root clamp allowing free lateral thermal expansion at x=0 (ux=0 on x=0; mid-point pins for y, z)
+    for (i, p) in mesh.nodes.iter().enumerate() {
+        if p.x.abs() < 1e-9 {
+            let on_mid_y = (p.y - 0.5 * h).abs() < 1e-6;
+            let on_mid_z = (p.z - 0.5 * b).abs() < 1e-6;
+            prob.constraints.push(NodeConstraint {
+                node: i,
+                mask: [true, on_mid_y, on_mid_z],
+                values: [0.0; 3],
+            });
+        }
+    }
+    prob.loads.push(StructuralLoad::ThermalField {
+        nodal_temp_c: vec![20.0 + dt; mesh.num_nodes()],
+        ref_temp_c: 20.0,
+    });
+    let res = solve_static(&mesh, &prob).unwrap();
+
+    // Verify exact multi-material mass (50% Steel + 50% Aluminum)
+    let expected_mass = 0.5 * l * h * b * (steel.density + alu.density);
+    assert!((res.total_mass_kg - expected_mass).abs() / expected_mass < 1e-6);
+
+    let tip_nodes = mesh.select_nodes(|_, p| (p.x - l).abs() < 1e-9);
+    let w_num: f64 = tip_nodes
+        .iter()
+        .map(|&i| -res.displacements[i].y)
+        .sum::<f64>()
+        / tip_nodes.len() as f64;
+    let err = (w_num - w_exact).abs() / w_exact;
+    println!(
+        "[Bi-Metal Timoshenko] w_exact={:.4}mm vs FEM={:.4}mm (err={:.2}%) | max_VM={:.1} MPa | mass={:.5} kg",
+        w_exact * 1e3,
+        w_num * 1e3,
+        err * 100.0,
+        res.max_von_mises * 1e-6,
+        res.total_mass_kg
+    );
+    assert!(
+        err < 0.035,
+        "Timoshenko bi-metal thermal tip deflection err {:.2}% >= 3.5%",
+        err * 100.0
+    );
+
+    // Also verify multi-material `.vgt` DSL `region(box=..., material=Copper_C110)` end-to-end!
+    let dsl_mm = r#"
+        model "copper_alu_plate" {
+          geometry: box(100mm, 20mm, 40mm)
+          mesh: hex8(size=10mm)
+          material: Al6061_T6
+          region(box=[0mm, 0mm, 0mm, 100mm, 10mm, 40mm], material=Copper_C110)
+          temp(face="bottom", value=100C)
+          convection(face="top", h=80W/m2K, ambient=25C)
+          fix(face="left")
+          solve: thermo_elastic(ref_temp=25C, safety_factor=2.0)
+        }
+    "#;
+    let exec_mm = execute_spec(parse_dsl(dsl_mm).unwrap(), None).unwrap();
+    assert!(exec_mm.mesh.is_multi_material());
+    match &exec_mm.outcome {
+        SimulationOutcome::ThermoElastic(th, st) => {
+            assert!(th.max_temp_c > th.min_temp_c);
+            assert!(st.max_von_mises > 1.0e6);
+        }
+        _ => panic!("expected ThermoElastic"),
+    }
+}
+
+/// Golden Benchmark 17: Implicit Newmark-beta Transient Structural Dynamics —
+/// Exact Undamped Step-Load DAF = 2.00 & Exact Damped Period T_d = 2*pi / (w1*sqrt(1-zeta^2)) (< 2.5% error).
+#[test]
+fn golden_newmark_transient_dynamics_daf_and_damped_period() {
+    use voigt::dynamics::{
+        DynamicLoadProfile, TransientDynamicProblem, solve_transient_dynamic,
+    };
+    use voigt::mcp::handle_mcp_message;
+    use voigt::modal::{ModalProblem, PointMass, solve_modal};
+
+    let mat = lookup_material("Al6061_T6").unwrap();
+    let l: f64 = 1.0;
+    let h: f64 = 0.04;
+    let b: f64 = 0.06;
+    let mesh = VolumeMesh::structured_hex8_box(Vec3::ZERO, Vec3::new(l, h, b), 14, 2, 2);
+    let fixed = mesh.select_nodes(|_, p| p.x.abs() < 1e-9);
+    let tip_faces = mesh.select_faces(|f| (f.centroid.x - l).abs() < 1e-6);
+    let tip_nodes = mesh.select_nodes(|_, p| (p.x - l).abs() < 1e-9);
+    let per_mass = 5.0 / tip_nodes.len() as f64;
+    let point_masses: Vec<PointMass> = tip_nodes
+        .iter()
+        .map(|&node| PointMass {
+            node,
+            mass_kg: per_mass,
+        })
+        .collect();
+
+    // 1. Reference static deflection & fundamental natural frequency f1
+    let mut sprob = StaticProblem::new(mat.clone());
+    sprob.fix_nodes(&fixed);
+    sprob.loads.push(StructuralLoad::TotalFaceForce {
+        face_indices: tip_faces.clone(),
+        total_force: Vec3::new(0.0, -200.0, 0.0),
+    });
+    let sres = solve_static(&mesh, &sprob).unwrap();
+    let static_disp = sres.max_displacement;
+
+    let mut mprob = ModalProblem::new(mat.clone(), 1);
+    mprob.fix_nodes(&fixed);
+    mprob.point_masses = point_masses.clone();
+    let mres = solve_modal(&mesh, &mprob).unwrap();
+    let f1 = mres.modes[0].frequency_hz;
+
+    // 2. Undamped Step Load (zeta = 0.0): exact SDOF DAF = 2.000!
+    let mut dprob_undamped =
+        TransientDynamicProblem::new(mat.clone(), 0.09, 120, DynamicLoadProfile::Step, 0.0);
+    dprob_undamped.fix_nodes(&fixed);
+    dprob_undamped.point_masses = point_masses.clone();
+    dprob_undamped.loads.push(StructuralLoad::TotalFaceForce {
+        face_indices: tip_faces.clone(),
+        total_force: Vec3::new(0.0, -200.0, 0.0),
+    });
+    let dres_u = solve_transient_dynamic(&mesh, &dprob_undamped).unwrap();
+    let daf_num = dres_u.peak_displacement_m / static_disp;
+    let err_daf = (daf_num - 2.0).abs() / 2.0;
+
+    // 3. Damped Step Load (zeta = 0.08): exact damped period Td = 1 / (f1 * sqrt(1 - zeta^2))
+    //    & exact damped step overshoot = 1 + exp(-pi*zeta/sqrt(1-zeta^2))!
+    let zeta = 0.08_f64;
+    let td_exact = 1.0 / (f1 * (1.0 - zeta * zeta).sqrt());
+    let overshoot_exact = 1.0 + (-std::f64::consts::PI * zeta / (1.0 - zeta * zeta).sqrt()).exp();
+
+    let mut dprob_damped =
+        TransientDynamicProblem::new(mat, 0.16, 200, DynamicLoadProfile::Step, zeta);
+    dprob_damped.fix_nodes(&fixed);
+    dprob_damped.point_masses = point_masses;
+    dprob_damped.loads.push(StructuralLoad::TotalFaceForce {
+        face_indices: tip_faces,
+        total_force: Vec3::new(0.0, -200.0, 0.0),
+    });
+    let dres_d = solve_transient_dynamic(&mesh, &dprob_damped).unwrap();
+    let daf_damped = dres_d.peak_displacement_m / static_disp;
+    let err_overshoot = (daf_damped - overshoot_exact).abs() / overshoot_exact;
+
+    // Extract local maxima of max_displacement_m to measure exact damped oscillation period T_d
+    let hist = &dres_d.time_history;
+    let mut peaks_t = Vec::new();
+    for i in 1..(hist.len() - 1) {
+        if hist[i].max_displacement_m > hist[i - 1].max_displacement_m
+            && hist[i].max_displacement_m >= hist[i + 1].max_displacement_m
+            && hist[i].max_displacement_m > static_disp
+        {
+            peaks_t.push(hist[i].time_s);
+        }
+    }
+    assert!(peaks_t.len() >= 2, "Expected >= 2 damped oscillation peaks");
+    let td_num = peaks_t[1] - peaks_t[0];
+    let err_td = (td_num - td_exact).abs() / td_exact;
+
+    println!(
+        "[Newmark Dynamics] Undamped DAF={daf_num:.3} (exact 2.000, err={:.2}%) | Damped(zeta=0.08) DAF={daf_damped:.3} (exact {overshoot_exact:.3}, err={:.2}%), Td={:.2}ms (exact {:.2}ms, err={:.2}%)",
+        err_daf * 100.0,
+        err_overshoot * 100.0,
+        td_num * 1e3,
+        td_exact * 1e3,
+        err_td * 100.0
+    );
+    assert!(err_daf < 0.025, "Undamped DAF err {:.2}% >= 2.5%", err_daf * 100.0);
+    assert!(
+        err_overshoot < 0.025,
+        "Damped overshoot err {:.2}% >= 2.5%",
+        err_overshoot * 100.0
+    );
+    assert!(err_td < 0.025, "Damped period Td err {:.2}% >= 2.5%", err_td * 100.0);
+
+    // 4. DSL + MCP + zero-CDN HTML5 Time-History Viewer integration check (half-sine impact pulse)
+    let tmp_html = std::env::temp_dir().join("voigt_v35_newmark.html");
+    let tmp_html_str = tmp_html.to_string_lossy().replace('\\', "\\\\");
+    let dsl_dyn = r#"model "impact_beam" {
+  geometry: box(300mm, 30mm, 30mm)
+  mesh: hex8(size=30mm)
+  material: Al6061_T6
+  fix(face="left")
+  load(face="right", force=[0, -500N, 0])
+  solve: transient_dynamic(duration=20ms, steps=30, load_type=half_sine, damping=0.02)
+}"#;
+    let escaped = dsl_dyn
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n");
+    let req = format!(
+        r#"{{"jsonrpc":"2.0","id":35,"method":"tools/call","params":{{"name":"voigt_solve","arguments":{{"dsl":"{escaped}","out_html":"{tmp_html_str}"}}}}}}"#
+    );
+    let resp = handle_mcp_message(&req).unwrap().to_json_string();
+    assert!(resp.contains("transient_dynamic_newmark"));
+    assert!(resp.contains("time_history"));
+    let html = std::fs::read_to_string(&tmp_html).unwrap();
+    assert!(html.contains("Time History") && html.contains("<polyline"));
+    assert!(!html.contains("https://") && !html.contains("http://"));
+    let _ = std::fs::remove_file(&tmp_html);
+}

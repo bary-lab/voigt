@@ -1,5 +1,8 @@
 use std::path::Path;
 
+use crate::dynamics::{
+    DynamicLoadProfile, TransientDynamicProblem, TransientDynamicResult, solve_transient_dynamic,
+};
 use crate::error::{Result, VoigtError};
 use crate::geometry::{NamedHole, ParametricPart, SdfNode, TriMesh, builtin_part};
 use crate::harmonic::{FatigueSpec, HarmonicProblem, HarmonicResult, solve_harmonic};
@@ -60,6 +63,13 @@ pub enum SolveSpec {
         damping_ratio: f64,
         num_points: usize,
         num_modes: usize,
+    },
+    TransientDynamic {
+        duration_s: f64,
+        num_steps: usize,
+        load_profile: DynamicLoadProfile,
+        damping_ratio: f64,
+        target_fos: f64,
     },
     TopOpt {
         volume_fraction: f64,
@@ -137,6 +147,15 @@ pub enum DslStatement {
     },
 }
 
+/// Box-bounded multi-material region specification (`region(box=[x0,y0,z0, x1,y1,z1], material=...)`).
+#[derive(Debug, Clone)]
+pub struct MaterialRegionSpec {
+    pub min: Vec3,
+    pub max: Vec3,
+    pub material_id: String,
+    pub orientation_deg: [f64; 3],
+}
+
 #[derive(Debug, Clone)]
 pub struct SimulationSpec {
     pub name: String,
@@ -146,6 +165,7 @@ pub struct SimulationSpec {
     pub surface_snap: bool,
     pub material_id: String,
     pub orientation_deg: [f64; 3],
+    pub material_regions: Vec<MaterialRegionSpec>,
     pub adaptive: Option<AdaptiveConfig>,
     pub fatigue: Option<FatigueSpec>,
     pub statements: Vec<DslStatement>,
@@ -162,6 +182,7 @@ pub enum SimulationOutcome {
     ThermoElastic(ThermalResult, StaticResult),
     Modal(ModalResult),
     Harmonic(Box<HarmonicResult>),
+    TransientDynamic(Box<TransientDynamicResult>),
     TopOpt(Box<TopOptResult>),
 }
 
@@ -183,6 +204,7 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
     let mut surface_snap = true;
     let mut material_id = "Al6061_T6".to_string();
     let mut orientation_deg = [0.0; 3];
+    let mut material_regions = Vec::new();
     let mut adaptive: Option<AdaptiveConfig> = None;
     let mut fatigue: Option<FatigueSpec> = None;
     let mut statements = Vec::new();
@@ -410,6 +432,40 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
                         surface_factor: ka,
                     });
                 }
+                "region" => {
+                    let box_str = args.get("box").ok_or_else(|| {
+                        VoigtError::Parse(format!(
+                            "Line {}: region() requires box=[x0,y0,z0, x1,y1,z1]",
+                            line_no + 1
+                        ))
+                    })?;
+                    let (bmin, bmax) = parse_box6_expr(box_str, line_no + 1)?;
+                    let mat_raw = args.get("material").ok_or_else(|| {
+                        VoigtError::Parse(format!(
+                            "Line {}: region() requires material=...",
+                            line_no + 1
+                        ))
+                    })?;
+                    let mut r_ori = [0.0; 3];
+                    let r_mat_id = if let Some((mn, margs)) = split_call(mat_raw) {
+                        let mmap = parse_named_args(margs, line_no + 1)?;
+                        if let Some(ang) = mmap.get("angle").or_else(|| mmap.get("fiber_angle")) {
+                            r_ori = [0.0, 0.0, parse_value_with_unit(ang, line_no + 1)?];
+                        }
+                        if let Some(ori) = mmap.get("orientation") {
+                            r_ori = parse_vec3_expr(ori, line_no + 1)?.to_array();
+                        }
+                        unquote(mn).unwrap_or_else(|| mn.to_string())
+                    } else {
+                        unquote(mat_raw).unwrap_or_else(|| mat_raw.to_string())
+                    };
+                    material_regions.push(MaterialRegionSpec {
+                        min: bmin,
+                        max: bmax,
+                        material_id: r_mat_id,
+                        orientation_deg: r_ori,
+                    });
+                }
                 "pressure" => {
                     let anchor = get_anchor(&args, line_no + 1)?;
                     let p_str = args.get("value").or_else(|| args.get("pressure")).ok_or_else(
@@ -497,6 +553,7 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
         surface_snap,
         material_id,
         orientation_deg,
+        material_regions,
         adaptive,
         fatigue,
         statements,
@@ -606,7 +663,11 @@ pub fn execute_spec(spec: SimulationSpec, base_dir: Option<&Path>) -> Result<Exe
             smooth_iters: if spec.surface_snap { 6 } else { 0 },
             ..Default::default()
         };
-        let mesh = loaded.build_mesh(&mesh_cfg)?;
+        let mut mesh = loaded.build_mesh(&mesh_cfg)?;
+        for reg in &spec.material_regions {
+            let reg_mat = lookup_material(&reg.material_id)?.with_orientation_deg(reg.orientation_deg);
+            mesh.assign_material_box(reg.min, reg.max, &material, reg_mat);
+        }
         let outcome = run_solve_on_mesh(&spec, &material, &mesh, &holes)?;
 
         if let Some(amr) = spec.adaptive {
@@ -872,6 +933,25 @@ fn run_solve_on_mesh(
             prob.num_points = *num_points;
             prob.num_modes = *num_modes;
             SimulationOutcome::Harmonic(Box::new(solve_harmonic(mesh, &prob)?))
+        }
+        SolveSpec::TransientDynamic {
+            duration_s,
+            num_steps,
+            load_profile,
+            damping_ratio,
+            ..
+        } => {
+            let mut prob = TransientDynamicProblem::new(
+                material.clone(),
+                *duration_s,
+                *num_steps,
+                *load_profile,
+                *damping_ratio,
+            );
+            prob.constraints = constraints;
+            prob.loads = struct_loads;
+            prob.point_masses = point_masses;
+            SimulationOutcome::TransientDynamic(Box::new(solve_transient_dynamic(mesh, &prob)?))
         }
         SolveSpec::TopOpt {
             volume_fraction,
@@ -1396,6 +1476,64 @@ fn parse_solve_expr(val: &str, line_no: usize) -> Result<SolveSpec> {
                     num_modes: modes.max(1),
                 })
             }
+            "transient_dynamic" | "dynamic" | "newmark" | "impact" => {
+                let duration_s = map
+                    .get("duration")
+                    .or_else(|| map.get("time"))
+                    .map(|s| parse_value_with_unit(s, line_no))
+                    .transpose()?
+                    .unwrap_or(0.05);
+                let num_steps = map
+                    .get("steps")
+                    .map(|s| parse_value_with_unit(s, line_no))
+                    .transpose()?
+                    .unwrap_or(50.0) as usize;
+                let damping = map
+                    .get("damping")
+                    .or_else(|| map.get("zeta"))
+                    .map(|s| parse_value_with_unit(s, line_no))
+                    .transpose()?
+                    .unwrap_or(0.02);
+                let pulse_s = map
+                    .get("pulse")
+                    .or_else(|| map.get("pulse_duration"))
+                    .map(|s| parse_value_with_unit(s, line_no))
+                    .transpose()?
+                    .unwrap_or(duration_s * 0.25);
+                let freq_hz = map
+                    .get("freq")
+                    .map(|s| parse_value_with_unit(s, line_no))
+                    .transpose()?
+                    .unwrap_or(20.0);
+                let lt = map
+                    .get("load_type")
+                    .or_else(|| map.get("profile"))
+                    .map(|s| unquote(s).unwrap_or_else(|| s.clone()).to_ascii_lowercase())
+                    .unwrap_or_else(|| "step".into());
+                let load_profile = match lt.as_str() {
+                    "impulse" => DynamicLoadProfile::Impulse {
+                        pulse_duration_s: pulse_s,
+                    },
+                    "half_sine" | "halfsine" | "shock" | "drop" => DynamicLoadProfile::HalfSine {
+                        pulse_duration_s: pulse_s,
+                    },
+                    "sine" | "harmonic" => DynamicLoadProfile::Sine { freq_hz },
+                    _ => DynamicLoadProfile::Step,
+                };
+                let fos = map
+                    .get("safety_factor")
+                    .or_else(|| map.get("fos"))
+                    .map(|s| parse_value_with_unit(s, line_no))
+                    .transpose()?
+                    .unwrap_or(2.0);
+                Ok(SolveSpec::TransientDynamic {
+                    duration_s: duration_s.max(1e-6),
+                    num_steps: num_steps.max(2),
+                    load_profile,
+                    damping_ratio: damping.clamp(0.0, 0.99),
+                    target_fos: fos,
+                })
+            }
             "topopt" | "simp" => {
                 let vf = map
                     .get("volume")
@@ -1442,6 +1580,33 @@ fn parse_solve_expr(val: &str, line_no: usize) -> Result<SolveSpec> {
             ))),
         }
     }
+}
+
+fn parse_box6_expr(s: &str, line_no: usize) -> Result<(Vec3, Vec3)> {
+    let t = s.trim();
+    let inner = t
+        .strip_prefix('[')
+        .and_then(|r| r.strip_suffix(']'))
+        .ok_or_else(|| {
+            VoigtError::Parse(format!(
+                "Line {line_no}: expected [x0,y0,z0, x1,y1,z1] box, got '{s}'"
+            ))
+        })?;
+    let parts = split_top_level_commas(inner);
+    if parts.len() != 6 {
+        return Err(VoigtError::Parse(format!(
+            "Line {line_no}: box region requires 6 coordinates, got {}",
+            parts.len()
+        )));
+    }
+    let vals: Vec<f64> = parts
+        .iter()
+        .map(|p| parse_value_with_unit(p, line_no))
+        .collect::<Result<_>>()?;
+    Ok((
+        Vec3::new(vals[0], vals[1], vals[2]),
+        Vec3::new(vals[3], vals[4], vals[5]),
+    ))
 }
 
 fn parse_vec3_expr(s: &str, line_no: usize) -> Result<Vec3> {
@@ -1494,9 +1659,9 @@ pub fn parse_value_with_unit(raw: &str, line_no: usize) -> Result<f64> {
     })?;
     let unit = s[num_end..].trim();
     let mult = match unit {
-        "" | "m" | "N" | "Pa" | "W" | "C" | "degC" | "K" | "kg" | "Hz" | "W/m2" | "W/m2K"
+        "" | "m" | "s" | "N" | "Pa" | "W" | "C" | "degC" | "K" | "kg" | "Hz" | "W/m2" | "W/m2K"
         | "deg" | "%" => 1.0,
-        "mm" | "mN" | "g" => 1e-3,
+        "mm" | "ms" | "mN" | "g" => 1e-3,
         "cm" => 1e-2,
         "kN" | "kPa" | "kW" => 1e3,
         "MPa" => 1e6,

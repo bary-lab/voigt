@@ -1207,17 +1207,42 @@ pub fn compute_zz_error_estimator(
     incompatible_modes: bool,
     scale_per_elem: Option<&[f64]>,
 ) -> Result<(f64, Vec<f64>)> {
-    let s_comp = mat.compliance_matrix_voigt();
     let n_elem = mesh.num_elements();
     let mut elem_e_sq = vec![0.0; n_elem];
     let mut total_e_sq = 0.0;
     let mut total_u_sq = 0.0;
+
+    let multi = mesh.is_multi_material();
+    let d_table: Vec<[[f64; 6]; 6]> = if multi {
+        mesh.materials
+            .iter()
+            .map(Material::elasticity_matrix_voigt)
+            .collect()
+    } else {
+        vec![*d]
+    };
+    let s_table: Vec<[[f64; 6]; 6]> = if multi {
+        mesh.materials
+            .iter()
+            .map(Material::compliance_matrix_voigt)
+            .collect()
+    } else {
+        vec![mat.compliance_matrix_voigt()]
+    };
 
     for (ei, elem) in mesh.elements.iter().enumerate() {
         let scale = scale_per_elem.map(|s| s[ei]).unwrap_or(1.0);
         if scale <= 1e-12 {
             continue;
         }
+        let mat_e = mesh.material_for_element(ei, mat);
+        let mid = if multi {
+            mesh.material_index_for_element(ei)
+        } else {
+            0
+        };
+        let d_e = &d_table[mid];
+        let s_comp = &s_table[mid];
         let inv_scale = 1.0 / scale;
         let mut e_sq = 0.0;
         let mut u_sq = 0.0;
@@ -1245,7 +1270,7 @@ pub fn compute_zz_error_estimator(
                     let dt = nodal_delta_t
                         .map(|t| 0.25 * (t[n[0]] + t[n[1]] + t[n[2]] + t[n[3]]))
                         .unwrap_or(0.0);
-                    let sh = stress_from_strain(d, eps, mat.thermal_expansion * dt)
+                    let sh = stress_from_strain(d_e, eps, mat_e.thermal_expansion * dt)
                         .voigt
                         .map(|v| v * scale);
                     // Integrate linear sigma* over tet using 4-pt Gauss quadrature
@@ -1260,8 +1285,8 @@ pub fn compute_zz_error_estimator(
                         }
                         let diff: [f64; 6] = std::array::from_fn(|k| s_star[k] - sh[k]);
                         let wt = det.abs() * w * inv_scale;
-                        e_sq += wt * energy_density_voigt(&diff, &s_comp);
-                        u_sq += wt * energy_density_voigt(&sh, &s_comp);
+                        e_sq += wt * energy_density_voigt(&diff, s_comp);
+                        u_sq += wt * energy_density_voigt(&sh, s_comp);
                     }
                 }
             }
@@ -1278,9 +1303,9 @@ pub fn compute_zz_error_estimator(
                             .map(|t| (0..10).map(|i| sf[i] * t[n[i]]).sum())
                             .unwrap_or(0.0);
                         let sh = stress_from_strain(
-                            d,
+                            d_e,
                             eval_strain(&grads, &n, u),
-                            mat.thermal_expansion * dt,
+                            mat_e.thermal_expansion * dt,
                         )
                         .voigt
                         .map(|v| v * scale);
@@ -1293,8 +1318,8 @@ pub fn compute_zz_error_estimator(
                         }
                         let diff: [f64; 6] = std::array::from_fn(|k| s_star[k] - sh[k]);
                         let wt = det.abs() * w * inv_scale;
-                        e_sq += wt * energy_density_voigt(&diff, &s_comp);
-                        u_sq += wt * energy_density_voigt(&sh, &s_comp);
+                        e_sq += wt * energy_density_voigt(&diff, s_comp);
+                        u_sq += wt * energy_density_voigt(&sh, s_comp);
                     }
                 }
             }
@@ -1326,7 +1351,7 @@ pub fn compute_zz_error_estimator(
                                         let g = j0_inv.mul_vec(dm[b]);
                                         grads[8 + b] = [g[0] * sc, g[1] * sc, g[2] * sc];
                                     }
-                                    accumulate_btdb(&mut k_full, 11, &grads, d, det);
+                                    accumulate_btdb(&mut k_full, 11, &grads, d_e, det);
                                 }
                             }
                         }
@@ -1390,7 +1415,7 @@ pub fn compute_zz_error_estimator(
                     let dt = nodal_delta_t
                         .map(|t| (0..8).map(|i| sf[i] * t[n[i]]).sum())
                         .unwrap_or(0.0);
-                    let sh = stress_from_strain(d, eps, mat.thermal_expansion * dt)
+                    let sh = stress_from_strain(d_e, eps, mat_e.thermal_expansion * dt)
                         .voigt
                         .map(|v| v * scale);
                     let mut s_star = [0.0; 6];
@@ -1401,8 +1426,8 @@ pub fn compute_zz_error_estimator(
                     }
                     let diff: [f64; 6] = std::array::from_fn(|k| s_star[k] - sh[k]);
                     let wt = det.abs() * inv_scale;
-                    e_sq += wt * energy_density_voigt(&diff, &s_comp);
-                    u_sq += wt * energy_density_voigt(&sh, &s_comp);
+                    e_sq += wt * energy_density_voigt(&diff, s_comp);
+                    u_sq += wt * energy_density_voigt(&sh, s_comp);
                 }
             }
         }

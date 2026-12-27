@@ -4,6 +4,7 @@ use std::fs;
 use std::path::Path;
 
 use crate::dsl::{AdaptiveStep, ExecutedSimulation, SimulationOutcome};
+use crate::dynamics::TransientDynamicResult;
 use crate::element::audit_mesh_quality;
 use crate::error::Result;
 use crate::harmonic::{FatigueResult, HarmonicResult, evaluate_fatigue};
@@ -215,6 +216,24 @@ pub fn vtu_fields_from_thermal(th: &ThermalResult, coupled: Option<&StaticResult
     f.point_scalars
         .insert(0, ("Temperature_C".into(), th.temperatures_c.clone()));
     f
+}
+
+/// Build VTU field bundle from Newmark-beta transient dynamics peak instant.
+pub fn vtu_fields_from_dynamic(td: &TransientDynamicResult) -> VtuFields {
+    let vm_mpa: Vec<f64> = td.peak_nodal_von_mises.iter().map(|&v| v * 1e-6).collect();
+    let mag_mm: Vec<f64> = td
+        .peak_displacements
+        .iter()
+        .map(|d| d.norm() * 1e3)
+        .collect();
+    VtuFields {
+        point_scalars: vec![
+            ("PeakVonMises_MPa".into(), vm_mpa),
+            ("PeakDisplacement_mm".into(), mag_mm),
+        ],
+        point_vectors: vec![("PeakDisplacement_m".into(), td.peak_displacements.clone())],
+        cell_scalars: Vec::new(),
+    }
 }
 
 /// Build VTU field bundle from harmonic FRF peak resonance results.
@@ -493,6 +512,68 @@ pub fn nonlinear_static_result_to_json(
         })
         .collect();
     m.insert("load_steps".into(), JsonValue::Array(steps_arr));
+    JsonValue::Object(m)
+}
+
+/// Serialize an Implicit Newmark-beta Transient Structural Dynamics result to JSON.
+pub fn transient_dynamic_result_to_json(
+    model_name: &str,
+    mesh: &VolumeMesh,
+    mat: &Material,
+    td: &TransientDynamicResult,
+) -> JsonValue {
+    let mut m = BTreeMap::new();
+    m.insert("schema".into(), JsonValue::String("voigt.report.v1".into()));
+    m.insert(
+        "analysis".into(),
+        JsonValue::String("transient_dynamic_newmark".into()),
+    );
+    m.insert("model".into(), JsonValue::String(model_name.into()));
+    m.insert("material".into(), JsonValue::String(mat.id.clone()));
+    m.insert("nodes".into(), JsonValue::Number(mesh.num_nodes() as f64));
+    m.insert("elements".into(), JsonValue::Number(mesh.num_elements() as f64));
+    m.insert("duration_s".into(), JsonValue::Number(round6(td.duration_s)));
+    m.insert("dt_s".into(), JsonValue::Number(round6(td.dt_s)));
+    m.insert("damping_ratio".into(), JsonValue::Number(round6(td.damping_ratio)));
+    m.insert(
+        "load_profile".into(),
+        JsonValue::String(td.load_profile_name.clone()),
+    );
+    m.insert("peak_time_s".into(), JsonValue::Number(round6(td.peak_time_s)));
+    m.insert(
+        "peak_displacement_mm".into(),
+        JsonValue::Number(round6(td.peak_displacement_m * 1e3)),
+    );
+    m.insert(
+        "peak_von_mises_mpa".into(),
+        JsonValue::Number(round4(td.peak_von_mises_pa * 1e-6)),
+    );
+    m.insert(
+        "min_safety_factor".into(),
+        JsonValue::Number(round4(td.min_safety_factor)),
+    );
+    let hist: Vec<JsonValue> = td
+        .time_history
+        .iter()
+        .map(|s| {
+            let mut sm = BTreeMap::new();
+            sm.insert("step".into(), JsonValue::Number(s.step as f64));
+            sm.insert("time_s".into(), JsonValue::Number(round6(s.time_s)));
+            sm.insert("load_scale".into(), JsonValue::Number(round4(s.load_scale)));
+            sm.insert(
+                "max_displacement_mm".into(),
+                JsonValue::Number(round6(s.max_displacement_m * 1e3)),
+            );
+            sm.insert(
+                "probe_displacement_mm".into(),
+                JsonValue::Number(round6(s.probe_displacement_m * 1e3)),
+            );
+            JsonValue::Object(sm)
+        })
+        .collect();
+    m.insert("time_history".into(), JsonValue::Array(hist));
+    m.insert("solver".into(), JsonValue::String(td.solver_name.clone()));
+    m.insert("solve_time_ms".into(), JsonValue::Number(round4(td.solve_time_ms)));
     JsonValue::Object(m)
 }
 
@@ -1096,6 +1177,39 @@ pub fn write_html_for_executed(path: &Path, exec: &ExecutedSimulation) -> Result
             };
             write_html_viewer(path, &exec.mesh, &mag_mm, Some(&hm.peak_displacements), &meta)
         }
+        SimulationOutcome::TransientDynamic(td) => {
+            let vm_mpa: Vec<f64> = td.peak_nodal_von_mises.iter().map(|&v| v * 1e-6).collect();
+            let th_svg = build_time_history_svg(td);
+            let meta = HtmlViewerMeta {
+                title,
+                analysis: format!(
+                    "Newmark-beta Dynamics ({}, peak {:.1}ms)",
+                    td.load_profile_name,
+                    td.peak_time_s * 1e3
+                ),
+                material: mat_id,
+                field_name: "Peak Von Mises".into(),
+                unit: "MPa".into(),
+                min_val: 0.0,
+                max_val: (td.peak_von_mises_pa * 1e-6).max(1e-4),
+                fos: Some(td.min_safety_factor),
+                zz_error_pct: None,
+                max_disp_mm: td.peak_displacement_m * 1e3,
+                hotspot_mm: [
+                    td.peak_von_mises_pos.x * 1e3,
+                    td.peak_von_mises_pos.y * 1e3,
+                    td.peak_von_mises_pos.z * 1e3,
+                ],
+                default_deform_scale: auto_deform_scale(&exec.mesh, td.peak_displacement_m),
+                solver: td.solver_name.clone(),
+                extra_kpi: Some((
+                    "Peak Time".into(),
+                    format!("{:.2} ms", td.peak_time_s * 1e3),
+                )),
+                extra_svg: Some(th_svg),
+            };
+            write_html_viewer(path, &exec.mesh, &vm_mpa, Some(&td.peak_displacements), &meta)
+        }
         SimulationOutcome::TopOpt(tp) => {
             let r = &tp.optimized_static;
             let vm: Vec<f64> = r.nodal_von_mises.iter().map(|&v| v * 1e-6).collect();
@@ -1154,6 +1268,30 @@ fn build_frf_svg(hm: &HarmonicResult) -> String {
         <text x='8' y='14' fill='#94a3b8' font-size='9'>Peak {:.1}Hz (Q={:.1}x)</text>\
         </svg></div>",
         f_min, f_max, hm.peak_freq_hz, hm.peak_amplification_q
+    )
+}
+
+fn build_time_history_svg(td: &TransientDynamicResult) -> String {
+    if td.time_history.len() < 2 {
+        return String::new();
+    }
+    let t_max = td.duration_s.max(1e-9);
+    let d_max = td.peak_displacement_m.max(1e-12);
+    let mut pts = String::new();
+    for s in &td.time_history {
+        let x = 8.0 + (s.time_s / t_max) * 244.0;
+        let y = 78.0 - (s.max_displacement_m / d_max).clamp(0.0, 1.0) * 66.0;
+        let _ = write!(pts, "{x:.1},{y:.1} ");
+    }
+    format!(
+        "<div class='ctl'><div style='font-weight:600;color:#e2e8f0'>Time History (0..{:.1} ms)</div>\
+        <svg viewBox='0 0 260 88' style='width:100%;height:88px;background:#0b1120;border:1px solid #243452;border-radius:4px'>\
+        <polyline fill='none' stroke='#f59e0b' stroke-width='2' points='{pts}'/>\
+        <text x='8' y='14' fill='#94a3b8' font-size='9'>Peak {:.3}mm @ {:.1}ms</text>\
+        </svg></div>",
+        t_max * 1e3,
+        d_max * 1e3,
+        td.peak_time_s * 1e3
     )
 }
 
