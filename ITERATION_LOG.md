@@ -205,3 +205,18 @@
 - **黄金解析解验证与全红线验收**：
   - 在 `tests/analytical_benchmarks.rs` 新增 4 项重量级基准：正交各向异性 $E_1/E_2=13.500$ 与 45° 偏轴拉剪耦合（`< 0.01%`）、双线性 J2 单轴拉杆（`< 0.01%`）、3D 悬臂梁全塑性铰 $P=1.50 P_y$（`0.93% < 1.0%`）、仅受压接触与 ZZ 误差单调收敛（`0.00%` 斑块 / `10.07% → 4.30%` 加密）。
   - 全量验收：`RUSTFLAGS="-D warnings" cargo clippy --all-targets -- -D warnings` 零警告、`RUSTFLAGS="-D warnings" cargo test` **45/45 全绿**、`release-lite` 单文件体积 **783 KB**（严格 `<= 880 KB`）、`release` **1.11 MB**。
+
+
+## v3.3.0 — Total Lagrangian 几何非线性大变形求解器、ZZ 闭环自适应加密（AMR）、余弦轴承孔/螺栓预紧载荷、零 CDN HTML5 3D 交互查看器与全平台 CI/Release 自动化
+- **Total Lagrangian 几何非线性大变形静力学求解器（`src/nonlinear.rs`）**：
+  - 完整实现 3D Total Lagrangian 有限变形内核：变形梯度 $\mathbf{F}=\mathbf{I}+\nabla_0\mathbf{u}$、Green-Lagrange 应变 $\mathbf{E}=\frac{1}{2}(\mathbf{F}^T\mathbf{F}-\mathbf{I})$、Saint Venant-Kirchhoff 第二 Piola-Kirchhoff 应力 $\mathbf{S}=\mathbf{C}:\mathbf{E}$（同时兼容各向同性与 3D 旋转正交各向异性本构 $\mathbf{C}$）、真实 Cauchy 应力 $\boldsymbol{\sigma}=\frac{1}{J}\mathbf{F}\mathbf{S}\mathbf{F}^T$，以及精确 Total Lagrangian 切线刚度矩阵 $\mathbf{K}_T = \mathbf{K}_0 + \mathbf{K}_L + \mathbf{K}_\sigma$（通过 45° 有限刚体旋转零应变不变性与 24×24 全分量中心有限差分切线单测验证）。
+  - 支持增量加载步、困难步自动二分回退与残差收敛判据 $\|\mathbf{f}_{\text{int}}-\mathbf{f}_{\text{ext}}\|/\|\mathbf{f}_{\text{ext}}\| < 10^{-6}$，全链路接入 `.vgt` DSL（`solve: nonlinear_static(steps=10)`）、JSON/VTU/PNG、`eval` 与 MCP。
+  - 在 `tests/analytical_benchmarks.rs` 通过 Bisshopp-Drucker 大变形 Elastica 悬臂梁基准（$k_L^2=2.0$）：精确捕获几何刚化与真实轴向回缩（$\Delta x=-160.4\,\text{mm}$ vs 精确解 `-160.6 mm`，误差 **0.18%**；$v_y=493.0\,\text{mm}$ vs 精确解 `493.5 mm`，误差 **0.10%**；线性有限元错误预测 $\Delta x=0, v_y=666.1\,\text{mm}$）。
+- **ZZ 闭环自适应网格加密（AMR）与真实机械载荷（`src/dsl.rs`, `src/structural.rs`, `src/topopt.rs`）**：
+  - 新增 `adaptive(target_error=5%, max_iters=2)` 闭环自适应加密：自动按最优收敛阶 $h_{\text{new}} = h_{\text{old}}(\eta_{\text{target}}/\eta)^{1/p}$ 动态加密重划与重算并输出完整收敛历史 `adaptive_history`。
+  - 新增余弦分布圆柱轴承孔载荷 `bearing_load(face="...", force=[fx, fy, fz])`（仅在受压半圆弧施加 $p(\theta)=p_0\cos\theta$ 径向压力并精确归一至总载荷）与螺栓预紧载荷 `bolt_preload(face="...", force=5000N)`（自动识别平面垫片均匀压紧或圆柱螺栓孔双侧自平衡轴向夹紧），并同步接入 SIMP 拓扑优化。
+- **零 CDN 单文件 HTML5 3D 工程云图交互查看器（`src/export.rs`, `src/main.rs`, `src/mcp.rs`）**：
+  - 新增 `--out-html`（CLI 与 MCP `voigt_solve` `out_html`），纯 Rust 零外部依赖输出单文件离线 HTML5 Canvas 3D 查看器，支持鼠标拖拽旋转/滚轮缩放、Turbo/Viridis/Inferno/Jet 实时色标切换、变形放大倍率滑块、网格线框叠加、3D 热点标记与 FoS/ZZ HUD 面板。
+- **全平台 CI 与自动化发布工作流（`.github/workflows/ci.yml`, `.github/workflows/release.yml`）**：
+  - CI 新增 `windows-latest` 三平台矩阵验证；新增 `release.yml`，在推送 `v*` 标签时自动构建并发布 `macos-arm64`、`linux-x86_64`、`windows-x86_64` 双版本（`release-lite` + `release`）二进制及 `SHA256SUMS.txt`。
+- **全红线验收**：`RUSTFLAGS="-D warnings" cargo clippy --all-targets -- -D warnings` 零警告、`RUSTFLAGS="-D warnings" cargo test` **49/49 全绿**、`0 unsafe`、唯一外部依赖 `flate2`、`release-lite` 体积 **816 KB**（严格 `<= 920 KB`）、`release` 体积 **1.19 MB**。

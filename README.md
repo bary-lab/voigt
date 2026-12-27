@@ -1,8 +1,8 @@
-# Voigt `v3.2.0`
+# Voigt `v3.3.0`
 
 **English** | [简体中文](./README.zh-CN.md) | [Competitor Analysis](./COMPETITOR_ANALYSIS.md) | [Benchmark Report](./BENCHMARK_REPORT.md) | [Iteration Log](./ITERATION_LOG.md)
 
-**A `783 KB` (`0.77 MB`) pure-Rust, zero-unsafe, single-dependency (`flate2`), AI-native headless 3D Finite Element Analysis (FEA) engine for isotropic & 3D orthotropic composite statics (Tsai-Wu), nonlinear J2 elasto-plasticity, compression-only unilateral contact, Zienkiewicz-Zhu (ZZ) mesh error estimation, steady/transient heat transfer, thermo-elastic coupling, modal resonance, linear buckling, and 3D SIMP topology optimization.**
+**An `816 KB` (`0.80 MB`) pure-Rust, zero-unsafe, single-dependency (`flate2`), AI-native headless 3D Finite Element Analysis (FEA) engine for isotropic & 3D orthotropic composite statics (Tsai-Wu), Total Lagrangian large-deformation nonlinear statics, nonlinear J2 elasto-plasticity, compression-only unilateral contact, ZZ closed-loop adaptive mesh refinement, bearing/bolt-preload mechanics, steady/transient heat transfer, thermo-elastic coupling, modal resonance, linear buckling, 3D SIMP topology optimization, and zero-CDN interactive HTML5 3D result viewing.**
 
 > Replace 30–50 GB Ansys/COMSOL installations and fragile Fortran/LAPACK toolchains for 3D-printed parts, aerospace CNC mechanical brackets, skived heatsinks, drones, and robotics with a single `< 1 MB` binary that goes from **STL / OBJ / `bary.scene.v1` / Parametric CSG → 2D-Manifold-Faired Conformal 3D Volume Mesh → Real Multi-Threaded AMG-PCG Sparse Solve → Cinema-Grade 2.5K QHD (`2400×1440`, 2×2 SSAA + SSAO) PNG Reports + ParaView `.vtu` + Deterministic AI Structural Audit**.
 
@@ -10,19 +10,20 @@
 
 ## Key Highlights
 
-- **Ultra-Compact Single Binary (`783 KB` `release-lite` / `1.11 MB` `release`)**: 100% safe pure Rust (`0 unsafe`, sole dependency `flate2`) with **zero Fortran, zero C++, zero BLAS/LAPACK/MKL/PETSc/JVM**. Ships anywhere, runs instantly in headless CI or AI agent sandboxes.
+- **Ultra-Compact Single Binary (`816 KB` `release-lite` / `1.19 MB` `release`)**: 100% safe pure Rust (`0 unsafe`, sole dependency `flate2`) with **zero Fortran, zero C++, zero BLAS/LAPACK/MKL/PETSc/JVM**. Ships anywhere (macOS arm64, Linux x86_64, Windows x86_64), runs instantly in headless CI or AI agent sandboxes.
 - **Rigorous 3D Finite Element Math Kernel**:
   - **HEX8 C3D8I** (Wilson-Taylor-Beresford incompatible modes statically condensed at the element level — eliminates bending shear locking while passing the 3D constant-strain patch test), **HEX8 $\bar{B}$** (selective reduced volumetric integration for incompressible J2 plasticity), **TET4**, and quadratic **TET10** (`C3D10`, 4-pt stiffness / 11-pt consistent mass / HRZ positive lumped mass).
   - **14 Built-in Engineering Materials (SI)** including **True 3D Orthotropic Elasticity & 3D Tsai-Wu Composite Failure**: `Al6061_T6`, `Al7075_T6`, `Steel_304`, `Steel_4140`, `Ti_6Al_4V`, `Copper_C110`, unidirectional `CFRP` ($E_1=135\text{ GPa}, E_2=10\text{ GPa}$), `CFRP_Woven`, anisotropic 3D-printed `PLA_FDM` & `PETG_FDM` (weak Z-interlayer modulus & strength), plus isotropic `PLA`, `PETG`, `ABS`, `Nylon_PA12`, with arbitrary 3D fiber/layup orientation rotation ($C_{\text{global}} = T_\varepsilon^T C_{\text{local}} T_\varepsilon$).
   - **Direct-CSR Parallel Assembly + Multi-Level Block-GS AMG-PCG** + `IC(0)` + `RCM Skyline LDL^T` exact solver + BFS disconnected-body & rigid-body singularity guard.
 - **Full Nonlinear & Multiphysics Suite**:
-  - **3D Linear & Orthotropic Static Structural**: Von Mises, principal stresses ($\sigma_1, \sigma_2, \sigma_3$), **3D Tsai-Wu Composite Failure Index & Strength Ratio**, **Zienkiewicz-Zhu (ZZ) Stress Energy-Norm Error Estimator ($\eta\%$)**, gravity, face traction/pressure, bolt-hole loads.
+  - **3D Linear & Orthotropic Static Structural**: Von Mises, principal stresses ($\sigma_1, \sigma_2, \sigma_3$), **3D Tsai-Wu Composite Failure Index & Strength Ratio**, **Zienkiewicz-Zhu (ZZ) Stress Energy-Norm Error Estimator ($\eta\%$)**, **Closed-Loop Adaptive Mesh Refinement (`adaptive(target_error=5%, max_iters=2)`)**, **Cosine Cylindrical Bearing Load (`bearing_load`)**, **Bolt Clamping Preload (`bolt_preload`)**, gravity, face traction/pressure.
+  - **Total Lagrangian Geometrically Nonlinear Large-Deformation Static Solver (`solve: nonlinear_static(steps=10)`)**: Full finite-strain deformation gradient $\mathbf{F} = \mathbf{I} + \nabla_0\mathbf{u}$, Green-Lagrange strain $\mathbf{E} = \frac{1}{2}(\mathbf{F}^T\mathbf{F}-\mathbf{I})$, Saint Venant-Kirchhoff 2nd Piola-Kirchhoff stress $\mathbf{S}=\mathbf{C}:\mathbf{E}$ (isotropic & 3D orthotropic!), true Cauchy stress $\boldsymbol{\sigma}=\frac{1}{J}\mathbf{F}\mathbf{S}\mathbf{F}^T$, and exact Total Lagrangian tangent $\mathbf{K}_T = \mathbf{K}_0 + \mathbf{K}_L + \mathbf{K}_\sigma$ with incremental Newton-Raphson & automatic bisection.
   - **Nonlinear J2 Von Mises Elasto-Plastic Solver (`solve: plastic(...)`)**: Incremental load stepping with adaptive sub-step bisection, exact 3D radial-return plasticity mapping, linear isotropic hardening ($H$ / $E_t/E$), consistent algorithmic elastoplastic tangent modulus $C^{\text{ep}}$, and equivalent plastic strain ($\varepsilon_p$) fields in JSON / VTU / 2.5K PNG.
   - **Compression-Only Unilateral Contact Support (`support(face="...", mode="compression_only")`)**: Iterative active-set Signorini penalty contact where nodes in compression carry load and nodes in tension detach freely.
   - **Steady & Transient Heat Transfer + Thermo-Elastic Coupling**: Dirichlet temperature, heat power/flux, consistent surface-integrated Robin convection, Backward Euler / Crank-Nicolson transient stepping, and thermal expansion stress.
   - **Modal Eigenvalue & Linear Buckling**: Bathe inverse subspace iteration with $M$-norm column scaling, consistent mass + lumped payload point masses, automatic Torsion/Bending mode classifier, and Euler geometric-stiffness buckling.
   - **3D SIMP Topology Optimization**: Bourdin density filter + Wang-Lazarov-Sigmund Heaviside $\beta$-continuation + Optimality Criteria bisection + connectivity-guaranteed solid extraction + full FEA re-verification + hollowed `.stl` export.
-- **Built-In Cinema-Grade Pure-Rust 3D Renderer (`2400×1440` 2.5K QHD) & ParaView Export**: **2×2 SSAA** supersampling, crease-aware smooth vertex Phong shading, Fresnel rim light, multi-threaded **16-tap Vogel-disk Z-buffer SSAO**, per-pixel scientific colormaps (**Turbo**, **Viridis**, **Bright-Floor Inferno**, **Jet**), magnified deformed vs undeformed ghost overlay, side-deflection & underside CPU die inset views, camera-visible symmetric hotspot callouts, plus `.vtu` / `.json` / `.stl` export.
+- **Built-In Cinema-Grade Pure-Rust 3D Renderer (`2400×1440` 2.5K QHD), Zero-CDN Interactive HTML5 3D Viewer (`--out-html`) & ParaView Export**: **2×2 SSAA** supersampling, crease-aware smooth vertex Phong shading, Fresnel rim light, multi-threaded **16-tap Vogel-disk Z-buffer SSAO**, per-pixel scientific colormaps (**Turbo**, **Viridis**, **Bright-Floor Inferno**, **Jet**), magnified deformed vs undeformed ghost overlay, side-deflection & underside CPU die inset views, camera-visible symmetric hotspot callouts, **self-contained offline HTML5 Canvas 3D orbit/zoom/colormap/deform/wireframe viewer**, plus `.vtu` / `.json` / `.stl` export.
 - **AI-Native Closed Loop**: Compact `.vgt` simulation DSL with semantic face/hole anchors (`fix(face="left")`, `fix(face="bolt_holes")`, `heat_power(face="cpu_die", power=125W)`, `load(face="top_hole", force=[0, -2400N, 0])`), quantitative `eval` structural auditor (thickness delta, fillet radius, cooling boost, modal stiffening, drop-in material swap table), and **Slim 5-Tool JSON-RPC 2.0 MCP Server** (`voigt mcp`).
 
 ---
@@ -45,7 +46,7 @@
 
 ## Analytical Verification & Scaling Benchmarks
 
-All analytical, nonlinear, and NAFEMS benchmarks are enforced automatically via `cargo test --test analytical_benchmarks` (**45/45** total unit + analytical + chaos tests passing):
+All analytical, nonlinear, and NAFEMS benchmarks are enforced automatically via `cargo test --test analytical_benchmarks` (**49/49** total unit + analytical + chaos tests passing):
 
 | Verification Benchmark | Exact / Analytical Reference | Voigt Error | Status |
 | :--- | :--- | ---: | :---: |
@@ -60,6 +61,8 @@ All analytical, nonlinear, and NAFEMS benchmarks are enforced automatically via 
 | J2 Elasto-Plastic Bilinear Uniaxial Bar (`HEX8 / TET10`) | Exact $\sigma = \sigma_{y0} + H\varepsilon_p$, $E_t/E=5\%$ | **< 0.01%** | PASS |
 | J2 Elasto-Plastic Cantilever Plastic Hinge ($P = 1.50 P_y$) | Exact bilinear $M(\kappa)$ deflection `59.32 mm` vs `58.77 mm` | **0.93%** | PASS |
 | Compression-Only Contact & ZZ Energy-Norm Error Estimator | Active-set detachment/equilibrium + ZZ patch `0.00%`, mesh conv `10.07%→4.30%` | **Exact / Monotonic** | PASS |
+| Total Lagrangian Large-Deflection Elastica ($k_L^2=2.0$) | Exact Bisshopp-Drucker $\Delta x=-160.6\,\text{mm}$, $v_y=493.5\,\text{mm}$ | **0.18% ($\Delta x$) / 0.10% ($v_y$)** | PASS |
+| Closed-Loop ZZ AMR + Cosine Bearing Load + Bolt Preload | Monotonic ZZ drop (`8.29%→7.19%`), resultant `Fy=-2400N`, self-equilibrated bore preload | **< 0.1% – < 2.0%** | PASS |
 
 ### Real Scale & OS Memory Benchmarks (`release`, `975 KB`, 8-Core Apple Silicon)
 
@@ -74,13 +77,13 @@ All analytical, nonlinear, and NAFEMS benchmarks are enforced automatically via 
 ## Quick Start
 
 ```bash
-# Build ultra-compact single binary (783 KB release-lite or 1.11 MB release)
+# Build ultra-compact single binary (816 KB release-lite or 1.19 MB release)
 cargo build --profile release-lite
 cargo build --release
 
-# Run a compact .vgt simulation DSL and export PNG + ParaView VTU + JSON + STL
+# Run a compact .vgt simulation DSL and export PNG + Interactive HTML5 3D Viewer + VTU + JSON + STL
 ./target/release/voigt run examples/01_cnc_servo_bracket.vgt \
-  --out-png bracket.png --out-vtu bracket.vtu --out-json bracket.json
+  --out-png bracket.png --out-html bracket.html --out-vtu bracket.vtu --out-json bracket.json
 
 # Run deterministic AI structural engineering audit & redesign advisor
 ./target/release/voigt eval examples/01_cnc_servo_bracket.vgt
@@ -99,11 +102,13 @@ model "cnc_servo_bracket" {
   geometry: part("cnc_servo_bracket")   // or stl("part.stl") / obj("part.obj") / bary("scene.json")
   mesh: hex8(size=3.0mm, snap=true)     // hex8 (C3D8I), tet4, or tet10
   material: CFRP(angle=45deg)           // or Al6061_T6, PLA_FDM, PETG_FDM, CFRP_Woven...
+  adaptive(target_error=5%, max_iters=2)
   fix(face="left")
   support(face="bottom", mode="compression_only")
-  load(face="top_hole", force=[0, -1800N, 0])
+  bearing_load(face="top_hole", force=[0, -2400N, 0])
+  bolt_preload(hole="top_hole", force=5000N)
   gravity: [0, -9.81, 0]
-  solve: plastic(steps=10, hardening=0.05) // static / plastic / thermal / thermo_elastic / modal / topopt
+  solve: nonlinear_static(steps=10)     // static / nonlinear_static / plastic / thermal / thermo_elastic / modal / topopt
 }
 ```
 

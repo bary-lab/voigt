@@ -1005,3 +1005,309 @@ fn golden_v32_dsl_plastic_orthotropic_contact_mcp_integration() {
     assert!(mcp_resp.contains("j2_elasto_plastic"));
     assert!(mcp_resp.contains("max_eq_plastic_strain"));
 }
+
+/// Golden Benchmark 11: Total Lagrangian Geometrically Nonlinear Large-Deformation Elastica Cantilever.
+/// Classic Bisshopp-Drucker (1945) elastica at dimensionless load k_L^2 = P * L^2 / (E * I) = 2.0:
+///   - Linear theory wrongly predicts v_lin = 0.6667 L and zero axial shortening (dx = 0).
+///   - Exact nonlinear Elastica predicts geometric stiffening (v_nl ≈ 0.4935 L, -26% stiffer!)
+///     AND true axial retraction (dx_nl ≈ -0.1606 L).
+#[test]
+fn golden_total_lagrangian_large_deflection_elastica() {
+    use voigt::nonlinear::{NonlinearStaticConfig, NonlinearStaticProblem, solve_nonlinear_static};
+
+    let mat = lookup_material("Al6061_T6").unwrap();
+    let l: f64 = 1.0;
+    let h: f64 = 0.02; // slender L/h = 50 -> pure Elastica bending
+    let b: f64 = 0.015; // narrow beam cross-section (avoids wide-plate anticlastic stiffening)
+    let i_zz = b * h.powi(3) / 12.0;
+    let kl2 = 2.0_f64;
+    let p_load = kl2 * mat.youngs_modulus * i_zz / (l * l);
+
+    // Compute exact 1D Elastica solution via RK4 shooting on theta'' = -kl2 * cos(theta), theta(0)=0, theta'(1)=0
+    let shoot_elastica = |theta0_prime: f64| -> (f64, f64, f64) {
+        let n = 1000usize;
+        let ds = 1.0 / n as f64;
+        let (mut th, mut dth, mut x, mut y) = (0.0_f64, theta0_prime, 0.0_f64, 0.0_f64);
+        for _ in 0..n {
+            let k1_th = dth;
+            let k1_dth = kl2 * th.cos();
+            let k1_x = th.cos();
+            let k1_y = th.sin();
+
+            let th2 = th + 0.5 * ds * k1_th;
+            let dth2 = dth + 0.5 * ds * k1_dth;
+            let k2_th = dth2;
+            let k2_dth = kl2 * th2.cos();
+            let k2_x = th2.cos();
+            let k2_y = th2.sin();
+
+            let th3 = th + 0.5 * ds * k2_th;
+            let dth3 = dth + 0.5 * ds * k2_dth;
+            let k3_th = dth3;
+            let k3_dth = kl2 * th3.cos();
+            let k3_x = th3.cos();
+            let k3_y = th3.sin();
+
+            let th4 = th + ds * k3_th;
+            let dth4 = dth + ds * k3_dth;
+            let k4_th = dth4;
+            let k4_dth = kl2 * th4.cos();
+            let k4_x = th4.cos();
+            let k4_y = th4.sin();
+
+            th += (ds / 6.0) * (k1_th + 2.0 * k2_th + 2.0 * k3_th + k4_th);
+            dth += (ds / 6.0) * (k1_dth + 2.0 * k2_dth + 2.0 * k3_dth + k4_dth);
+            x += (ds / 6.0) * (k1_x + 2.0 * k2_x + 2.0 * k3_x + k4_x);
+            y += (ds / 6.0) * (k1_y + 2.0 * k2_y + 2.0 * k3_y + k4_y);
+        }
+        (dth, x - 1.0, -y) // (residual theta'(1), dx/L, -dy/L)
+    };
+    let mut lo = -2.5_f64;
+    let mut hi = -0.5_f64;
+    for _ in 0..60 {
+        let mid = 0.5 * (lo + hi);
+        if shoot_elastica(mid).0 < 0.0 {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let (_, exact_dx, exact_vy) = shoot_elastica(0.5 * (lo + hi));
+
+    // Quadratic TET10 slender cantilever (18x1x1 -> lock-free & blazing fast with Direct RCM Skyline LDLT!)
+    let mesh = VolumeMesh::structured_tet10_box(Vec3::ZERO, Vec3::new(l, h, b), 18, 1, 1);
+    let mut root_constraints = Vec::new();
+    for (i, p) in mesh.nodes.iter().enumerate() {
+        if p.x.abs() < 1e-9 {
+            let on_mid_y = (p.y - 0.5 * h).abs() < 1e-6;
+            let on_mid_z = (p.z - 0.5 * b).abs() < 1e-6;
+            root_constraints.push(NodeConstraint {
+                node: i,
+                mask: [true, on_mid_y, on_mid_z],
+                values: [0.0; 3],
+            });
+        }
+    }
+    let tip_faces = mesh.select_faces(|f| (f.centroid.x - l).abs() < 1e-6);
+    let tip_nodes = mesh.select_nodes(|_, p| (p.x - l).abs() < 1e-9);
+
+    // 1. Linear static baseline (wrongly predicts zero axial shortening & overshoots tip deflection!)
+    let mut prob_lin = StaticProblem::new(mat.clone());
+    prob_lin.constraints = root_constraints.clone();
+    prob_lin.loads.push(StructuralLoad::TotalFaceForce {
+        face_indices: tip_faces.clone(),
+        total_force: Vec3::new(0.0, -p_load, 0.0),
+    });
+    prob_lin.solver = LinearSolverChoice::DirectLdlt;
+    let res_lin = solve_static(&mesh, &prob_lin).unwrap();
+    let lin_vy: f64 = tip_nodes
+        .iter()
+        .map(|&i| -res_lin.displacements[i].y)
+        .sum::<f64>()
+        / tip_nodes.len() as f64;
+    let lin_dx: f64 = tip_nodes
+        .iter()
+        .map(|&i| res_lin.displacements[i].x)
+        .sum::<f64>()
+        / tip_nodes.len() as f64;
+    assert!(lin_dx.abs() < 1e-4, "Linear FEA has ~0 axial shortening");
+    assert!(lin_vy > exact_vy * 1.25, "Linear FEA overshoots Elastica");
+
+    // 2. Total Lagrangian Geometrically Nonlinear Static Solve (8 incremental NR steps)
+    let cfg = NonlinearStaticConfig {
+        num_steps: 8,
+        solver: LinearSolverChoice::DirectLdlt,
+        ..Default::default()
+    };
+    let mut prob_nl = NonlinearStaticProblem::new(mat, cfg);
+    prob_nl.constraints = root_constraints;
+    prob_nl.loads.push(StructuralLoad::TotalFaceForce {
+        face_indices: tip_faces,
+        total_force: Vec3::new(0.0, -p_load, 0.0),
+    });
+    let res_nl = solve_nonlinear_static(&mesh, &prob_nl).unwrap();
+    let nl_vy: f64 = tip_nodes
+        .iter()
+        .map(|&i| -res_nl.static_result.displacements[i].y)
+        .sum::<f64>()
+        / tip_nodes.len() as f64;
+    let nl_dx: f64 = tip_nodes
+        .iter()
+        .map(|&i| res_nl.static_result.displacements[i].x)
+        .sum::<f64>()
+        / tip_nodes.len() as f64;
+
+    let err_vy = (nl_vy - exact_vy).abs() / exact_vy;
+    let err_dx = (nl_dx - exact_dx).abs() / exact_dx.abs();
+    let eq_err =
+        (res_nl.static_result.applied_force_sum + res_nl.static_result.reaction_force_sum).norm()
+            / p_load;
+    println!(
+        "[Elastica TL] Linear=(dx={lin_dx:.4}m, vy={lin_vy:.4}m) | Exact=(dx={exact_dx:.4}m, vy={exact_vy:.4}m) | TL-FEM=(dx={nl_dx:.4}m [err {:.2}%], vy={nl_vy:.4}m [err {:.2}%]) | min_detF={:.4}",
+        err_dx * 100.0,
+        err_vy * 100.0,
+        res_nl.min_det_f
+    );
+    assert!(nl_dx < -0.14, "Must capture true geometric axial shortening");
+    assert!(nl_vy < lin_vy * 0.80, "Must capture true geometric stiffening");
+    assert!(
+        err_vy < 0.02,
+        "Elastica vertical deflection err {:.2}% >= 2.0%",
+        err_vy * 100.0
+    );
+    assert!(
+        err_dx < 0.025,
+        "Elastica axial shortening err {:.2}% >= 2.5%",
+        err_dx * 100.0
+    );
+    assert!(eq_err < 1e-4, "Nonlinear equilibrium err={eq_err:.3e}");
+    assert!(res_nl.min_det_f > 0.9);
+}
+
+/// Golden Benchmark 12: Closed-Loop ZZ Adaptive Mesh Refinement (AMR), Cosine Cylindrical Bearing Load
+/// & Bolt Preload Verification.
+#[test]
+fn golden_adaptive_mesh_refinement_and_bearing_bolt_loads() {
+    use voigt::dsl::{SimulationOutcome, execute_spec, parse_dsl};
+
+    // Part A: ZZ-Driven Closed-Loop Adaptive Mesh Refinement (AMR)
+    let dsl_amr = r#"
+        model "amr_cantilever" {
+          geometry: box(300mm, 60mm, 40mm)
+          mesh: hex8(size=35mm)
+          material: Al6061_T6
+          adaptive(target_error=5%, max_iters=2)
+          fix(face="left")
+          load(face="right", force=[0, -1500N, 0])
+          solve: static(safety_factor=2.0)
+        }
+    "#;
+    let exec_amr = execute_spec(parse_dsl(dsl_amr).unwrap(), None).unwrap();
+    assert_eq!(exec_amr.adaptive_history.len(), 2);
+    let s1 = &exec_amr.adaptive_history[0];
+    let s2 = &exec_amr.adaptive_history[1];
+    println!(
+        "[AMR] iter1: h={:.1}mm elems={} ZZ={:.2}% -> iter2: h={:.1}mm elems={} ZZ={:.2}%",
+        s1.cell_size_mm, s1.elements, s1.zz_error_pct, s2.cell_size_mm, s2.elements, s2.zz_error_pct
+    );
+    assert!(s2.cell_size_mm < s1.cell_size_mm);
+    assert!(s2.elements > s1.elements);
+    assert!(
+        s2.zz_error_pct < s1.zz_error_pct,
+        "AMR must reduce ZZ error ({:.2}% -> {:.2}%)",
+        s1.zz_error_pct,
+        s2.zz_error_pct
+    );
+
+    // Part B: Cosine Cylindrical Bearing Load on CNC Servo Bracket Pin Bore
+    let dsl_bearing = r#"
+        model "bearing_bracket" {
+          geometry: part("cnc_servo_bracket")
+          mesh: hex8(size=6.5mm)
+          material: Al6061_T6
+          fix(face="left")
+          bearing_load(face="top_hole", force=[0, -2400N, 0])
+          solve: static(safety_factor=2.0)
+        }
+    "#;
+    let exec_b = execute_spec(parse_dsl(dsl_bearing).unwrap(), None).unwrap();
+    match &exec_b.outcome {
+        SimulationOutcome::Static(r) => {
+            // Net applied downward force along -Y must match -2400 N closely!
+            let fy_err = (r.applied_force_sum.y + 2400.0).abs() / 2400.0;
+            let eq_err = (r.applied_force_sum + r.reaction_force_sum).norm() / 2400.0;
+            assert!(
+                fy_err < 0.02,
+                "BearingLoad resultant Fy={} vs -2400 N (err={:.2}%)",
+                r.applied_force_sum.y,
+                fy_err * 100.0
+            );
+            assert!(eq_err < 1e-5, "BearingLoad equilibrium err={eq_err:.3e}");
+            assert!(r.max_von_mises > 10.0e6);
+        }
+        _ => panic!("expected Static"),
+    }
+
+    // Part C: Bolt Preload (exact planar clamping stress AND self-equilibrated cylindrical bore clamping!)
+    let dsl_preload_planar = r#"
+        model "washer_preload" {
+          geometry: box(100mm, 40mm, 100mm)
+          mesh: hex8(size=20mm)
+          material: Steel_304
+          fix(face="bottom", axes="y")
+          fix(face="left", axes="x")
+          fix(face="back", axes="z")
+          bolt_preload(face="top", force=50000N)
+          solve: static(safety_factor=2.0)
+        }
+    "#;
+    let exec_pp = execute_spec(parse_dsl(dsl_preload_planar).unwrap(), None).unwrap();
+    match &exec_pp.outcome {
+        SimulationOutcome::Static(r) => {
+            // Area = 0.1 * 0.1 = 0.01 m^2 -> sigma_yy = -50000 / 0.01 = -5.0 MPa exact!
+            let expected_vm = 5.0e6;
+            let err = (r.max_von_mises - expected_vm).abs() / expected_vm;
+            assert!(err < 1e-3, "Planar bolt preload VM err={err:.3e}");
+        }
+        _ => panic!("expected Static"),
+    }
+
+    let dsl_preload_bore = r#"
+        model "bore_bolt_preload" {
+          geometry: part("cnc_servo_bracket")
+          mesh: hex8(size=6.5mm)
+          material: Steel_4140
+          fix(face="left")
+          bolt_preload(hole="top_hole", force=8000N)
+          solve: static(safety_factor=2.0)
+        }
+    "#;
+    let exec_pb = execute_spec(parse_dsl(dsl_preload_bore).unwrap(), None).unwrap();
+    match &exec_pb.outcome {
+        SimulationOutcome::Static(r) => {
+            // Self-equilibrated clamping across both sides of the flange -> tiny net external force, real clamping stress!
+            assert!(r.applied_force_sum.norm() < 50.0, "Cylindrical bolt preload must self-equilibrate");
+            assert!(r.max_von_mises > 1.0e6, "Cylindrical bolt preload must induce compressive clamping stress");
+        }
+        _ => panic!("expected Static"),
+    }
+}
+
+/// Golden Benchmark 13: v3.3.0 Nonlinear Static DSL + Interactive Zero-CDN Single-File HTML5 3D Viewer + MCP.
+#[test]
+fn golden_v33_nonlinear_dsl_html5_viewer_and_mcp() {
+    use voigt::mcp::handle_mcp_message;
+
+    let dsl_nl = r#"
+        model "nl_cantilever_html" {
+          geometry: box(400mm, 20mm, 20mm)
+          mesh: tet10(size=40mm)
+          material: Al6061_T6
+          fix(face="left")
+          load(face="right", force=[0, -250N, 0])
+          solve: nonlinear_static(steps=5)
+        }
+    "#;
+    let tmp_html = std::env::temp_dir().join("voigt_v33_test_viewer.html");
+    let tmp_html_str = tmp_html.to_string_lossy().replace('\\', "\\\\");
+    let escaped = dsl_nl
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n");
+    let mcp_req = format!(
+        r#"{{"jsonrpc":"2.0","id":33,"method":"tools/call","params":{{"name":"voigt_solve","arguments":{{"dsl":"{escaped}","out_html":"{tmp_html_str}"}}}}}}"#
+    );
+    let resp = handle_mcp_message(&mcp_req).unwrap().to_json_string();
+    assert!(resp.contains("total_lagrangian_nonlinear_static"));
+    assert!(resp.contains("max_green_strain"));
+    assert!(resp.contains("min_det_f"));
+
+    let html = std::fs::read_to_string(&tmp_html).expect("HTML5 viewer written");
+    assert!(html.contains("<!doctype html>"));
+    assert!(html.contains("<canvas id=\"c\">"));
+    assert!(html.contains("const M={v:["));
+    assert!(html.contains("Turbo") && html.contains("Viridis") && html.contains("Inferno"));
+    assert!(html.contains("Mesh Wireframe"));
+    assert!(!html.contains("https://") && !html.contains("http://"), "HTML5 viewer must be 100% zero-CDN!");
+    let _ = std::fs::remove_file(&tmp_html);
+}

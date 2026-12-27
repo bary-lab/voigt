@@ -194,7 +194,9 @@ pub fn run_topology_optimization(
                 }
                 StructuralLoad::SurfaceTraction { face_indices, .. }
                 | StructuralLoad::TotalFaceForce { face_indices, .. }
-                | StructuralLoad::SurfacePressure { face_indices, .. } => {
+                | StructuralLoad::SurfacePressure { face_indices, .. }
+                | StructuralLoad::BearingLoad { face_indices, .. }
+                | StructuralLoad::BoltPreload { face_indices, .. } => {
                     for &fi in face_indices {
                         if let Some(f) = mesh.surface_faces.get(fi) {
                             for &ni in &f.nodes {
@@ -515,7 +517,9 @@ pub fn run_topology_optimization(
             }
             StructuralLoad::TotalFaceForce { face_indices, .. }
             | StructuralLoad::SurfaceTraction { face_indices, .. }
-            | StructuralLoad::SurfacePressure { face_indices, .. } => {
+            | StructuralLoad::SurfacePressure { face_indices, .. }
+            | StructuralLoad::BearingLoad { face_indices, .. }
+            | StructuralLoad::BoltPreload { face_indices, .. } => {
                 for &fi in face_indices {
                     if let Some(f) = mesh.surface_faces.get(fi) {
                         for &ni in &f.nodes {
@@ -593,6 +597,30 @@ pub fn run_topology_optimization(
                     opt_prob.loads.push(StructuralLoad::SurfacePressure {
                         face_indices: mapped,
                         pressure: *pressure,
+                    });
+                }
+            }
+            StructuralLoad::BearingLoad {
+                face_indices,
+                total_force,
+            } => {
+                let mapped = map_surface_faces(mesh, &opt_mesh, face_indices, &old_to_new_node);
+                if !mapped.is_empty() {
+                    opt_prob.loads.push(StructuralLoad::BearingLoad {
+                        face_indices: mapped,
+                        total_force: *total_force,
+                    });
+                }
+            }
+            StructuralLoad::BoltPreload {
+                face_indices,
+                preload_n,
+            } => {
+                let mapped = map_surface_faces(mesh, &opt_mesh, face_indices, &old_to_new_node);
+                if !mapped.is_empty() {
+                    opt_prob.loads.push(StructuralLoad::BoltPreload {
+                        face_indices: mapped,
+                        preload_n: *preload_n,
                     });
                 }
             }

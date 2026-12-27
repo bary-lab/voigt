@@ -1,8 +1,8 @@
-# Voigt `v3.2.0`
+# Voigt `v3.3.0`
 
 [English](./README.md) | **简体中文** | [竞品分析](./COMPETITOR_ANALYSIS.md) | [性能基准报告](./BENCHMARK_REPORT.md) | [本地迭代日志](./ITERATION_LOG.md)
 
-**仅 `783 KB`（`0.77 MB`）的纯 Rust 零 `unsafe`、单依赖（`flate2`）AI 原生无头 3D 有限元（FEA）多物理场与非线性仿真引擎——覆盖各向同性与真 3D 正交各向异性复合材料静力学（Tsai-Wu 失效准则）、非线性 J2 弹塑性（牛顿-拉夫逊 + 径向回归）、仅受压单边接触支座、Zienkiewicz-Zhu（ZZ）网格误差估计、稳态/瞬态热传导、热-力耦合、固有频率模态、线性屈曲与 3D SIMP 拓扑优化。**
+**仅 `816 KB`（`0.80 MB`）的纯 Rust 零 `unsafe`、单依赖（`flate2`）AI 原生无头 3D 有限元（FEA）多物理场与非线性仿真引擎——覆盖各向同性与真 3D 正交各向异性复合材料静力学（Tsai-Wu 失效准则）、Total Lagrangian 几何非线性大变形静力学、非线性 J2 弹塑性、仅受压单边接触支座、ZZ 闭环自适应网格加密（AMR）、余弦轴承孔载荷与螺栓预紧力、稳态/瞬态热传导、热-力耦合、模态与线性屈曲、3D SIMP 拓扑优化，以及零 CDN 离线交互式 HTML5 3D 云图查看器。**
 
 > 专为 3D 打印功能件、航空 5 轴 CNC 机械零件、精密散热器、无人机与机器人结构验证而生，以单个 `< 1 MB` 二进制替代动辄 20–50 GB 的 Ansys / COMSOL 与脆弱的 Fortran/LAPACK 工具链，一站式打通 **STL / OBJ / `bary.scene.v1` / 参数化 CSG → 2D 流形光顺共形 3D 体网格 → 真稀疏矩阵多线程 AMG-PCG 求解 → 影视级 2.5K QHD（2400×1440，2×2 SSAA + SSAO）工程云图 + ParaView `.vtu` + AI 定量工程审计** 全链路。
 
@@ -10,19 +10,20 @@
 
 ## 核心特性
 
-- **极致轻量化单二进制（`release-lite` 783 KB / `release` 1.11 MB）**：100% 纯安全 Rust（`0 unsafe`，唯一外部依赖 `flate2`），**零 Fortran、零 C++、零 BLAS/LAPACK/MKL/PETSc/JVM 系统依赖**，毫秒级启动。
+- **极致轻量化单二进制（`release-lite` 816 KB / `release` 1.19 MB）**：100% 纯安全 Rust（`0 unsafe`，唯一外部依赖 `flate2`），**零 Fortran、零 C++、零 BLAS/LAPACK/MKL/PETSc/JVM 系统依赖**，全平台（macOS arm64 / Linux x86_64 / Windows x86_64）毫秒级启动。
 - **严谨有限元数学与物理内核**：
   - 支持 **HEX8 C3D8I**（Wilson-Taylor-Beresford 非协调模态单元级静态凝聚，彻底消除弯曲剪切锁死并通过 3D 斑块测试）、**HEX8 $\bar{B}$**（选择性缩减体积积分消除不可压缩塑性体积锁死）、**TET4** 与二阶 **TET10**（`C3D10`，4 点精确刚度积分 / 11 点一致质量 / HRZ 正定集中质量）。
   - 内置 **14 种工程材料库**，完整支持**真 3D 正交各向异性弹性本构与 3D Tsai-Wu 复合材料失效准则**：包含单向 `CFRP`（$E_1=135\text{ GPa}, E_2=10\text{ GPa}$）、编织 `CFRP_Woven`、各向异性 3D 打印 `PLA_FDM` / `PETG_FDM`（真实建模层间 Z 向弱刚度与弱层间强度），支持任意 3D 纤维/铺层角度旋转（$C_{\text{global}} = T_\varepsilon^T C_{\text{local}} T_\varepsilon$）。
   - **直接稀疏图并行组装 + 多层块状 Gauss-Seidel 代数多重网格预条件共轭梯度（AMG-PCG）** + `IC(0)` + `RCM Skyline LDL^T` 精确直解 + BFS 非连通体与刚体欠约束奇异检测。
 - **全套非线性与多物理场求解能力**：
-  - **3D 线弹性与正交各向异性静力学**：Von Mises 等效应力、主应力、**3D Tsai-Wu 失效指数与强度比（FoS）**、**Zienkiewicz-Zhu（ZZ）应力能量范数离散误差估计 $\eta\%$**、面力/压强/重力/螺栓孔加载。
+  - **3D 线弹性与正交各向异性静力学**：Von Mises 等效应力、主应力、**3D Tsai-Wu 失效指数与强度比（FoS）**、**Zienkiewicz-Zhu（ZZ）离散误差估计 $\eta\%$**、**闭环自适应网格加密（`adaptive(target_error=5%, max_iters=2)`）**、**余弦分布圆柱轴承孔载荷（`bearing_load`）** 与 **螺栓轴向预紧力（`bolt_preload`）**。
+  - **Total Lagrangian 几何非线性大变形静力学求解器（`solve: nonlinear_static(steps=10)`）**：精确变形梯度 $\mathbf{F}=\mathbf{I}+\nabla_0\mathbf{u}$、Green-Lagrange 应变 $\mathbf{E}=\frac{1}{2}(\mathbf{F}^T\mathbf{F}-\mathbf{I})$、Saint Venant-Kirchhoff 第二 Piola-Kirchhoff 应力 $\mathbf{S}=\mathbf{C}:\mathbf{E}$（兼容各向同性与 3D 正交各向异性）、真实 Cauchy 应力 $\boldsymbol{\sigma}=\frac{1}{J}\mathbf{F}\mathbf{S}\mathbf{F}^T$ 与精确切线刚度 $\mathbf{K}_T=\mathbf{K}_0+\mathbf{K}_L+\mathbf{K}_\sigma$。
   - **非线性 J2 弹塑性静力学求解器（`solve: plastic(steps=10, hardening=0.05)`）**：增量加载步 + 自动步长二分回退、精确 3D 径向回归塑性映射、各向同性线性强化（$H$ / $E_t/E$）、一致算法弹塑性切线模量 $C^{\text{ep}}$，输出等效塑性应变 $\varepsilon_p$ 至 JSON / VTU / 2.5K PNG 与 AI 工程审计。
   - **仅受压单边接触支座（`support(face="...", mode="compression_only")`）**：主动集 Signorini 罚函数迭代接触——受压节点承担支反力、受拉节点自由脱开，专为螺栓底座与搁置支架设计。
   - **稳态/瞬态热传导与热-力耦合**：固定温度、总功率/热通量、精确一致面积分对流 Robin 边界、Backward Euler / Crank-Nicolson 瞬态步进，以及热膨胀应力单向耦合。
   - **固有频率模态与线性屈曲**：$M$-范数归一化 Bathe 逆子空间迭代（支持末端附加集中质量如无人机电机）、自动扭转/弯曲振型识别器、以及欧拉几何刚度线性屈曲。
   - **3D SIMP 拓扑优化**：Bourdin 密度过滤 + Wang-Lazarov-Sigmund Heaviside $\beta$-延拓 0/1 投影 + OC 二分体积约束 + 传力路径连通性保障提取 + 镂空实体真物理复算与 `.stl` 导出。
-- **内置纯 Rust 2.5K QHD 影视级 3D 渲染与 ParaView 导出**：**2×2 超采样抗锯齿（SSAA）**、折痕感知平滑顶点 Phong 着色、Fresnel 边缘光、多线程 **16-Tap Vogel-Disk 屏幕空间环境光遮蔽（SSAO）**、像素级科学色标（**Turbo / Viridis / Bright-Floor Inferno / Jet**）、侧视变形小窗与散热器底面 `CPU DIE BASE VIEW` 视窗、相机可见优先对称热点标注箭，同时支持标准 `.vtu` / `.json` / `.stl` 导出。
+- **内置纯 Rust 2.5K QHD 影视级 3D 渲染、零 CDN 单文件 HTML5 3D 交互查看器（`--out-html`）与 ParaView 导出**：**2×2 超采样抗锯齿（SSAA）**、折痕感知平滑顶点 Phong 着色、Fresnel 边缘光、多线程 **16-Tap Vogel-Disk 屏幕空间环境光遮蔽（SSAO）**、像素级科学色标（**Turbo / Viridis / Bright-Floor Inferno / Jet**），并支持一键导出离线交互式单文件 HTML5 3D 浏览器（鼠标拖拽旋转/滚轮缩放/色标切换/变形放大滑块/网格线框/热点定位与 FoS/ZZ HUD），同时支持标准 `.vtu` / `.json` / `.stl` 导出。
 - **AI 原生闭环**：紧凑 `.vgt` 声明式仿真 DSL（支持语义面/螺栓孔锚点如 `fix(face="left")`、`fix(face="bolt_holes")`、`heat_power(face="cpu_die", power=125W)`、`load(face="top_hole", force=[0, -2400N, 0])`）、确定性 `eval` 结构工程审计器（定量壁厚增量、圆角半径、散热增益、避频加高与免改模换材对比表），以及 **Slim 5 工具 JSON-RPC 2.0 MCP 服务器**（`voigt mcp`）。
 
 ---
@@ -45,7 +46,7 @@
 
 ## 黄金解析解精度与大规模压测结果
 
-全部解析解与非线性基准固化于 `tests/analytical_benchmarks.rs`，混沌边界测试固化于 `tests/chaos_hardening.rs`（**45/45 全绿**）：
+全部解析解与非线性基准固化于 `tests/analytical_benchmarks.rs`，混沌边界测试固化于 `tests/chaos_hardening.rs`（**49/49 全绿**）：
 
 | 规模档位（HEX8 C3D8I 悬臂梁） | 单元数 | 自由度（DOFs） | 并行组装 | AMG-PCG 求解 | 迭代步 | OS 峰值内存 | Timoshenko 误差 |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -53,20 +54,20 @@
 | **50k DOF** | 14,400 | 49,920 | **139.0 ms** | **2.69 s** | 155 | 386 MB | **1.009%** |
 | **200k DOF** | 62,500 | 204,828 | **472.4 ms** | **11.63 s** | 191 | 1,587 MB | **0.925%** |
 
-详细对比与全部 14 项 NAFEMS/解析解/非线性误差数据请参阅 [BENCHMARK_REPORT.md](./BENCHMARK_REPORT.md)。
+详细对比与全部 17 项 NAFEMS/解析解/几何与材料非线性误差数据请参阅 [BENCHMARK_REPORT.md](./BENCHMARK_REPORT.md)。
 
 ---
 
 ## 快速上手
 
 ```bash
-# 编译单二进制（release-lite 仅 783 KB，release 仅 1.11 MB）
+# 编译单二进制（release-lite 仅 816 KB，release 仅 1.19 MB）
 cargo build --profile release-lite
 cargo build --release
 
-# 一键运行紧凑仿真 DSL 并导出高清 PNG + ParaView VTU + JSON + STL
+# 一键运行紧凑仿真 DSL 并导出高清 PNG + 交互式 HTML5 3D 查看器 + ParaView VTU + JSON + STL
 ./target/release/voigt run examples/01_cnc_servo_bracket.vgt \
-  --out-png bracket.png --out-vtu bracket.vtu --out-json bracket.json
+  --out-png bracket.png --out-html bracket.html --out-vtu bracket.vtu --out-json bracket.json
 
 # 运行 AI 工程结构审计与定量改型建议
 ./target/release/voigt eval examples/01_cnc_servo_bracket.vgt

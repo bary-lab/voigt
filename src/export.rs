@@ -3,6 +3,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 
+use crate::dsl::{AdaptiveStep, ExecutedSimulation, SimulationOutcome};
 use crate::element::audit_mesh_quality;
 use crate::error::Result;
 use crate::json::JsonValue;
@@ -10,7 +11,9 @@ use crate::material::Material;
 use crate::math::Vec3;
 use crate::mesh::{Element, VolumeMesh};
 use crate::modal::ModalResult;
+use crate::nonlinear::NonlinearStaticResult;
 use crate::plastic::PlasticResult;
+use crate::report_gfx::auto_deform_scale;
 use crate::structural::StaticResult;
 use crate::thermal::ThermalResult;
 use crate::topopt::TopOptResult;
@@ -413,6 +416,569 @@ pub fn plastic_result_to_json(
         .collect();
     m.insert("load_steps".into(), JsonValue::Array(steps_arr));
     JsonValue::Object(m)
+}
+
+/// Serialize a Total Lagrangian geometrically nonlinear large-deformation static result to JSON.
+pub fn nonlinear_static_result_to_json(
+    model_name: &str,
+    mesh: &VolumeMesh,
+    mat: &Material,
+    res: &NonlinearStaticResult,
+) -> JsonValue {
+    let base = static_result_to_json(model_name, mesh, mat, &res.static_result);
+    let mut m = match base {
+        JsonValue::Object(map) => map,
+        _ => BTreeMap::new(),
+    };
+    m.insert(
+        "analysis".into(),
+        JsonValue::String("total_lagrangian_nonlinear_static".into()),
+    );
+    m.insert(
+        "max_green_strain".into(),
+        JsonValue::Number(round6(res.max_green_strain)),
+    );
+    m.insert("min_det_f".into(), JsonValue::Number(round6(res.min_det_f)));
+    m.insert(
+        "total_nr_iterations".into(),
+        JsonValue::Number(res.total_nr_iterations as f64),
+    );
+    m.insert(
+        "total_time_ms".into(),
+        JsonValue::Number(round4(res.total_time_ms)),
+    );
+    let steps_arr: Vec<JsonValue> = res
+        .load_steps
+        .iter()
+        .map(|s| {
+            let mut sm = BTreeMap::new();
+            sm.insert("step".into(), JsonValue::Number(s.step as f64));
+            sm.insert("load_factor".into(), JsonValue::Number(round4(s.load_factor)));
+            sm.insert(
+                "max_displacement_mm".into(),
+                JsonValue::Number(round6(s.max_displacement * 1e3)),
+            );
+            sm.insert(
+                "max_von_mises_mpa".into(),
+                JsonValue::Number(round4(s.max_von_mises * 1e-6)),
+            );
+            sm.insert(
+                "max_green_strain".into(),
+                JsonValue::Number(round6(s.max_green_strain)),
+            );
+            sm.insert("min_det_f".into(), JsonValue::Number(round6(s.min_det_f)));
+            sm.insert(
+                "nr_iterations".into(),
+                JsonValue::Number(s.nr_iterations as f64),
+            );
+            JsonValue::Object(sm)
+        })
+        .collect();
+    m.insert("load_steps".into(), JsonValue::Array(steps_arr));
+    JsonValue::Object(m)
+}
+
+/// Attach ZZ-driven adaptive mesh refinement convergence history to any JSON report object.
+pub fn attach_adaptive_history_json(report: &mut JsonValue, history: &[AdaptiveStep]) {
+    if history.is_empty() {
+        return;
+    }
+    if let JsonValue::Object(map) = report {
+        let arr: Vec<JsonValue> = history
+            .iter()
+            .map(|s| {
+                let mut sm = BTreeMap::new();
+                sm.insert("iteration".into(), JsonValue::Number(s.iteration as f64));
+                sm.insert("cell_size_mm".into(), JsonValue::Number(round4(s.cell_size_mm)));
+                sm.insert("elements".into(), JsonValue::Number(s.elements as f64));
+                sm.insert("nodes".into(), JsonValue::Number(s.nodes as f64));
+                sm.insert("dofs".into(), JsonValue::Number(s.dofs as f64));
+                sm.insert(
+                    "max_von_mises_mpa".into(),
+                    JsonValue::Number(round4(s.max_von_mises_mpa)),
+                );
+                sm.insert(
+                    "max_displacement_mm".into(),
+                    JsonValue::Number(round6(s.max_displacement_mm)),
+                );
+                sm.insert("zz_error_pct".into(), JsonValue::Number(round4(s.zz_error_pct)));
+                JsonValue::Object(sm)
+            })
+            .collect();
+        map.insert("adaptive_history".into(), JsonValue::Array(arr));
+    }
+}
+
+/// Metadata displayed in the interactive single-file HTML5 3D engineering viewer.
+#[derive(Debug, Clone)]
+pub struct HtmlViewerMeta {
+    pub title: String,
+    pub analysis: String,
+    pub material: String,
+    pub field_name: String,
+    pub unit: String,
+    pub min_val: f64,
+    pub max_val: f64,
+    pub fos: Option<f64>,
+    pub zz_error_pct: Option<f64>,
+    pub max_disp_mm: f64,
+    pub hotspot_mm: [f64; 3],
+    pub default_deform_scale: f64,
+    pub solver: String,
+    pub extra_kpi: Option<(String, String)>,
+}
+
+/// Generate a completely self-contained, zero-CDN interactive HTML5 Canvas 3D FEA result viewer
+/// with mouse orbit/zoom, colormap switcher (Turbo/Viridis/Inferno/Jet), deformation slider,
+/// wireframe toggle, 3D hotspot marker, and FoS/ZZ-error HUD panel.
+pub fn format_html_viewer(
+    mesh: &VolumeMesh,
+    nodal_scalars: &[f64],
+    displacements: Option<&[Vec3]>,
+    meta: &HtmlViewerMeta,
+) -> String {
+    // Compactly reindex only exterior surface vertices to keep HTML fast & lightweight
+    let n_nodes = mesh.num_nodes();
+    let mut node_map = vec![usize::MAX; n_nodes];
+    let mut verts: Vec<Vec3> = Vec::new();
+    let mut disps: Vec<Vec3> = Vec::new();
+    let mut vals: Vec<f64> = Vec::new();
+    let mut tris: Vec<[usize; 3]> = Vec::new();
+
+    for face in &mesh.surface_faces {
+        let mut local = [0usize; 4];
+        let k = face.nodes.len().min(4);
+        for (slot, &ni) in local.iter_mut().take(k).zip(face.nodes.iter()) {
+            let mapped = if node_map[ni] == usize::MAX {
+                let idx = verts.len();
+                node_map[ni] = idx;
+                verts.push(mesh.nodes[ni]);
+                disps.push(displacements.map(|d| d[ni]).unwrap_or(Vec3::ZERO));
+                vals.push(nodal_scalars.get(ni).copied().unwrap_or(0.0));
+                idx
+            } else {
+                node_map[ni]
+            };
+            *slot = mapped;
+        }
+        if k == 3 {
+            tris.push([local[0], local[1], local[2]]);
+        } else if k == 4 {
+            tris.push([local[0], local[1], local[2]]);
+            tris.push([local[0], local[2], local[3]]);
+        }
+    }
+
+    let mut data_js = String::with_capacity(verts.len() * 32 + tris.len() * 14 + 512);
+    data_js.push_str("const M={v:[");
+    for (i, p) in verts.iter().enumerate() {
+        if i > 0 {
+            data_js.push(',');
+        }
+        let _ = write!(data_js, "{:.5},{:.5},{:.5}", p.x * 1e3, p.y * 1e3, p.z * 1e3);
+    }
+    data_js.push_str("],d:[");
+    for (i, d) in disps.iter().enumerate() {
+        if i > 0 {
+            data_js.push(',');
+        }
+        let _ = write!(data_js, "{:.5},{:.5},{:.5}", d.x * 1e3, d.y * 1e3, d.z * 1e3);
+    }
+    data_js.push_str("],s:[");
+    for (i, &v) in vals.iter().enumerate() {
+        if i > 0 {
+            data_js.push(',');
+        }
+        let _ = write!(data_js, "{:.4}", v);
+    }
+    data_js.push_str("],t:[");
+    for (i, t) in tris.iter().enumerate() {
+        if i > 0 {
+            data_js.push(',');
+        }
+        let _ = write!(data_js, "{},{},{}", t[0], t[1], t[2]);
+    }
+    let _ = write!(
+        data_js,
+        "],min:{:.4},max:{:.4},def:{:.2},hs:[{:.2},{:.2},{:.2}]}};",
+        meta.min_val,
+        meta.max_val.max(meta.min_val + 1e-9),
+        meta.default_deform_scale,
+        meta.hotspot_mm[0],
+        meta.hotspot_mm[1],
+        meta.hotspot_mm[2],
+    );
+
+    let esc = |s: &str| {
+        s.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+    };
+    let fos_badge = match meta.fos {
+        Some(f) if f >= 2.0 => format!("<span class='b ok'>FoS {:.2}x PASS</span>", f),
+        Some(f) if f >= 1.15 => format!("<span class='b wn'>FoS {:.2}x WARN</span>", f),
+        Some(f) => format!("<span class='b fl'>FoS {:.2}x FAIL</span>", f),
+        None => "<span class='b ok'>SOLVED</span>".into(),
+    };
+    let zz_row = meta
+        .zz_error_pct
+        .map(|z| format!("<div class='k'><span>ZZ Mesh Error &eta;</span><b>{:.2}%</b></div>", z))
+        .unwrap_or_default();
+    let extra_row = meta
+        .extra_kpi
+        .as_ref()
+        .map(|(k, v)| format!("<div class='k'><span>{}</span><b>{}</b></div>", esc(k), esc(v)))
+        .unwrap_or_default();
+
+    format!(
+        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Voigt FEA — {title}</title><style>
+*{{box-sizing:border-box;margin:0;padding:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif}}
+body{{background:#0a0f1c;color:#f1f5f9;display:flex;height:100vh;overflow:hidden}}
+#vp{{flex:1;position:relative;background:radial-gradient(circle at 48% 45%,#1d2b48 0%,#0b1120 75%);cursor:grab}}
+#vp:active{{cursor:grabbing}}
+canvas{{display:block;width:100%;height:100%}}
+#hud{{width:310px;background:#101828;border-left:1px solid #2a3b5c;padding:16px;display:flex;flex-direction:column;gap:12px;overflow-y:auto}}
+.hdr{{display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid #243452;padding-bottom:10px}}
+.tag{{background:#0e7490;color:#fff;font-weight:700;font-size:12px;padding:3px 8px;border-radius:4px;letter-spacing:.06em}}
+.b{{font-size:12px;font-weight:700;padding:3px 8px;border-radius:4px;color:#0a0f1c}}
+.ok{{background:#10b981}}.wn{{background:#f59e0b}}.fl{{background:#ef4444}}
+h1{{font-size:16px;font-weight:700;color:#f8fafc;word-break:break-word}}
+.sub{{font-size:12px;color:#94a3b8}}
+.k{{background:#182338;border:1px solid #2b3d5e;border-radius:6px;padding:8px 10px;display:flex;justify-content:space-between;align-items:center;font-size:12px}}
+.k span{{color:#94a3b8}}.k b{{color:#38bdf8;font-size:13px}}
+.ctl{{background:#141e33;border:1px solid #243452;border-radius:6px;padding:10px;display:flex;flex-direction:column;gap:8px;font-size:12px}}
+label{{display:flex;justify-content:space-between;align-items:center;color:#cbd5e1;gap:8px}}
+select,input[type=range]{{background:#0f172a;color:#f8fafc;border:1px solid #334155;border-radius:4px;padding:3px 6px}}
+#cb{{height:14px;border-radius:4px;border:1px solid #334155}}
+.cbl{{display:flex;justify-content:space-between;font-size:11px;color:#94a3b8;margin-top:3px}}
+.tip{{position:absolute;left:14px;bottom:12px;font-size:11px;color:#94a3b8;background:rgba(10,15,28,.75);padding:5px 9px;border-radius:4px;border:1px solid #243452;pointer-events:none}}
+</style></head><body>
+<div id="vp"><canvas id="c"></canvas><div class="tip">Drag: Orbit &middot; Wheel: Zoom &middot; Double-Click: Reset &middot; Pure-Rust Zero-CDN Voigt v{ver}</div></div>
+<aside id="hud">
+<div class="hdr"><span class="tag">VOIGT FEA</span>{fos_badge}</div>
+<div><h1>{title}</h1><div class="sub">{analysis} &middot; {material}</div></div>
+<div class="ctl">
+<div style="font-weight:600;color:#e2e8f0">{field_name} [{unit}]</div>
+<canvas id="cb" width="260" height="14"></canvas>
+<div class="cbl"><span>{min_val:.2}</span><span>{mid_val:.2}</span><span>{max_val:.2}</span></div>
+</div>
+<div class="ctl">
+<label>Colormap <select id="cm"><option value="turbo">Turbo</option><option value="viridis">Viridis</option><option value="inferno">Inferno</option><option value="jet">Jet</option></select></label>
+<label>Deform <span id="dv">{def_s:.1}x</span></label>
+<input id="ds" type="range" min="0" max="{def_max:.2}" step="{def_step:.3}" value="{def_s:.2}">
+<label><span>Mesh Wireframe</span><input id="wf" type="checkbox"></label>
+<label><span>Hotspot Marker</span><input id="hm" type="checkbox" checked></label>
+</div>
+<div class="k"><span>Peak {field_name}</span><b>{max_val:.2} {unit}</b></div>
+<div class="k"><span>Max Displacement</span><b>{max_disp:.3} mm</b></div>
+{zz_row}{extra_row}
+<div class="k"><span>Hotspot (mm)</span><b>({hx:.1}, {hy:.1}, {hz:.1})</b></div>
+<div class="k"><span>Surface Tris</span><b>{ntri}</b></div>
+<div class="sub">Solver: {solver}</div>
+</aside>
+<script>{data_js}
+const cv=document.getElementById('c'),ctx=cv.getContext('2d'),cb=document.getElementById('cb').getContext('2d');
+let az=.65,el=.42,zm=1,cm='turbo',ds=M.def,wf=false,hm=true,drag=false,lx=0,ly=0;
+const PAL={{
+turbo:[[48,18,59],[62,73,137],[33,145,140],[94,201,98],[253,231,37],[249,142,9],[180,4,38]],
+viridis:[[68,1,84],[59,82,139],[33,145,140],[94,201,98],[253,231,37]],
+inferno:[[26,18,56],[120,28,109],[212,72,66],[249,158,28],[252,255,164]],
+jet:[[0,0,140],[0,120,255],[0,235,200],[255,235,0],[255,60,0],[135,0,0]]
+}};
+function col(t){{const p=PAL[cm],x=Math.max(0,Math.min(1,t))*(p.length-1),i=Math.min(p.length-2,x|0),f=x-i,a=p[i],b=p[i+1];return[a[0]+(b[0]-a[0])*f,a[1]+(b[1]-a[1])*f,a[2]+(b[2]-a[2])*f];}}
+function drawCB(){{for(let x=0;x<260;x++){{const c=col(x/259);cb.fillStyle=`rgb(${{c[0]|0}},${{c[1]|0}},${{c[2]|0}})`;cb.fillRect(x,0,1,14);}}}}
+let bmin=[1e9,1e9,1e9],bmax=[-1e9,-1e9,-1e9];
+for(let i=0;i<M.v.length;i+=3){{for(let k=0;k<3;k++){{bmin[k]=Math.min(bmin[k],M.v[i+k]);bmax[k]=Math.max(bmax[k],M.v[i+k]);}}}}
+const ctr=[(bmin[0]+bmax[0])/2,(bmin[1]+bmax[1])/2,(bmin[2]+bmax[2])/2];
+const rad=Math.max(1e-3,Math.hypot(bmax[0]-bmin[0],bmax[1]-bmin[1],bmax[2]-bmin[2])*0.5);
+function render(){{
+const dpr=window.devicePixelRatio||1,w=cv.clientWidth,h=cv.clientHeight;
+if(cv.width!==w*dpr||cv.height!==h*dpr){{cv.width=w*dpr;cv.height=h*dpr;}}
+ctx.setTransform(dpr,0,0,dpr,0,0);ctx.clearRect(0,0,w,h);
+const ca=Math.cos(az),sa=Math.sin(az),ce=Math.cos(el),se=Math.sin(el);
+const sc=Math.min(w,h)*0.40*zm/rad,cx=w*0.5,cy=h*0.5;
+const nv=M.v.length/3,px=new Float32Array(nv),py=new Float32Array(nv),pz=new Float32Array(nv);
+for(let i=0;i<nv;i++){{
+const x=M.v[3*i]+M.d[3*i]*ds-ctr[0],y=M.v[3*i+1]+M.d[3*i+1]*ds-ctr[1],z=M.v[3*i+2]+M.d[3*i+2]*ds-ctr[2];
+const rx=ca*x-sa*z,rz=sa*x+ca*z,ry=ce*y-se*rz,rz2=se*y+ce*rz;
+px[i]=cx+rx*sc;py[i]=cy-ry*sc;pz[i]=rz2;
+}}
+const nt=M.t.length/3,ord=[];
+for(let i=0;i<nt;i++){{const a=M.t[3*i],b=M.t[3*i+1],c=M.t[3*i+2];ord.push([i,(pz[a]+pz[b]+pz[c])/3]);}}
+ord.sort((a,b)=>a[1]-b[1]);
+const rng=Math.max(1e-9,M.max-M.min);
+for(let q=0;q<nt;q++){{
+const i=ord[q][0],a=M.t[3*i],b=M.t[3*i+1],c=M.t[3*i+2];
+const ux=px[b]-px[a],uy=py[b]-py[a],uz=pz[b]-pz[a],vx=px[c]-px[a],vy=py[c]-py[a],vz=pz[c]-pz[a];
+const nx=uy*vz-uz*vy,ny=uz*vx-ux*vz,nz=ux*vy-uy*vx,nl=Math.hypot(nx,ny,nz)||1;
+const lit=0.34+0.66*Math.abs(nx*0.35/nl-ny*0.45/nl+nz*0.82/nl);
+const s=(M.s[a]+M.s[b]+M.s[c])/3,rgb=col((s-M.min)/rng);
+ctx.beginPath();ctx.moveTo(px[a],py[a]);ctx.lineTo(px[b],py[b]);ctx.lineTo(px[c],py[c]);ctx.closePath();
+ctx.fillStyle=`rgb(${{Math.min(255,(rgb[0]*lit)|0)}},${{Math.min(255,(rgb[1]*lit)|0)}},${{Math.min(255,(rgb[2]*lit)|0)}})`;
+ctx.fill();
+if(wf){{ctx.strokeStyle='rgba(15,23,42,0.38)';ctx.lineWidth=0.6;ctx.stroke();}}
+}}
+if(hm){{
+const x=M.hs[0]-ctr[0],y=M.hs[1]-ctr[1],z=M.hs[2]-ctr[2];
+const rx=ca*x-sa*z,rz=sa*x+ca*z,ry=ce*y-se*rz;
+const hx=cx+rx*sc,hy=cy-ry*sc;
+ctx.beginPath();ctx.arc(hx,hy,8,0,6.283);ctx.strokeStyle='#fff';ctx.lineWidth=2.5;ctx.stroke();
+ctx.beginPath();ctx.arc(hx,hy,4,0,6.283);ctx.fillStyle='#ef4444';ctx.fill();
+}}
+}}
+cv.onpointerdown=e=>{{drag=true;lx=e.clientX;ly=e.clientY;cv.setPointerCapture(e.pointerId);}};
+cv.onpointerup=()=>drag=false;
+cv.onpointermove=e=>{{if(!drag)return;az+=(e.clientX-lx)*0.008;el=Math.max(-1.45,Math.min(1.45,el+(e.clientY-ly)*0.008));lx=e.clientX;ly=e.clientY;render();}};
+cv.onwheel=e=>{{e.preventDefault();zm=Math.max(0.25,Math.min(6,zm*(e.deltaY>0?0.9:1.11)));render();}};
+cv.ondblclick=()=>{{az=.65;el=.42;zm=1;render();}};
+document.getElementById('cm').onchange=e=>{{cm=e.target.value;drawCB();render();}};
+document.getElementById('ds').oninput=e=>{{ds=+e.target.value;document.getElementById('dv').textContent=ds.toFixed(1)+'x';render();}};
+document.getElementById('wf').onchange=e=>{{wf=e.target.checked;render();}};
+document.getElementById('hm').onchange=e=>{{hm=e.target.checked;render();}};
+window.onresize=render;drawCB();render();
+</script></body></html>"#,
+        title = esc(&meta.title),
+        ver = crate::VERSION,
+        fos_badge = fos_badge,
+        analysis = esc(&meta.analysis),
+        material = esc(&meta.material),
+        field_name = esc(&meta.field_name),
+        unit = esc(&meta.unit),
+        min_val = meta.min_val,
+        mid_val = 0.5 * (meta.min_val + meta.max_val),
+        max_val = meta.max_val,
+        def_s = meta.default_deform_scale,
+        def_max = (meta.default_deform_scale * 3.0).max(10.0),
+        def_step = ((meta.default_deform_scale * 3.0).max(10.0) / 100.0).max(0.05),
+        max_disp = meta.max_disp_mm,
+        zz_row = zz_row,
+        extra_row = extra_row,
+        hx = meta.hotspot_mm[0],
+        hy = meta.hotspot_mm[1],
+        hz = meta.hotspot_mm[2],
+        ntri = tris.len(),
+        solver = esc(&meta.solver),
+        data_js = data_js,
+    )
+}
+
+pub fn write_html_viewer(
+    path: &Path,
+    mesh: &VolumeMesh,
+    nodal_scalars: &[f64],
+    displacements: Option<&[Vec3]>,
+    meta: &HtmlViewerMeta,
+) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    fs::write(path, format_html_viewer(mesh, nodal_scalars, displacements, meta))?;
+    Ok(())
+}
+
+/// Export an interactive zero-CDN single-file HTML5 3D viewer directly from any executed simulation.
+pub fn write_html_for_executed(path: &Path, exec: &ExecutedSimulation) -> Result<()> {
+    let title = exec.spec.name.to_uppercase();
+    let mat_id = exec.material.id.clone();
+    match &exec.outcome {
+        SimulationOutcome::Static(r) => {
+            let vm: Vec<f64> = r.nodal_von_mises.iter().map(|&v| v * 1e-6).collect();
+            let extra = r
+                .max_tsai_wu_index
+                .map(|fi| ("Tsai-Wu FI".into(), format!("{fi:.3}")));
+            let meta = HtmlViewerMeta {
+                title,
+                analysis: "3D Static Structural".into(),
+                material: mat_id,
+                field_name: "Von Mises".into(),
+                unit: "MPa".into(),
+                min_val: 0.0,
+                max_val: r.max_von_mises * 1e-6,
+                fos: Some(r.min_safety_factor),
+                zz_error_pct: Some(r.zz_error_pct),
+                max_disp_mm: r.max_displacement * 1e3,
+                hotspot_mm: [
+                    r.max_von_mises_pos.x * 1e3,
+                    r.max_von_mises_pos.y * 1e3,
+                    r.max_von_mises_pos.z * 1e3,
+                ],
+                default_deform_scale: auto_deform_scale(&exec.mesh, r.max_displacement),
+                solver: r.solver_name.clone(),
+                extra_kpi: extra,
+            };
+            write_html_viewer(path, &exec.mesh, &vm, Some(&r.displacements), &meta)
+        }
+        SimulationOutcome::NonlinearStatic(nl) => {
+            let r = &nl.static_result;
+            let vm: Vec<f64> = r.nodal_von_mises.iter().map(|&v| v * 1e-6).collect();
+            let meta = HtmlViewerMeta {
+                title,
+                analysis: "Total Lagrangian Nonlinear".into(),
+                material: mat_id,
+                field_name: "Cauchy VM".into(),
+                unit: "MPa".into(),
+                min_val: 0.0,
+                max_val: r.max_von_mises * 1e-6,
+                fos: Some(r.min_safety_factor),
+                zz_error_pct: Some(r.zz_error_pct),
+                max_disp_mm: r.max_displacement * 1e3,
+                hotspot_mm: [
+                    r.max_von_mises_pos.x * 1e3,
+                    r.max_von_mises_pos.y * 1e3,
+                    r.max_von_mises_pos.z * 1e3,
+                ],
+                default_deform_scale: 1.0,
+                solver: r.solver_name.clone(),
+                extra_kpi: Some((
+                    "Max Green Strain".into(),
+                    format!("{:.2}%", nl.max_green_strain * 100.0),
+                )),
+            };
+            write_html_viewer(path, &exec.mesh, &vm, Some(&r.displacements), &meta)
+        }
+        SimulationOutcome::Plastic(pl) => {
+            let r = &pl.static_result;
+            let ep: Vec<f64> = pl.nodal_eq_plastic_strain.iter().map(|&v| v * 100.0).collect();
+            let meta = HtmlViewerMeta {
+                title,
+                analysis: "J2 Elasto-Plastic".into(),
+                material: mat_id,
+                field_name: "Eq Plastic Strain".into(),
+                unit: "%".into(),
+                min_val: 0.0,
+                max_val: (pl.max_eq_plastic_strain * 100.0).max(1e-4),
+                fos: Some(r.min_safety_factor),
+                zz_error_pct: Some(r.zz_error_pct),
+                max_disp_mm: r.max_displacement * 1e3,
+                hotspot_mm: [
+                    r.max_von_mises_pos.x * 1e3,
+                    r.max_von_mises_pos.y * 1e3,
+                    r.max_von_mises_pos.z * 1e3,
+                ],
+                default_deform_scale: auto_deform_scale(&exec.mesh, r.max_displacement),
+                solver: r.solver_name.clone(),
+                extra_kpi: Some((
+                    "Plastic Zone".into(),
+                    format!("{:.1}%", pl.plastic_zone_fraction * 100.0),
+                )),
+            };
+            write_html_viewer(path, &exec.mesh, &ep, Some(&r.displacements), &meta)
+        }
+        SimulationOutcome::Thermal(th) => {
+            let meta = HtmlViewerMeta {
+                title,
+                analysis: "Steady Thermal".into(),
+                material: mat_id,
+                field_name: "Temperature".into(),
+                unit: "C".into(),
+                min_val: th.min_temp_c,
+                max_val: th.max_temp_c,
+                fos: None,
+                zz_error_pct: None,
+                max_disp_mm: 0.0,
+                hotspot_mm: [
+                    exec.mesh.nodes[th.max_temp_node].x * 1e3,
+                    exec.mesh.nodes[th.max_temp_node].y * 1e3,
+                    exec.mesh.nodes[th.max_temp_node].z * 1e3,
+                ],
+                default_deform_scale: 0.0,
+                solver: "Steady Thermal Solver".into(),
+                extra_kpi: Some(("Heat In".into(), format!("{:.1} W", th.total_heat_in_w))),
+            };
+            write_html_viewer(path, &exec.mesh, &th.temperatures_c, None, &meta)
+        }
+        SimulationOutcome::ThermoElastic(th, st) => {
+            let meta = HtmlViewerMeta {
+                title,
+                analysis: "Thermo-Elastic Coupled".into(),
+                material: mat_id,
+                field_name: "Temperature".into(),
+                unit: "C".into(),
+                min_val: th.min_temp_c,
+                max_val: th.max_temp_c,
+                fos: Some(st.min_safety_factor),
+                zz_error_pct: Some(st.zz_error_pct),
+                max_disp_mm: st.max_displacement * 1e3,
+                hotspot_mm: [
+                    st.max_von_mises_pos.x * 1e3,
+                    st.max_von_mises_pos.y * 1e3,
+                    st.max_von_mises_pos.z * 1e3,
+                ],
+                default_deform_scale: auto_deform_scale(&exec.mesh, st.max_displacement),
+                solver: st.solver_name.clone(),
+                extra_kpi: Some((
+                    "Thermal VM".into(),
+                    format!("{:.1} MPa", st.max_von_mises * 1e-6),
+                )),
+            };
+            write_html_viewer(
+                path,
+                &exec.mesh,
+                &th.temperatures_c,
+                Some(&st.displacements),
+                &meta,
+            )
+        }
+        SimulationOutcome::Modal(md) => {
+            let m1 = &md.modes[0];
+            let mag: Vec<f64> = m1.displacements.iter().map(|d| d.norm()).collect();
+            let max_m = mag.iter().copied().fold(0.0_f64, f64::max).max(1e-6);
+            let meta = HtmlViewerMeta {
+                title,
+                analysis: format!("Modal Mode 1 ({:.1} Hz)", m1.frequency_hz),
+                material: mat_id,
+                field_name: "Mode Shape".into(),
+                unit: "norm".into(),
+                min_val: 0.0,
+                max_val: max_m,
+                fos: None,
+                zz_error_pct: None,
+                max_disp_mm: max_m * 1e3,
+                hotspot_mm: [0.0; 3],
+                default_deform_scale: auto_deform_scale(&exec.mesh, max_m),
+                solver: "Bathe Subspace Iteration".into(),
+                extra_kpi: Some(("Mode 1".into(), format!("{:.2} Hz", m1.frequency_hz))),
+            };
+            write_html_viewer(path, &exec.mesh, &mag, Some(&m1.displacements), &meta)
+        }
+        SimulationOutcome::TopOpt(tp) => {
+            let r = &tp.optimized_static;
+            let vm: Vec<f64> = r.nodal_von_mises.iter().map(|&v| v * 1e-6).collect();
+            let meta = HtmlViewerMeta {
+                title,
+                analysis: "SIMP Topology Optimized".into(),
+                material: mat_id,
+                field_name: "Von Mises".into(),
+                unit: "MPa".into(),
+                min_val: 0.0,
+                max_val: r.max_von_mises * 1e-6,
+                fos: Some(r.min_safety_factor),
+                zz_error_pct: Some(r.zz_error_pct),
+                max_disp_mm: r.max_displacement * 1e3,
+                hotspot_mm: [
+                    r.max_von_mises_pos.x * 1e3,
+                    r.max_von_mises_pos.y * 1e3,
+                    r.max_von_mises_pos.z * 1e3,
+                ],
+                default_deform_scale: auto_deform_scale(&tp.optimized_mesh, r.max_displacement),
+                solver: r.solver_name.clone(),
+                extra_kpi: Some((
+                    "Mass Saved".into(),
+                    format!("-{:.1}%", tp.mass_reduction_pct),
+                )),
+            };
+            write_html_viewer(
+                path,
+                &tp.optimized_mesh,
+                &vm,
+                Some(&r.displacements),
+                &meta,
+            )
+        }
+    }
 }
 
 pub fn thermal_result_to_json(

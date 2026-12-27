@@ -8,10 +8,10 @@
 
 | 构建配置 | 优化参数 | 实测二进制大小 | 相对 3.0 MB 红线余量 | 对比 Ansys Mechanical (~45 GB) |
 | :--- | :--- | ---: | ---: | ---: |
-| **`release-lite`** | `opt-level = "z"`, `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`, `strip = true` | **783 KB (0.77 MB)** | **严格低于 880 KB / 3.0 MB 红线** | **~59,000× 更小** |
-| **`release`** | `opt-level = 3`, `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`, `strip = true` | **1,136 KB (1.11 MB)** | **2.70× 低于 3.0 MB 红线** | **~40,000× 更小** |
+| **`release-lite`** | `opt-level = "z"`, `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`, `strip = true` | **816 KB (0.80 MB)** | **严格低于 920 KB / 3.0 MB 红线** | **~56,000× 更小** |
+| **`release`** | `opt-level = 3`, `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`, `strip = true` | **1,217 KB (1.19 MB)** | **2.52× 低于 3.0 MB 红线** | **~38,000× 更小** |
 
-> 全量内嵌：STL/OBJ/`bary.scene.v1`/CSG 导入 + 2D 流形光顺共形 HEX8/TET4/TET10 体网格生成 + 各向同性/真 3D 正交各向异性（Tsai-Wu）/非线性 J2 弹塑性/仅受压单边接触/ZZ 误差估计/稳态瞬态热传导/热力耦合/模态/线性屈曲/SIMP 拓扑优化求解器 + 多级 AMG-PCG + 纯 Rust 2.5K QHD（2×2 SSAA + Vogel-Disk SSAO）3D 云图 PNG 渲染器 + VTK `.vtu` 导出 + 紧凑 DSL + AI 工程审计 + Slim 5 工具 MCP 服务器（`0 unsafe`，唯一依赖 `flate2`）。
+> 全量内嵌：STL/OBJ/`bary.scene.v1`/CSG 导入 + 2D 流形光顺共形 HEX8/TET4/TET10 体网格生成 + 各向同性/真 3D 正交各向异性（Tsai-Wu）/Total Lagrangian 几何非线性大变形/非线性 J2 弹塑性/仅受压单边接触/ZZ 闭环自适应加密（AMR）/轴承孔余弦载荷与螺栓预紧力/稳态瞬态热传导/热力耦合/模态/线性屈曲/SIMP 拓扑优化求解器 + 多级 AMG-PCG + 纯 Rust 2.5K QHD 3D PNG 渲染器 + 零 CDN 单文件 HTML5 3D 交互查看器 + VTK `.vtu` 导出 + 紧凑 DSL + AI 工程审计 + Slim 5 工具 MCP 服务器（`0 unsafe`，唯一依赖 `flate2`）。
 
 ---
 
@@ -56,6 +56,8 @@
 | **B9a. J2 弹塑性双线性单轴拉杆** | 非线性 J2 弹塑性（HEX8 $\bar{B}$ / TET10，$E_t/E=5\%$，$\sigma=350\,\text{MPa}$） | $\varepsilon_p = (\sigma-\sigma_{y0})/H$，$u_x=(\varepsilon_e+\varepsilon_p)L$ | 轴向伸长、Von Mises 与 $\varepsilon_p$ 精确吻合 | **< 0.01%** | `< 0.1%` | **PASS** |
 | **B9b. 3D 悬臂梁全塑性铰形成** | 非线性 J2 弹塑性（TET10，$P = P_p = 1.50 P_y$，5% 强化） | 双线性弯矩-曲率 $M(\kappa)$ 精确积分挠度 `59.32 mm` | `58.77 mm`（塑性铰 $\max\varepsilon_p=0.422\%$，塑性区 9.7%） | **0.93%** | `< 1.0%` | **PASS** |
 | **B10. 仅受压单边接触与 ZZ 误差估计** | 主动集单边接触 + Zienkiewicz-Zhu 能量范数误差 $\eta\%$ | 上拉自由脱开 / 下压全接触平衡；常应变斑块 $\eta=0\%$ 且加密单调收敛 | 上拉脱开 21 节点，平衡误差 `<1e-5`；ZZ 斑块 `0.000%`、梁加密 `10.07%→4.30%`（176k CNC 支架 `6.42%`） | **精确闭合** | 严格收敛 | **PASS** |
+| **B11. Total Lagrangian 大变形 Elastica** | 几何非线性静力学（TET10，$k_L^2=2.0$，$L/h=50$） | Bisshopp-Drucker 精确解 $\Delta x=-160.6\,\text{mm}$，$v_y=493.5\,\text{mm}$（线性错误预测 $\Delta x=0, v_y=666\,\text{mm}$） | $\Delta x=-160.4\,\text{mm}$，$v_y=493.0\,\text{mm}$，$\min\det\mathbf{F}=0.9954$ | **0.18% ($\Delta x$) / 0.10% ($v_y$)** | `< 2.0%` | **PASS** |
+| **B12. ZZ 闭环 AMR + 轴承孔/螺栓预紧** | 闭环自适应加密 + 余弦轴承孔载荷 + 螺栓压紧预紧 | $h_{\text{new}}=h_{\text{old}}(\eta_t/\eta)^{1/p}$ 误差单调下降；轴承孔合力 `-2400 N`；垫片 `5.0 MPa` 与螺栓孔自平衡夹紧 | AMR `8.29%→7.19%`；轴承孔合力误差 `<2%`；垫片预紧 `<0.1%`、孔自平衡 `<1e-8 N` | **精确闭合** | 严格验证 | **PASS** |
 
 ---
 

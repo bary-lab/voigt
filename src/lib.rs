@@ -13,6 +13,7 @@ pub mod mcp;
 pub mod mesh;
 pub mod mesher;
 pub mod modal;
+pub mod nonlinear;
 pub mod parallel;
 pub mod plastic;
 pub mod render;

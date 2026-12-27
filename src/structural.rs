@@ -78,6 +78,18 @@ pub enum StructuralLoad {
         face_indices: Vec<usize>,
         pressure: f64,
     },
+    /// Cosine-distributed cylindrical pin/bearing load [N]: applies radial compressive pressure
+    /// p(theta) = p_0 * cos(theta) strictly on the loaded compression semicircle (-normal . dir > 0).
+    BearingLoad {
+        face_indices: Vec<usize>,
+        total_force: Vec3,
+    },
+    /// Bolt clamping preload / axial pretension [N]: applies compressive clamping pressure on a
+    /// planar washer face or self-equilibrated axial clamping pressure around both rims of a bolt bore.
+    BoltPreload {
+        face_indices: Vec<usize>,
+        preload_n: f64,
+    },
     /// Uniform gravitational / inertial acceleration [m/s^2], e.g. (0, -9.81, 0).
     Gravity(Vec3),
     /// Nodal temperature field [degC] relative to stress-free reference temperature [degC].
@@ -381,6 +393,169 @@ pub fn assemble_structural_rhs(
                     })?;
                     let traction = face.normal * (-*pressure);
                     distribute_single_face_traction(mesh, face, traction, &mut rhs);
+                }
+            }
+            StructuralLoad::BearingLoad {
+                face_indices,
+                total_force,
+            } => {
+                let f_mag = total_force.norm();
+                if f_mag > 1e-20 {
+                    let dir = *total_force * (1.0 / f_mag);
+                    // Only compression semicircle faces (-normal . dir > 0) carry radial bearing pressure p = p0 * cos(theta)
+                    let mut denom = 0.0;
+                    for &fi in face_indices {
+                        let face = mesh.surface_faces.get(fi).ok_or_else(|| {
+                            VoigtError::InvalidInput(format!(
+                                "BearingLoad surface face index {fi} out of range"
+                            ))
+                        })?;
+                        let cos_th = -face.normal.dot(dir);
+                        if cos_th > 0.0 {
+                            denom += face.area * cos_th * cos_th;
+                        }
+                    }
+                    if denom <= 1e-20 {
+                        return Err(VoigtError::InvalidInput(
+                            "BearingLoad matched 0 compression-semicircle faces along force direction"
+                                .into(),
+                        ));
+                    }
+                    let p0 = f_mag / denom;
+                    for &fi in face_indices {
+                        let face = &mesh.surface_faces[fi];
+                        let cos_th = -face.normal.dot(dir);
+                        if cos_th > 0.0 {
+                            let traction = face.normal * (-(p0 * cos_th));
+                            distribute_single_face_traction(mesh, face, traction, &mut rhs);
+                        }
+                    }
+                }
+            }
+            StructuralLoad::BoltPreload {
+                face_indices,
+                preload_n,
+            } => {
+                if face_indices.is_empty() {
+                    return Err(VoigtError::InvalidInput(
+                        "BoltPreload applied to empty face selection".into(),
+                    ));
+                }
+                let mut total_area = 0.0;
+                let mut sum_n = Vec3::ZERO;
+                let mut center = Vec3::ZERO;
+                for &fi in face_indices {
+                    let face = mesh.surface_faces.get(fi).ok_or_else(|| {
+                        VoigtError::InvalidInput(format!(
+                            "BoltPreload surface face index {fi} out of range"
+                        ))
+                    })?;
+                    total_area += face.area;
+                    sum_n += face.normal * face.area;
+                    center += face.centroid * face.area;
+                }
+                if total_area <= 1e-20 {
+                    return Err(VoigtError::InvalidInput(
+                        "BoltPreload applied to zero-area selection".into(),
+                    ));
+                }
+                center = center * (1.0 / total_area);
+                let align_ratio = sum_n.norm() / total_area;
+                if align_ratio >= 0.35 {
+                    // Planar washer/flange face: uniform inward compressive clamping pressure p = F / A
+                    let p = *preload_n / total_area;
+                    for &fi in face_indices {
+                        let face = &mesh.surface_faces[fi];
+                        distribute_single_face_traction(mesh, face, face.normal * (-p), &mut rhs);
+                    }
+                } else {
+                    // Cylindrical bolt bore: infer bolt axis (direction with minimal normal component),
+                    // then apply self-equilibrated axial clamping pressure on both washer annular rings!
+                    let mut n_abs = Vec3::ZERO;
+                    for &fi in face_indices {
+                        let f = &mesh.surface_faces[fi];
+                        n_abs.x += f.normal.x.abs() * f.area;
+                        n_abs.y += f.normal.y.abs() * f.area;
+                        n_abs.z += f.normal.z.abs() * f.area;
+                    }
+                    let axis = if n_abs.x <= n_abs.y && n_abs.x <= n_abs.z {
+                        Vec3::new(1.0, 0.0, 0.0)
+                    } else if n_abs.y <= n_abs.x && n_abs.y <= n_abs.z {
+                        Vec3::new(0.0, 1.0, 0.0)
+                    } else {
+                        Vec3::new(0.0, 0.0, 1.0)
+                    };
+                    let mut r_sum = 0.0;
+                    let mut half_len = 0.0_f64;
+                    for &fi in face_indices {
+                        let f = &mesh.surface_faces[fi];
+                        let d = f.centroid - center;
+                        let ax_d = d.dot(axis);
+                        let rad = (d - axis * ax_d).norm();
+                        r_sum += rad * f.area;
+                        half_len = half_len.max(ax_d.abs());
+                    }
+                    let r_bore = (r_sum / total_area).max(1e-5);
+                    let r_outer = r_bore * 1.9;
+                    let mut pos_washer = Vec::new();
+                    let mut neg_washer = Vec::new();
+                    let mut pos_area = 0.0;
+                    let mut neg_area = 0.0;
+                    for (fi, f) in mesh.surface_faces.iter().enumerate() {
+                        let d = f.centroid - center;
+                        let ax_d = d.dot(axis);
+                        let rad = (d - axis * ax_d).norm();
+                        if rad >= r_bore * 0.85 && rad <= r_outer && ax_d.abs() <= half_len * 1.6 + r_bore {
+                            let ndot = f.normal.dot(axis);
+                            if ndot > 0.75 && ax_d > 0.0 {
+                                pos_washer.push(fi);
+                                pos_area += f.area;
+                            } else if ndot < -0.75 && ax_d < 0.0 {
+                                neg_washer.push(fi);
+                                neg_area += f.area;
+                            }
+                        }
+                    }
+                    if pos_area > 1e-18 && neg_area > 1e-18 {
+                        let t_pos = axis * (-(*preload_n) / pos_area);
+                        let t_neg = axis * (*preload_n / neg_area);
+                        for fi in pos_washer {
+                            let f = &mesh.surface_faces[fi];
+                            distribute_single_face_traction(mesh, f, t_pos, &mut rhs);
+                        }
+                        for fi in neg_washer {
+                            let f = &mesh.surface_faces[fi];
+                            distribute_single_face_traction(mesh, f, t_neg, &mut rhs);
+                        }
+                    } else {
+                        // Fallback for open sleeve without end flanges: axial clamping toward bore midplane
+                        let mut pos_b = Vec::new();
+                        let mut neg_b = Vec::new();
+                        let mut a_pos = 0.0;
+                        let mut a_neg = 0.0;
+                        for &fi in face_indices {
+                            let f = &mesh.surface_faces[fi];
+                            if (f.centroid - center).dot(axis) >= 0.0 {
+                                pos_b.push(fi);
+                                a_pos += f.area;
+                            } else {
+                                neg_b.push(fi);
+                                a_neg += f.area;
+                            }
+                        }
+                        if a_pos > 1e-18 {
+                            let t = axis * (-(*preload_n) / a_pos);
+                            for fi in pos_b {
+                                distribute_single_face_traction(mesh, &mesh.surface_faces[fi], t, &mut rhs);
+                            }
+                        }
+                        if a_neg > 1e-18 {
+                            let t = axis * (*preload_n / a_neg);
+                            for fi in neg_b {
+                                distribute_single_face_traction(mesh, &mesh.surface_faces[fi], t, &mut rhs);
+                            }
+                        }
+                    }
                 }
             }
             StructuralLoad::Gravity(g) => {

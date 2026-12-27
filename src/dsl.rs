@@ -7,6 +7,9 @@ use crate::math::Vec3;
 use crate::mesh::{BBox, ElementKind, VolumeMesh};
 use crate::mesher::{MesherConfig, mesh_parametric_part, mesh_trimesh};
 use crate::modal::{ModalProblem, ModalResult, PointMass, solve_modal};
+use crate::nonlinear::{
+    NonlinearStaticConfig, NonlinearStaticProblem, NonlinearStaticResult, solve_nonlinear_static,
+};
 use crate::plastic::{PlasticConfig, PlasticProblem, PlasticResult, solve_plastic};
 use crate::structural::{
     CompressionSupport, NodeConstraint, StaticProblem, StaticResult, StructuralLoad, solve_static,
@@ -30,6 +33,10 @@ pub enum SolveSpec {
     Static {
         target_fos: f64,
     },
+    NonlinearStatic {
+        steps: usize,
+        target_fos: f64,
+    },
     Plastic {
         steps: usize,
         hardening: f64,
@@ -50,6 +57,26 @@ pub enum SolveSpec {
     },
 }
 
+/// Configuration for ZZ-driven closed-loop Adaptive Mesh Refinement (AMR).
+#[derive(Debug, Clone, Copy)]
+pub struct AdaptiveConfig {
+    pub target_error_pct: f64,
+    pub max_iters: usize,
+}
+
+/// Convergence record for one adaptive mesh refinement iteration.
+#[derive(Debug, Clone)]
+pub struct AdaptiveStep {
+    pub iteration: usize,
+    pub cell_size_mm: f64,
+    pub elements: usize,
+    pub nodes: usize,
+    pub dofs: usize,
+    pub max_von_mises_mpa: f64,
+    pub max_displacement_mm: f64,
+    pub zz_error_pct: f64,
+}
+
 #[derive(Debug, Clone)]
 pub enum DslStatement {
     Fix {
@@ -63,6 +90,14 @@ pub enum DslStatement {
     ForceLoad {
         anchor: String,
         force: Vec3,
+    },
+    BearingLoad {
+        anchor: String,
+        force: Vec3,
+    },
+    BoltPreload {
+        anchor: String,
+        preload_n: f64,
     },
     PressureLoad {
         anchor: String,
@@ -101,6 +136,7 @@ pub struct SimulationSpec {
     pub surface_snap: bool,
     pub material_id: String,
     pub orientation_deg: [f64; 3],
+    pub adaptive: Option<AdaptiveConfig>,
     pub statements: Vec<DslStatement>,
     pub solve: SolveSpec,
 }
@@ -109,6 +145,7 @@ pub struct SimulationSpec {
 #[derive(Debug, Clone)]
 pub enum SimulationOutcome {
     Static(StaticResult),
+    NonlinearStatic(Box<NonlinearStaticResult>),
     Plastic(Box<PlasticResult>),
     Thermal(ThermalResult),
     ThermoElastic(ThermalResult, StaticResult),
@@ -122,6 +159,7 @@ pub struct ExecutedSimulation {
     pub mesh: VolumeMesh,
     pub holes: Vec<NamedHole>,
     pub outcome: SimulationOutcome,
+    pub adaptive_history: Vec<AdaptiveStep>,
 }
 
 /// Parse a compact Voigt `.vgt` simulation DSL script.
@@ -133,6 +171,7 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
     let mut surface_snap = true;
     let mut material_id = "Al6061_T6".to_string();
     let mut orientation_deg = [0.0; 3];
+    let mut adaptive: Option<AdaptiveConfig> = None;
     let mut statements = Vec::new();
     let mut solve = SolveSpec::Static { target_fos: 2.0 };
 
@@ -183,6 +222,9 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
                 "orientation" => {
                     let v = parse_vec3_expr(val, line_no + 1)?;
                     orientation_deg = v.to_array();
+                }
+                "adaptive" => {
+                    adaptive = Some(parse_adaptive_args(val, line_no + 1)?);
                 }
                 "gravity" => {
                     let v = parse_vec3_expr(val, line_no + 1)?;
@@ -283,6 +325,50 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
                         )));
                     }
                 }
+                "bearing_load" => {
+                    let anchor = get_anchor(&args, line_no + 1)?;
+                    let f_expr = args.get("force").ok_or_else(|| {
+                        VoigtError::Parse(format!(
+                            "Line {}: bearing_load() requires force=[fx, fy, fz]",
+                            line_no + 1
+                        ))
+                    })?;
+                    let force = parse_vec3_expr(f_expr, line_no + 1)?;
+                    statements.push(DslStatement::BearingLoad { anchor, force });
+                }
+                "bolt_preload" | "preload" => {
+                    let anchor = get_anchor(&args, line_no + 1)?;
+                    let f_str = args
+                        .get("force")
+                        .or_else(|| args.get("preload"))
+                        .or_else(|| args.get("value"))
+                        .ok_or_else(|| {
+                            VoigtError::Parse(format!(
+                                "Line {}: bolt_preload() requires force=...",
+                                line_no + 1
+                            ))
+                        })?;
+                    let preload_n = parse_value_with_unit(f_str, line_no + 1)?;
+                    statements.push(DslStatement::BoltPreload { anchor, preload_n });
+                }
+                "adaptive" => {
+                    let target_error_pct = args
+                        .get("target_error")
+                        .or_else(|| args.get("target"))
+                        .map(|s| parse_value_with_unit(s, line_no + 1))
+                        .transpose()?
+                        .unwrap_or(5.0);
+                    let max_iters = args
+                        .get("max_iters")
+                        .or_else(|| args.get("iters"))
+                        .map(|s| parse_value_with_unit(s, line_no + 1))
+                        .transpose()?
+                        .unwrap_or(2.0) as usize;
+                    adaptive = Some(AdaptiveConfig {
+                        target_error_pct: target_error_pct.max(0.1),
+                        max_iters: max_iters.clamp(1, 6),
+                    });
+                }
                 "pressure" => {
                     let anchor = get_anchor(&args, line_no + 1)?;
                     let p_str = args.get("value").or_else(|| args.get("pressure")).ok_or_else(
@@ -370,30 +456,57 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
         surface_snap,
         material_id,
         orientation_deg,
+        adaptive,
         statements,
         solve,
     })
 }
 
-/// Execute a parsed DSL `SimulationSpec` end-to-end: build/load geometry -> mesh -> resolve semantic anchors -> solve!
+/// Cached geometry source so adaptive mesh refinement avoids re-reading STL/OBJ files.
+enum LoadedGeometry {
+    Part(ParametricPart, bool),
+    Tri(TriMesh),
+}
+
+impl LoadedGeometry {
+    fn bbox(&self) -> BBox {
+        match self {
+            LoadedGeometry::Part(p, _) => p.bbox,
+            LoadedGeometry::Tri(t) => t.bbox(),
+        }
+    }
+
+    fn holes(&self) -> Vec<NamedHole> {
+        match self {
+            LoadedGeometry::Part(p, _) => p.holes.clone(),
+            LoadedGeometry::Tri(_) => Vec::new(),
+        }
+    }
+
+    fn build_mesh(&self, cfg: &MesherConfig) -> Result<VolumeMesh> {
+        match self {
+            LoadedGeometry::Part(part, is_box) => {
+                let mut c = cfg.clone();
+                if *is_box {
+                    c.surface_snap = false;
+                    c.smooth_iters = 0;
+                }
+                mesh_parametric_part(part, &c)
+            }
+            LoadedGeometry::Tri(tri) => mesh_trimesh(tri, cfg),
+        }
+    }
+}
+
+/// Execute a parsed DSL `SimulationSpec` end-to-end: build/load geometry -> mesh (with optional
+/// ZZ-driven closed-loop adaptive refinement) -> resolve semantic anchors -> solve!
 pub fn execute_spec(spec: SimulationSpec, base_dir: Option<&Path>) -> Result<ExecutedSimulation> {
     let material = lookup_material(&spec.material_id)?.with_orientation_deg(spec.orientation_deg);
-    let mesh_cfg = MesherConfig {
-        element_kind: spec.element_kind,
-        cell_size: spec.cell_size_m,
-        surface_snap: spec.surface_snap,
-        smooth_iters: if spec.surface_snap { 6 } else { 0 },
-        ..Default::default()
-    };
 
-    let (mesh, holes) = match &spec.geometry {
-        GeometrySpec::BuiltinPart(name) => {
-            let part = builtin_part(name)?;
-            let m = mesh_parametric_part(&part, &mesh_cfg)?;
-            (m, part.holes)
-        }
-        GeometrySpec::Box { size } => {
-            let part = ParametricPart {
+    let loaded = match &spec.geometry {
+        GeometrySpec::BuiltinPart(name) => LoadedGeometry::Part(builtin_part(name)?, false),
+        GeometrySpec::Box { size } => LoadedGeometry::Part(
+            ParametricPart {
                 name: spec.name.clone(),
                 sdf: SdfNode::Box {
                     min: Vec3::ZERO,
@@ -404,34 +517,124 @@ pub fn execute_spec(spec: SimulationSpec, base_dir: Option<&Path>) -> Result<Exe
                     max: *size,
                 },
                 holes: Vec::new(),
-            };
-            let mut box_cfg = mesh_cfg.clone();
-            box_cfg.surface_snap = false;
-            box_cfg.smooth_iters = 0;
-            let m = mesh_parametric_part(&part, &box_cfg)?;
-            (m, Vec::new())
-        }
+            },
+            true,
+        ),
         GeometrySpec::StlFile(path_str) => {
-            let p = resolve_path(path_str, base_dir);
-            let tri = TriMesh::from_stl_file(&p)?;
-            let m = mesh_trimesh(&tri, &mesh_cfg)?;
-            (m, Vec::new())
+            LoadedGeometry::Tri(TriMesh::from_stl_file(&resolve_path(path_str, base_dir))?)
         }
         GeometrySpec::ObjFile(path_str) => {
-            let p = resolve_path(path_str, base_dir);
-            let tri = TriMesh::from_obj_file(&p)?;
-            let m = mesh_trimesh(&tri, &mesh_cfg)?;
-            (m, Vec::new())
+            LoadedGeometry::Tri(TriMesh::from_obj_file(&resolve_path(path_str, base_dir))?)
         }
         GeometrySpec::BaryScene(path_str) => {
-            let p = resolve_path(path_str, base_dir);
-            let txt = std::fs::read_to_string(&p)?;
-            let tri = TriMesh::from_bary_scene_json(&txt)?;
-            let m = mesh_trimesh(&tri, &mesh_cfg)?;
-            (m, Vec::new())
+            let txt = std::fs::read_to_string(resolve_path(path_str, base_dir))?;
+            LoadedGeometry::Tri(TriMesh::from_bary_scene_json(&txt)?)
         }
     };
 
+    let holes = loaded.holes();
+    let bb = loaded.bbox();
+    let max_iters = spec.adaptive.map(|a| a.max_iters.max(1)).unwrap_or(1);
+    let mut cell_size = if spec.cell_size_m > 0.0 {
+        spec.cell_size_m
+    } else if spec.adaptive.is_some() {
+        (bb.diagonal() / 22.0).max(1e-4)
+    } else {
+        0.0
+    };
+    let bb_sz = bb.size();
+    let bb_vol = (bb_sz.x * bb_sz.y * bb_sz.z).max(1e-12);
+    let min_safe_h = (bb_vol / 100_000.0).cbrt().max(bb.diagonal() * 0.005);
+
+    let mut adaptive_history = Vec::new();
+    let mut final_mesh = None;
+    let mut final_outcome = None;
+
+    for iter in 1..=max_iters {
+        let mesh_cfg = MesherConfig {
+            element_kind: spec.element_kind,
+            cell_size,
+            surface_snap: spec.surface_snap,
+            smooth_iters: if spec.surface_snap { 6 } else { 0 },
+            ..Default::default()
+        };
+        let mesh = loaded.build_mesh(&mesh_cfg)?;
+        let outcome = run_solve_on_mesh(&spec, &material, &mesh, &holes)?;
+
+        if let Some(amr) = spec.adaptive {
+            let metrics = match &outcome {
+                SimulationOutcome::Static(r) => {
+                    Some((r.zz_error_pct, r.max_von_mises * 1e-6, r.max_displacement * 1e3))
+                }
+                SimulationOutcome::NonlinearStatic(nl) => Some((
+                    nl.static_result.zz_error_pct,
+                    nl.static_result.max_von_mises * 1e-6,
+                    nl.static_result.max_displacement * 1e3,
+                )),
+                SimulationOutcome::Plastic(pl) => Some((
+                    pl.static_result.zz_error_pct,
+                    pl.static_result.max_von_mises * 1e-6,
+                    pl.static_result.max_displacement * 1e3,
+                )),
+                SimulationOutcome::ThermoElastic(_, st) => Some((
+                    st.zz_error_pct,
+                    st.max_von_mises * 1e-6,
+                    st.max_displacement * 1e3,
+                )),
+                _ => None,
+            };
+            if let Some((eta, vm_mpa, disp_mm)) = metrics {
+                adaptive_history.push(AdaptiveStep {
+                    iteration: iter,
+                    cell_size_mm: cell_size * 1e3,
+                    elements: mesh.num_elements(),
+                    nodes: mesh.num_nodes(),
+                    dofs: mesh.num_nodes() * 3,
+                    max_von_mises_mpa: vm_mpa,
+                    max_displacement_mm: disp_mm,
+                    zz_error_pct: eta,
+                });
+                let converged = eta <= amr.target_error_pct || iter == max_iters;
+                final_mesh = Some(mesh);
+                final_outcome = Some(outcome);
+                if converged {
+                    break;
+                }
+                let p_order = match spec.element_kind {
+                    ElementKind::Tet10 => 2.0,
+                    _ => 1.0,
+                };
+                let ratio = (amr.target_error_pct / eta.max(1e-6)).powf(1.0 / p_order);
+                let next_h = (cell_size * ratio.clamp(0.45, 0.85)).max(min_safe_h);
+                if (cell_size - next_h).abs() < 1e-9 {
+                    break;
+                }
+                cell_size = next_h;
+                continue;
+            }
+        }
+
+        final_mesh = Some(mesh);
+        final_outcome = Some(outcome);
+        break;
+    }
+
+    Ok(ExecutedSimulation {
+        spec,
+        material,
+        mesh: final_mesh.expect("at least one solve iteration"),
+        holes,
+        outcome: final_outcome.expect("at least one solve iteration"),
+        adaptive_history,
+    })
+}
+
+fn run_solve_on_mesh(
+    spec: &SimulationSpec,
+    material: &Material,
+    mesh: &VolumeMesh,
+    holes: &[NamedHole],
+) -> Result<SimulationOutcome> {
     // Resolve structural constraints, unilateral supports, loads, thermal BCs, and point masses
     let mut constraints = Vec::new();
     let mut compression_supports = Vec::new();
@@ -442,7 +645,7 @@ pub fn execute_spec(spec: SimulationSpec, base_dir: Option<&Path>) -> Result<Exe
     for stmt in &spec.statements {
         match stmt {
             DslStatement::Fix { anchor, axes } => {
-                let nodes = resolve_anchor_nodes(&mesh, &holes, anchor)?;
+                let nodes = resolve_anchor_nodes(mesh, holes, anchor)?;
                 for n in nodes {
                     constraints.push(NodeConstraint {
                         node: n,
@@ -455,32 +658,46 @@ pub fn execute_spec(spec: SimulationSpec, base_dir: Option<&Path>) -> Result<Exe
                 anchor,
                 penalty_factor,
             } => {
-                let faces = resolve_anchor_faces(&mesh, &holes, anchor)?;
+                let faces = resolve_anchor_faces(mesh, holes, anchor)?;
                 compression_supports.push(CompressionSupport {
                     face_indices: faces,
                     penalty_factor: *penalty_factor,
                 });
             }
             DslStatement::ForceLoad { anchor, force } => {
-                let faces = resolve_anchor_faces(&mesh, &holes, anchor)?;
+                let faces = resolve_anchor_faces(mesh, holes, anchor)?;
                 if !faces.is_empty() {
                     struct_loads.push(StructuralLoad::TotalFaceForce {
                         face_indices: faces,
                         total_force: *force,
                     });
                 } else {
-                    let nodes = resolve_anchor_nodes(&mesh, &holes, anchor)?;
+                    let nodes = resolve_anchor_nodes(mesh, holes, anchor)?;
                     let per = *force * (1.0 / nodes.len().max(1) as f64);
                     for node in nodes {
                         struct_loads.push(StructuralLoad::PointForce { node, force: per });
                     }
                 }
             }
+            DslStatement::BearingLoad { anchor, force } => {
+                let faces = resolve_anchor_faces(mesh, holes, anchor)?;
+                struct_loads.push(StructuralLoad::BearingLoad {
+                    face_indices: faces,
+                    total_force: *force,
+                });
+            }
+            DslStatement::BoltPreload { anchor, preload_n } => {
+                let faces = resolve_anchor_faces(mesh, holes, anchor)?;
+                struct_loads.push(StructuralLoad::BoltPreload {
+                    face_indices: faces,
+                    preload_n: *preload_n,
+                });
+            }
             DslStatement::PressureLoad {
                 anchor,
                 pressure_pa,
             } => {
-                let faces = resolve_anchor_faces(&mesh, &holes, anchor)?;
+                let faces = resolve_anchor_faces(mesh, holes, anchor)?;
                 struct_loads.push(StructuralLoad::SurfacePressure {
                     face_indices: faces,
                     pressure: *pressure_pa,
@@ -490,21 +707,21 @@ pub fn execute_spec(spec: SimulationSpec, base_dir: Option<&Path>) -> Result<Exe
                 struct_loads.push(StructuralLoad::Gravity(*g));
             }
             DslStatement::FixedTemp { anchor, temp_c } => {
-                let nodes = resolve_anchor_nodes(&mesh, &holes, anchor)?;
+                let nodes = resolve_anchor_nodes(mesh, holes, anchor)?;
                 thermal_bcs.push(ThermalBC::FixedTemp {
                     nodes,
                     temp_c: *temp_c,
                 });
             }
             DslStatement::HeatPower { anchor, power_w } => {
-                let faces = resolve_anchor_faces(&mesh, &holes, anchor)?;
+                let faces = resolve_anchor_faces(mesh, holes, anchor)?;
                 thermal_bcs.push(ThermalBC::TotalPower {
                     face_indices: faces,
                     power_w: *power_w,
                 });
             }
             DslStatement::HeatFlux { anchor, flux_w_m2 } => {
-                let faces = resolve_anchor_faces(&mesh, &holes, anchor)?;
+                let faces = resolve_anchor_faces(mesh, holes, anchor)?;
                 thermal_bcs.push(ThermalBC::HeatFlux {
                     face_indices: faces,
                     flux_w_m2: *flux_w_m2,
@@ -515,7 +732,7 @@ pub fn execute_spec(spec: SimulationSpec, base_dir: Option<&Path>) -> Result<Exe
                 h_w_m2k,
                 ambient_c,
             } => {
-                let faces = resolve_anchor_faces(&mesh, &holes, anchor)?;
+                let faces = resolve_anchor_faces(mesh, holes, anchor)?;
                 thermal_bcs.push(ThermalBC::Convection {
                     face_indices: faces,
                     h_w_m2k: *h_w_m2k,
@@ -523,7 +740,7 @@ pub fn execute_spec(spec: SimulationSpec, base_dir: Option<&Path>) -> Result<Exe
                 });
             }
             DslStatement::PointMass { anchor, mass_kg } => {
-                let nodes = resolve_anchor_nodes(&mesh, &holes, anchor)?;
+                let nodes = resolve_anchor_nodes(mesh, holes, anchor)?;
                 let per = *mass_kg / nodes.len().max(1) as f64;
                 for node in nodes {
                     point_masses.push(PointMass { node, mass_kg: per });
@@ -538,7 +755,17 @@ pub fn execute_spec(spec: SimulationSpec, base_dir: Option<&Path>) -> Result<Exe
             prob.constraints = constraints;
             prob.compression_supports = compression_supports;
             prob.loads = struct_loads;
-            SimulationOutcome::Static(solve_static(&mesh, &prob)?)
+            SimulationOutcome::Static(solve_static(mesh, &prob)?)
+        }
+        SolveSpec::NonlinearStatic { steps, .. } => {
+            let cfg = NonlinearStaticConfig {
+                num_steps: (*steps).max(1),
+                ..Default::default()
+            };
+            let mut prob = NonlinearStaticProblem::new(material.clone(), cfg);
+            prob.constraints = constraints;
+            prob.loads = struct_loads;
+            SimulationOutcome::NonlinearStatic(Box::new(solve_nonlinear_static(mesh, &prob)?))
         }
         SolveSpec::Plastic {
             steps, hardening, ..
@@ -553,12 +780,12 @@ pub fn execute_spec(spec: SimulationSpec, base_dir: Option<&Path>) -> Result<Exe
             let mut prob = PlasticProblem::new(material.clone(), cfg);
             prob.constraints = constraints;
             prob.loads = struct_loads;
-            SimulationOutcome::Plastic(Box::new(solve_plastic(&mesh, &prob)?))
+            SimulationOutcome::Plastic(Box::new(solve_plastic(mesh, &prob)?))
         }
         SolveSpec::Thermal => {
             let mut prob = ThermalProblem::new(material.clone());
             prob.bcs = thermal_bcs;
-            SimulationOutcome::Thermal(solve_thermal_steady(&mesh, &prob)?)
+            SimulationOutcome::Thermal(solve_thermal_steady(mesh, &prob)?)
         }
         SolveSpec::ThermoElastic { ref_temp_c, .. } => {
             let mut th_prob = ThermalProblem::new(material.clone());
@@ -566,14 +793,14 @@ pub fn execute_spec(spec: SimulationSpec, base_dir: Option<&Path>) -> Result<Exe
             let mut st_prob = StaticProblem::new(material.clone());
             st_prob.constraints = constraints;
             st_prob.loads = struct_loads;
-            let (th, st) = solve_thermo_elastic(&mesh, &th_prob, st_prob, *ref_temp_c)?;
+            let (th, st) = solve_thermo_elastic(mesh, &th_prob, st_prob, *ref_temp_c)?;
             SimulationOutcome::ThermoElastic(th, st)
         }
         SolveSpec::Modal { num_modes, .. } => {
             let mut prob = ModalProblem::new(material.clone(), *num_modes);
             prob.constraints = constraints;
             prob.point_masses = point_masses;
-            SimulationOutcome::Modal(solve_modal(&mesh, &prob)?)
+            SimulationOutcome::Modal(solve_modal(mesh, &prob)?)
         }
         SolveSpec::TopOpt {
             volume_fraction,
@@ -585,22 +812,15 @@ pub fn execute_spec(spec: SimulationSpec, base_dir: Option<&Path>) -> Result<Exe
                 ..Default::default()
             };
             SimulationOutcome::TopOpt(Box::new(run_topology_optimization(
-                &mesh,
-                &material,
+                mesh,
+                material,
                 &constraints,
                 &struct_loads,
                 &cfg,
             )?))
         }
     };
-
-    Ok(ExecutedSimulation {
-        spec,
-        material,
-        mesh,
-        holes,
-        outcome,
-    })
+    Ok(outcome)
 }
 
 /// Resolve a semantic face/hole anchor (e.g. "left", "top_hole", "fins", "motor_bore") into surface face indices.
@@ -913,6 +1133,31 @@ fn parse_mesh_expr(val: &str, line_no: usize) -> Result<(ElementKind, f64, bool)
     Ok((kind, size, snap))
 }
 
+fn parse_adaptive_args(val: &str, line_no: usize) -> Result<AdaptiveConfig> {
+    let args_str = if let Some((_, inner)) = split_call(val) {
+        inner
+    } else {
+        val
+    };
+    let map = parse_named_args(args_str, line_no)?;
+    let target_error_pct = map
+        .get("target_error")
+        .or_else(|| map.get("target"))
+        .map(|s| parse_value_with_unit(s, line_no))
+        .transpose()?
+        .unwrap_or(5.0);
+    let max_iters = map
+        .get("max_iters")
+        .or_else(|| map.get("iters"))
+        .map(|s| parse_value_with_unit(s, line_no))
+        .transpose()?
+        .unwrap_or(2.0) as usize;
+    Ok(AdaptiveConfig {
+        target_error_pct: target_error_pct.max(0.1),
+        max_iters: max_iters.clamp(1, 6),
+    })
+}
+
 fn parse_solve_expr(val: &str, line_no: usize) -> Result<SolveSpec> {
     if let Some((fname, args)) = split_call(val) {
         let map = if args.trim().is_empty() {
@@ -929,6 +1174,23 @@ fn parse_solve_expr(val: &str, line_no: usize) -> Result<SolveSpec> {
                     .transpose()?
                     .unwrap_or(2.0);
                 Ok(SolveSpec::Static { target_fos: fos })
+            }
+            "nonlinear_static" | "nl_static" | "large_deformation" | "tl_static" => {
+                let steps = map
+                    .get("steps")
+                    .map(|s| parse_value_with_unit(s, line_no))
+                    .transpose()?
+                    .unwrap_or(10.0) as usize;
+                let fos = map
+                    .get("safety_factor")
+                    .or_else(|| map.get("fos"))
+                    .map(|s| parse_value_with_unit(s, line_no))
+                    .transpose()?
+                    .unwrap_or(2.0);
+                Ok(SolveSpec::NonlinearStatic {
+                    steps: steps.max(1),
+                    target_fos: fos,
+                })
             }
             "plastic" | "elastoplastic" | "elasto_plastic" | "j2" => {
                 let steps = map
@@ -1015,6 +1277,12 @@ fn parse_solve_expr(val: &str, line_no: usize) -> Result<SolveSpec> {
     } else {
         match val.to_ascii_lowercase().as_str() {
             "static" => Ok(SolveSpec::Static { target_fos: 2.0 }),
+            "nonlinear_static" | "nl_static" | "large_deformation" => {
+                Ok(SolveSpec::NonlinearStatic {
+                    steps: 10,
+                    target_fos: 2.0,
+                })
+            }
             "plastic" | "elastoplastic" | "j2" => Ok(SolveSpec::Plastic {
                 steps: 10,
                 hardening: 0.05,
@@ -1083,7 +1351,7 @@ pub fn parse_value_with_unit(raw: &str, line_no: usize) -> Result<f64> {
     let unit = s[num_end..].trim();
     let mult = match unit {
         "" | "m" | "N" | "Pa" | "W" | "C" | "degC" | "K" | "kg" | "Hz" | "W/m2" | "W/m2K"
-        | "deg" => 1.0,
+        | "deg" | "%" => 1.0,
         "mm" | "mN" | "g" => 1e-3,
         "cm" => 1e-2,
         "kN" | "kPa" | "kW" => 1e3,

@@ -505,7 +505,7 @@ fn accumulate_general_b(
 }
 
 /// Prebuild 3-DOF nodal CSR sparsity structure for reuse across Newton-Raphson iterations.
-fn build_nodal_csr_pattern(mesh: &VolumeMesh) -> (Vec<Vec<usize>>, Vec<usize>, Vec<usize>) {
+pub(crate) fn build_nodal_csr_pattern(mesh: &VolumeMesh) -> (Vec<Vec<usize>>, Vec<usize>, Vec<usize>) {
     let n_nodes = mesh.num_nodes();
     let n_dof = 3 * n_nodes;
     let mut node_nbrs: Vec<Vec<usize>> = vec![Vec::new(); n_nodes];

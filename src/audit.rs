@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use crate::dsl::{ExecutedSimulation, SimulationOutcome, SolveSpec};
+use crate::dsl::{AdaptiveStep, ExecutedSimulation, SimulationOutcome, SolveSpec};
 use crate::json::JsonValue;
 use crate::material::{Material, builtin_materials};
 use crate::math::Vec3;
@@ -68,6 +68,8 @@ pub struct EngineeringAudit {
     pub max_tsai_wu_index: Option<f64>,
     pub max_eq_plastic_strain: Option<f64>,
     pub plastic_zone_pct: Option<f64>,
+    pub max_green_strain: Option<f64>,
+    pub adaptive_history: Vec<AdaptiveStep>,
     pub max_temp_c: Option<f64>,
     pub thermal_margin_c: Option<f64>,
     pub first_natural_freq_hz: Option<f64>,
@@ -117,6 +119,29 @@ impl EngineeringAudit {
         }
         if let Some(v) = self.plastic_zone_pct {
             m.insert("plastic_zone_pct".into(), JsonValue::Number(r2(v)));
+        }
+        if let Some(v) = self.max_green_strain {
+            m.insert("max_green_strain".into(), JsonValue::Number(r4(v)));
+        }
+        if !self.adaptive_history.is_empty() {
+            let arr: Vec<JsonValue> = self
+                .adaptive_history
+                .iter()
+                .map(|s| {
+                    let mut sm = BTreeMap::new();
+                    sm.insert("iteration".into(), JsonValue::Number(s.iteration as f64));
+                    sm.insert("cell_size_mm".into(), JsonValue::Number(r2(s.cell_size_mm)));
+                    sm.insert("elements".into(), JsonValue::Number(s.elements as f64));
+                    sm.insert("dofs".into(), JsonValue::Number(s.dofs as f64));
+                    sm.insert(
+                        "max_von_mises_mpa".into(),
+                        JsonValue::Number(r2(s.max_von_mises_mpa)),
+                    );
+                    sm.insert("zz_error_pct".into(), JsonValue::Number(r2(s.zz_error_pct)));
+                    JsonValue::Object(sm)
+                })
+                .collect();
+            m.insert("adaptive_history".into(), JsonValue::Array(arr));
         }
         if let Some(v) = self.max_temp_c {
             m.insert("max_temp_c".into(), JsonValue::Number(r4(v)));
@@ -191,13 +216,29 @@ impl EngineeringAudit {
 
 /// Run comprehensive engineering audit on an executed DSL simulation.
 pub fn audit_executed_simulation(exec: &ExecutedSimulation) -> EngineeringAudit {
-    match &exec.outcome {
+    let mut audit = match &exec.outcome {
         SimulationOutcome::Static(res) => {
             let target = match exec.spec.solve {
                 SolveSpec::Static { target_fos } => target_fos,
                 _ => 2.0,
             };
             audit_static(&exec.spec.name, &exec.mesh, &exec.material, res, target)
+        }
+        SimulationOutcome::NonlinearStatic(nl) => {
+            let target = match exec.spec.solve {
+                SolveSpec::NonlinearStatic { target_fos, .. } => target_fos,
+                _ => 2.0,
+            };
+            let mut a = audit_static(
+                &exec.spec.name,
+                &exec.mesh,
+                &exec.material,
+                &nl.static_result,
+                target,
+            );
+            a.analysis = "total_lagrangian_nonlinear_static".into();
+            a.max_green_strain = Some(nl.max_green_strain);
+            a
         }
         SimulationOutcome::Plastic(pl) => {
             let target = match exec.spec.solve {
@@ -230,7 +271,9 @@ pub fn audit_executed_simulation(exec: &ExecutedSimulation) -> EngineeringAudit 
             &top.optimized_static,
             2.0,
         ),
-    }
+    };
+    audit.adaptive_history = exec.adaptive_history.clone();
+    audit
 }
 
 /// Deterministic AI structural engineering audit with quantitative thickness/fillet/material-swap advice!
@@ -477,6 +520,8 @@ pub fn audit_static(
         max_tsai_wu_index: res.max_tsai_wu_index,
         max_eq_plastic_strain: None,
         plastic_zone_pct: None,
+        max_green_strain: None,
+        adaptive_history: Vec::new(),
         max_temp_c: None,
         thermal_margin_c: None,
         first_natural_freq_hz: None,
@@ -637,6 +682,8 @@ pub fn audit_thermal(
         max_tsai_wu_index: coupled_static.and_then(|s| s.max_tsai_wu_index),
         max_eq_plastic_strain: None,
         plastic_zone_pct: None,
+        max_green_strain: None,
+        adaptive_history: Vec::new(),
         max_temp_c: Some(th.max_temp_c),
         thermal_margin_c: Some(margin_c),
         first_natural_freq_hz: None,
@@ -733,6 +780,8 @@ pub fn audit_modal(
         max_tsai_wu_index: None,
         max_eq_plastic_strain: None,
         plastic_zone_pct: None,
+        max_green_strain: None,
+        adaptive_history: Vec::new(),
         max_temp_c: None,
         thermal_margin_c: None,
         first_natural_freq_hz: Some(f1),

@@ -8,9 +8,10 @@ use voigt::dsl::{SimulationOutcome, SolveSpec, execute_spec, parse_dsl};
 use voigt::element::audit_mesh_quality;
 use voigt::error::Result;
 use voigt::export::{
-    modal_result_to_json, plastic_result_to_json, static_result_to_json, thermal_result_to_json,
-    topopt_result_to_json, vtu_fields_from_modal, vtu_fields_from_plastic, vtu_fields_from_static,
-    vtu_fields_from_thermal, write_vtu,
+    attach_adaptive_history_json, modal_result_to_json, nonlinear_static_result_to_json,
+    plastic_result_to_json, static_result_to_json, thermal_result_to_json, topopt_result_to_json,
+    vtu_fields_from_modal, vtu_fields_from_plastic, vtu_fields_from_static,
+    vtu_fields_from_thermal, write_html_for_executed, write_vtu,
 };
 use voigt::geometry::{TriMesh, builtin_part};
 use voigt::material::{builtin_materials, lookup_material};
@@ -110,6 +111,7 @@ fn run_cli() -> Result<()> {
             let out_vtu = flag_value(&args, "--out-vtu");
             let out_json = flag_value(&args, "--out-json");
             let out_stl = flag_value(&args, "--out-stl");
+            let out_html = flag_value(&args, "--out-html");
             let az = flag_value(&args, "--az")
                 .and_then(|s| s.parse::<f64>().ok())
                 .unwrap_or(36.0);
@@ -137,7 +139,21 @@ fn run_cli() -> Result<()> {
                 exec.spec.name, exec.material.id, q.num_elements, q.num_nodes, q.min_scaled_jacobian
             );
 
-            let report_json = match &exec.outcome {
+            if !exec.adaptive_history.is_empty() {
+                for step in &exec.adaptive_history {
+                    println!(
+                        "  [AMR iter {}] h={:.2} mm | elems={} dofs={} | max_VM={:.2} MPa | ZZ_err={:.2}%",
+                        step.iteration,
+                        step.cell_size_mm,
+                        step.elements,
+                        step.dofs,
+                        step.max_von_mises_mpa,
+                        step.zz_error_pct
+                    );
+                }
+            }
+
+            let mut report_json = match &exec.outcome {
                 SimulationOutcome::Static(r) => {
                     println!(
                         "  [Static] max_VM={:.2} MPa | FoS={:.2}x | max_disp={:.3} mm | ZZ_err={:.2}% | solver={} ({} iters, {:.1} ms)",
@@ -179,6 +195,36 @@ fn run_cli() -> Result<()> {
                         write_vtu(Path::new(p), &exec.mesh, &vtu_fields_from_static(r))?;
                     }
                     static_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, r)
+                }
+                SimulationOutcome::NonlinearStatic(nl) => {
+                    let r = &nl.static_result;
+                    println!(
+                        "  [Total-Lagrangian NL] max_VM={:.2} MPa | max_disp={:.3} mm | max_E={:.2}% | min_detF={:.4} | ZZ_err={:.2}% | steps={} nr={} ({:.1} ms)",
+                        r.max_von_mises * 1e-6,
+                        r.max_displacement * 1e3,
+                        nl.max_green_strain * 100.0,
+                        nl.min_det_f,
+                        r.zz_error_pct,
+                        nl.load_steps.len(),
+                        nl.total_nr_iterations,
+                        nl.total_time_ms
+                    );
+                    if let Some(ref p) = out_png {
+                        render_static_report_png(
+                            Path::new(p),
+                            &format!("{} (NONLINEAR)", exec.spec.name.to_uppercase()),
+                            &exec.mesh,
+                            &exec.material,
+                            r,
+                            view,
+                            cm,
+                            Some(1.0),
+                        )?;
+                    }
+                    if let Some(ref p) = out_vtu {
+                        write_vtu(Path::new(p), &exec.mesh, &vtu_fields_from_static(r))?;
+                    }
+                    nonlinear_static_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, nl)
                 }
                 SimulationOutcome::Plastic(pl) => {
                     let r = &pl.static_result;
@@ -308,6 +354,10 @@ fn run_cli() -> Result<()> {
                 }
             };
 
+            attach_adaptive_history_json(&mut report_json, &exec.adaptive_history);
+            if let Some(ref p) = out_html {
+                write_html_for_executed(Path::new(p), &exec)?;
+            }
             if let Some(ref p) = out_stl {
                 let tri = match &exec.outcome {
                     SimulationOutcome::TopOpt(tp) => volume_mesh_to_trimesh(&tp.optimized_mesh, None),
@@ -379,6 +429,16 @@ fn run_cli() -> Result<()> {
                 if let Some(f1) = audit.first_natural_freq_hz {
                     println!("Fundamental Frequency f1: {:.2} Hz", f1);
                 }
+                for step in &audit.adaptive_history {
+                    println!(
+                        "  [AMR iter {}] h={:.2} mm | elems={} | max_VM={:.2} MPa | ZZ_err={:.2}%",
+                        step.iteration,
+                        step.cell_size_mm,
+                        step.elements,
+                        step.max_von_mises_mpa,
+                        step.zz_error_pct
+                    );
+                }
                 for h in &audit.hotspots {
                     println!(
                         "  Hotspot #{}: {:.2} {} at ({:.1}, {:.1}, {:.1}) mm",
@@ -404,7 +464,7 @@ fn run_cli() -> Result<()> {
             println!("Voigt {} — Pure-Rust AI-Native Headless 3D FEA Engine", voigt::VERSION);
             println!("Usage: voigt <command> [options]\n");
             println!("Commands:");
-            println!("  run <file.vgt>      Run DSL simulation (--out-png, --out-vtu, --out-json, --out-stl)");
+            println!("  run <file.vgt>      Run DSL simulation (--out-png, --out-html, --out-vtu, --out-json, --out-stl)");
             println!("  eval <file.vgt>     Run deterministic AI structural audit & redesign advisor (--json)");
             println!("  inspect <target>    Inspect STL/OBJ/bary file or built-in parametric part");
             println!("  bench [10k|50k|200k|all]  Run 10k/50k/200k DOF scaling & analytical accuracy benchmarks");

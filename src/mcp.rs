@@ -7,9 +7,10 @@ use crate::dsl::{SimulationOutcome, SolveSpec, execute_spec, parse_dsl};
 use crate::element::audit_mesh_quality;
 use crate::error::{Result, VoigtError};
 use crate::export::{
-    modal_result_to_json, plastic_result_to_json, static_result_to_json, thermal_result_to_json,
-    topopt_result_to_json, vtu_fields_from_modal, vtu_fields_from_plastic, vtu_fields_from_static,
-    vtu_fields_from_thermal, write_vtu,
+    attach_adaptive_history_json, modal_result_to_json, nonlinear_static_result_to_json,
+    plastic_result_to_json, static_result_to_json, thermal_result_to_json, topopt_result_to_json,
+    vtu_fields_from_modal, vtu_fields_from_plastic, vtu_fields_from_static,
+    vtu_fields_from_thermal, write_html_for_executed, write_vtu,
 };
 use crate::geometry::{TriMesh, builtin_part};
 use crate::json::{JsonValue, parse_json};
@@ -134,10 +135,11 @@ fn mcp_tools_list() -> JsonValue {
         ),
         tool_schema(
             "voigt_solve",
-            "Run 3D linear/orthotropic static (with Tsai-Wu, compression-only contact & ZZ error), J2 elasto-plastic, steady thermal, thermo-elastic, modal eigenvalue, or SIMP topology optimization from a compact Voigt DSL script; optionally export VTU/JSON/STL.",
+            "Run 3D linear/orthotropic static (Tsai-Wu, bearing/bolt-preload, compression contact, ZZ AMR), Total Lagrangian large-deformation nonlinear static, J2 elasto-plastic, thermal, thermo-elastic, modal, or SIMP topopt from a compact Voigt DSL script; export VTU/HTML5/JSON/STL.",
             &[
                 ("dsl", "string", "Compact Voigt .vgt simulation DSL script"),
                 ("out_vtu", "string", "Optional path to export ParaView .vtu file"),
+                ("out_html", "string", "Optional path to export interactive zero-CDN single-file HTML5 3D viewer"),
                 ("out_stl", "string", "Optional path to export optimized/deformed .stl file"),
             ],
             &["dsl"],
@@ -394,6 +396,13 @@ fn tool_solve(args: &JsonValue) -> Result<JsonValue> {
             SimulationOutcome::Static(r) => {
                 write_vtu(Path::new(vtu_path), &exec.mesh, &vtu_fields_from_static(r))?;
             }
+            SimulationOutcome::NonlinearStatic(nl) => {
+                write_vtu(
+                    Path::new(vtu_path),
+                    &exec.mesh,
+                    &vtu_fields_from_static(&nl.static_result),
+                )?;
+            }
             SimulationOutcome::Plastic(pl) => {
                 write_vtu(Path::new(vtu_path), &exec.mesh, &vtu_fields_from_plastic(pl))?;
             }
@@ -424,6 +433,10 @@ fn tool_solve(args: &JsonValue) -> Result<JsonValue> {
         }
     }
 
+    if let Some(html_path) = args.get("out_html").and_then(|v| v.as_str()) {
+        write_html_for_executed(Path::new(html_path), &exec)?;
+    }
+
     if let Some(stl_path) = args.get("out_stl").and_then(|v| v.as_str()) {
         let tri = match &exec.outcome {
             SimulationOutcome::TopOpt(tp) => volume_mesh_to_trimesh(&tp.optimized_mesh, None),
@@ -432,9 +445,12 @@ fn tool_solve(args: &JsonValue) -> Result<JsonValue> {
         tri.write_binary_stl(Path::new(stl_path))?;
     }
 
-    let report = match &exec.outcome {
+    let mut report = match &exec.outcome {
         SimulationOutcome::Static(r) => {
             static_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, r)
+        }
+        SimulationOutcome::NonlinearStatic(nl) => {
+            nonlinear_static_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, nl)
         }
         SimulationOutcome::Plastic(pl) => {
             plastic_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, pl)
@@ -452,6 +468,7 @@ fn tool_solve(args: &JsonValue) -> Result<JsonValue> {
             topopt_result_to_json(&exec.spec.name, &exec.material, tp)
         }
     };
+    attach_adaptive_history_json(&mut report, &exec.adaptive_history);
     Ok(report)
 }
 
@@ -493,6 +510,18 @@ fn tool_render(args: &JsonValue) -> Result<JsonValue> {
                 view,
                 cm,
                 None,
+            )?;
+        }
+        SimulationOutcome::NonlinearStatic(nl) => {
+            render_static_report_png(
+                path,
+                &format!("{} (NONLINEAR)", exec.spec.name.to_uppercase()),
+                &exec.mesh,
+                &exec.material,
+                &nl.static_result,
+                view,
+                cm,
+                Some(1.0),
             )?;
         }
         SimulationOutcome::Plastic(pl) => {

@@ -20,8 +20,9 @@ jobs:
     name: ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -33,6 +34,7 @@ jobs:
       - name: Test
         run: cargo test
       - name: Build release-lite binary
+        shell: bash
         run: |
           cargo build --profile release-lite
-          ls -lh target/release-lite/voigt
+          ls -lh target/release-lite/voigt*
