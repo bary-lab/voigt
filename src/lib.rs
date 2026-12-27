@@ -14,6 +14,7 @@ pub mod mesh;
 pub mod mesher;
 pub mod modal;
 pub mod parallel;
+pub mod plastic;
 pub mod render;
 pub mod report_gfx;
 pub mod sparse;

@@ -236,6 +236,18 @@ impl CsrMatrix {
         }
     }
 
+    /// Add `delta` to an existing CSR entry `(r, c)`. Returns true if found.
+    pub fn add_in_place(&mut self, r: usize, c: usize, delta: f64) -> bool {
+        let start = self.row_ptr[r];
+        let end = self.row_ptr[r + 1];
+        if let Ok(off) = self.col_idx[start..end].binary_search(&c) {
+            self.values[start + off] += delta;
+            true
+        } else {
+            false
+        }
+    }
+
     /// Apply symmetric Dirichlet boundary conditions: x[dof] = val.
     /// Preserves matrix symmetry and keeps diagonal scaling well-conditioned.
     pub fn apply_dirichlet(&mut self, rhs: &mut [f64], fixed: &[(usize, f64)]) {

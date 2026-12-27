@@ -2,7 +2,8 @@ use std::time::Instant;
 
 use crate::amg::AmgPreconditioner;
 use crate::element::{
-    element_stress_recovery, element_structural_stiffness, element_thermal_load,
+    compute_zz_error_estimator, element_stress_recovery, element_structural_stiffness,
+    element_thermal_load,
 };
 use crate::error::{Result, VoigtError};
 use crate::material::Material;
@@ -96,11 +97,31 @@ pub enum LinearSolverChoice {
     PcgAmg,
 }
 
+/// Nonlinear unilateral compression-only support on a boundary surface (nodes in compression
+/// carry load against a rigid foundation; nodes pulling into tension detach freely).
+#[derive(Debug, Clone)]
+pub struct CompressionSupport {
+    pub face_indices: Vec<usize>,
+    /// Dimensionless penalty stiffness multiplier relative to local structural diagonal (default 1e4).
+    pub penalty_factor: f64,
+}
+
+impl CompressionSupport {
+    pub fn new(face_indices: Vec<usize>) -> Self {
+        Self {
+            face_indices,
+            penalty_factor: 1.0e4,
+        }
+    }
+}
+
 /// Complete specification for a 3D linear static structural simulation.
 #[derive(Debug, Clone)]
 pub struct StaticProblem {
     pub material: Material,
     pub constraints: Vec<NodeConstraint>,
+    /// Optional nonlinear compression-only unilateral supports (active-set penalty contact).
+    pub compression_supports: Vec<CompressionSupport>,
     pub loads: Vec<StructuralLoad>,
     /// Enable Wilson-Taylor-Beresford C3D8I incompatible modes for HEX8 elements (default: true).
     pub incompatible_modes: bool,
@@ -118,6 +139,7 @@ impl StaticProblem {
         Self {
             material,
             constraints: Vec::new(),
+            compression_supports: Vec::new(),
             loads: Vec::new(),
             incompatible_modes: true,
             solver: LinearSolverChoice::Auto,
@@ -153,6 +175,22 @@ pub struct StaticResult {
     pub min_principal_stress: f64,
     pub min_safety_factor: f64,
     pub yield_ratio: f64,
+    /// Optional 3D Tsai-Wu composite failure index per node (present for orthotropic composites).
+    pub nodal_tsai_wu: Option<Vec<f64>>,
+    /// Peak 3D Tsai-Wu failure index (>= 1.0 indicates failure).
+    pub max_tsai_wu_index: Option<f64>,
+    /// Minimum Tsai-Wu Strength Ratio (composite Factor of Safety).
+    pub min_tsai_wu_fos: Option<f64>,
+    /// Zienkiewicz-Zhu (ZZ) global relative stress energy-norm discretization error eta [%].
+    pub zz_error_pct: f64,
+    /// Per-element ZZ local relative discretization error indicator [%].
+    pub element_zz_error_pct: Vec<f64>,
+    /// Active compression-only contact node count (0 if no unilateral supports).
+    pub contact_active_nodes: usize,
+    /// Detached (tension-released) compression-only contact node count.
+    pub contact_detached_nodes: usize,
+    /// Active-set nonlinear contact iterations (0 if purely linear).
+    pub contact_iterations: usize,
     pub compliance: f64,
     pub total_volume: f64,
     pub total_mass_kg: f64,
@@ -453,7 +491,172 @@ fn distribute_single_face_traction(
     }
 }
 
-/// Solve a 3D linear static structural problem end-to-end.
+/// Solve a symmetric positive-definite linear system `K * u = rhs` using the selected Voigt backend.
+pub(crate) fn solve_linear_system(
+    k: &CsrMatrix,
+    rhs: &[f64],
+    u: &mut Vec<f64>,
+    solver: LinearSolverChoice,
+    pcg_tol: f64,
+    pcg_max_iters: usize,
+) -> Result<(usize, f64, String)> {
+    let n_dof = k.nrows;
+    let chosen = match solver {
+        LinearSolverChoice::Auto => {
+            if n_dof <= 1800 {
+                LinearSolverChoice::DirectLdlt
+            } else if n_dof <= 8000 {
+                LinearSolverChoice::PcgIc0
+            } else {
+                LinearSolverChoice::PcgAmg
+            }
+        }
+        other => other,
+    };
+
+    let result = match chosen {
+        LinearSolverChoice::DirectLdlt => {
+            let factor = SkylineLdlt::factorize(k)?;
+            *u = factor.solve(rhs);
+            let res_vec = k.mul_vec(u);
+            let mut r_sq = 0.0;
+            let mut b_sq = 0.0;
+            for i in 0..n_dof {
+                let diff = rhs[i] - res_vec[i];
+                r_sq += diff * diff;
+                b_sq += rhs[i] * rhs[i];
+            }
+            let rel = if b_sq > 1e-30 {
+                (r_sq / b_sq).sqrt()
+            } else {
+                0.0
+            };
+            (1, rel, "Direct RCM Skyline LDLT".to_string())
+        }
+        LinearSolverChoice::PcgIc0 => {
+            let cfg = PcgConfig {
+                tol: pcg_tol,
+                max_iters: pcg_max_iters,
+            };
+            if let Some(ic0) = Ic0Preconditioner::build(k) {
+                let stats = pcg_solve(k, rhs, u, &ic0, cfg)?;
+                (
+                    stats.iterations,
+                    stats.relative_residual,
+                    "PCG + IC(0)".to_string(),
+                )
+            } else {
+                let bj = BlockJacobi3Preconditioner::build(k);
+                let stats = pcg_solve(k, rhs, u, &bj, cfg)?;
+                (
+                    stats.iterations,
+                    stats.relative_residual,
+                    "PCG + Block-Jacobi(3x3) fallback".to_string(),
+                )
+            }
+        }
+        LinearSolverChoice::PcgBlockJacobi => {
+            let cfg = PcgConfig {
+                tol: pcg_tol,
+                max_iters: pcg_max_iters,
+            };
+            let bj = BlockJacobi3Preconditioner::build(k);
+            let stats = pcg_solve(k, rhs, u, &bj, cfg)?;
+            (
+                stats.iterations,
+                stats.relative_residual,
+                "PCG + Block-Jacobi(3x3)".to_string(),
+            )
+        }
+        LinearSolverChoice::PcgAmg => {
+            let cfg = PcgConfig {
+                tol: pcg_tol,
+                max_iters: pcg_max_iters,
+            };
+            let amg = AmgPreconditioner::build(k, 3);
+            let n_lvls = amg.num_levels();
+            let stats = pcg_solve(k, rhs, u, &amg, cfg)?;
+            (
+                stats.iterations,
+                stats.relative_residual,
+                format!("PCG + AMG({n_lvls}-level Block-GS)"),
+            )
+        }
+        LinearSolverChoice::Auto => unreachable!(),
+    };
+    Ok(result)
+}
+
+/// Extract unique unilateral contact nodes with area-weighted unit outward normals and penalty stiffness.
+struct ContactNodeSpec {
+    node: usize,
+    normal: Vec3,
+    penalty_k: f64,
+}
+
+fn build_compression_contact_nodes(
+    mesh: &VolumeMesh,
+    supports: &[CompressionSupport],
+    k_orig: &CsrMatrix,
+) -> Result<Vec<ContactNodeSpec>> {
+    let n_nodes = mesh.num_nodes();
+    let mut normal_acc = vec![Vec3::ZERO; n_nodes];
+    let mut pen_factor = vec![0.0_f64; n_nodes];
+    let mut touched = vec![false; n_nodes];
+
+    for sup in supports {
+        let pf = sup.penalty_factor.max(10.0);
+        for &fi in &sup.face_indices {
+            let face = mesh.surface_faces.get(fi).ok_or_else(|| {
+                VoigtError::InvalidInput(format!("CompressionSupport face {fi} out of range"))
+            })?;
+            let w_n = face.normal * face.area.max(1e-18);
+            for &ni in &face.nodes {
+                normal_acc[ni] += w_n;
+                pen_factor[ni] = pen_factor[ni].max(pf);
+                touched[ni] = true;
+            }
+        }
+    }
+
+    let diag = k_orig.diagonal();
+    let mut avg_d = 0.0;
+    let mut cnt_d = 0usize;
+    for (ni, &is_t) in touched.iter().enumerate() {
+        if is_t {
+            for axis in 0..3 {
+                let dv = diag[3 * ni + axis];
+                if dv > 0.0 && dv.is_finite() {
+                    avg_d += dv;
+                    cnt_d += 1;
+                }
+            }
+        }
+    }
+    let ref_diag = if cnt_d > 0 {
+        avg_d / cnt_d as f64
+    } else {
+        1.0e9
+    };
+
+    let mut out = Vec::new();
+    for (ni, &is_t) in touched.iter().enumerate() {
+        if is_t {
+            let n_dir = normal_acc[ni].normalized();
+            if n_dir.norm() > 0.5 {
+                out.push(ContactNodeSpec {
+                    node: ni,
+                    normal: n_dir,
+                    penalty_k: ref_diag * pen_factor[ni],
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Solve a 3D static structural problem (linear elastic, orthotropic composite, or unilateral
+/// compression-only active-set contact) end-to-end with ZZ error estimation & Tsai-Wu failure evaluation.
 pub fn solve_static(mesh: &VolumeMesh, problem: &StaticProblem) -> Result<StaticResult> {
     problem.material.validate()?;
     let n_nodes = mesh.num_nodes();
@@ -497,112 +700,119 @@ pub fn solve_static(mesh: &VolumeMesh, problem: &StaticProblem) -> Result<Static
         }
     }
 
-    // Singularity & rigid-body constraint check BEFORE solving!
-    k_orig.check_constraint_sufficiency(3, &fixed_dofs)?;
+    let contact_nodes = if problem.compression_supports.is_empty() {
+        Vec::new()
+    } else {
+        build_compression_contact_nodes(mesh, &problem.compression_supports, &k_orig)?
+    };
 
-    let mut k = k_orig.clone();
-    let mut rhs = f_orig.clone();
-    k.apply_dirichlet(&mut rhs, &fixed_pairs);
+    // Singularity & rigid-body constraint check BEFORE solving (including active contact normal DOFs)
+    let mut check_dofs = fixed_dofs.clone();
+    for cn in &contact_nodes {
+        let n_arr = cn.normal.to_array();
+        for (axis, &nc) in n_arr.iter().enumerate() {
+            if nc.abs() > 0.25 {
+                check_dofs.push(3 * cn.node + axis);
+            }
+        }
+    }
+    check_dofs.sort_unstable();
+    check_dofs.dedup();
+    k_orig.check_constraint_sufficiency(3, &check_dofs)?;
+
     let assembly_time_ms = t_asm.elapsed().as_secs_f64() * 1e3;
 
-    // Solve linear system K * u = rhs
+    // Solve linear system (or iterative active-set unilateral compression-only contact)
     let t_solve = Instant::now();
     let mut u = problem
         .initial_guess
         .clone()
         .filter(|g| g.len() == n_dof)
         .unwrap_or_else(|| vec![0.0; n_dof]);
-    // Ensure initial guess satisfies Dirichlet values
     for &(dof, val) in &fixed_pairs {
         u[dof] = val;
     }
 
-    let chosen = match problem.solver {
-        LinearSolverChoice::Auto => {
-            if n_dof <= 1800 {
-                LinearSolverChoice::DirectLdlt
-            } else if n_dof <= 8000 {
-                LinearSolverChoice::PcgIc0
-            } else {
-                LinearSolverChoice::PcgAmg
-            }
-        }
-        other => other,
-    };
+    let mut total_iters = 0usize;
+    let mut relative_residual = 0.0;
+    let mut solver_name = String::new();
+    let mut active_contact = vec![true; contact_nodes.len()];
+    let mut contact_iterations = 0usize;
 
-    let (iterations, relative_residual, solver_name) = match chosen {
-        LinearSolverChoice::DirectLdlt => {
-            let factor = SkylineLdlt::factorize(&k)?;
-            u = factor.solve(&rhs);
-            let res_vec = k.mul_vec(&u);
-            let mut r_sq = 0.0;
-            let mut b_sq = 0.0;
-            for i in 0..n_dof {
-                let diff = rhs[i] - res_vec[i];
-                r_sq += diff * diff;
-                b_sq += rhs[i] * rhs[i];
+    if contact_nodes.is_empty() {
+        let mut k = k_orig.clone();
+        let mut rhs = f_orig.clone();
+        k.apply_dirichlet(&mut rhs, &fixed_pairs);
+        let (iters, rel, name) = solve_linear_system(
+            &k,
+            &rhs,
+            &mut u,
+            problem.solver,
+            problem.pcg_tol,
+            problem.pcg_max_iters,
+        )?;
+        total_iters = iters;
+        relative_residual = rel;
+        solver_name = name;
+    } else {
+        let max_contact_iters = 30usize;
+        for c_iter in 0..max_contact_iters {
+            contact_iterations = c_iter + 1;
+            let mut k = k_orig.clone();
+            let mut rhs = f_orig.clone();
+            for (cn, &is_act) in contact_nodes.iter().zip(active_contact.iter()) {
+                if is_act {
+                    let nv = cn.normal.to_array();
+                    let kp = cn.penalty_k;
+                    for a in 0..3 {
+                        for b in 0..3 {
+                            let val = kp * nv[a] * nv[b];
+                            if val.abs() > 0.0 {
+                                k.add_in_place(3 * cn.node + a, 3 * cn.node + b, val);
+                            }
+                        }
+                    }
+                }
             }
-            let rel = if b_sq > 1e-30 {
-                (r_sq / b_sq).sqrt()
-            } else {
-                0.0
-            };
-            (1, rel, "Direct RCM Skyline LDLT".to_string())
-        }
-        LinearSolverChoice::PcgIc0 => {
-            let cfg = PcgConfig {
-                tol: problem.pcg_tol,
-                max_iters: problem.pcg_max_iters,
-            };
-            if let Some(ic0) = Ic0Preconditioner::build(&k) {
-                let stats = pcg_solve(&k, &rhs, &mut u, &ic0, cfg)?;
-                (
-                    stats.iterations,
-                    stats.relative_residual,
-                    "PCG + IC(0)".to_string(),
-                )
-            } else {
-                let bj = BlockJacobi3Preconditioner::build(&k);
-                let stats = pcg_solve(&k, &rhs, &mut u, &bj, cfg)?;
-                (
-                    stats.iterations,
-                    stats.relative_residual,
-                    "PCG + Block-Jacobi(3x3) fallback".to_string(),
-                )
+            k.apply_dirichlet(&mut rhs, &fixed_pairs);
+            let (iters, rel, name) = solve_linear_system(
+                &k,
+                &rhs,
+                &mut u,
+                problem.solver,
+                problem.pcg_tol,
+                problem.pcg_max_iters,
+            )?;
+            total_iters += iters;
+            relative_residual = rel;
+            solver_name = format!("{name} + Active-Set Contact");
+
+            // Signorini complementarity update:
+            // u_n = u_i . n_outward > 0 => penetrating into rigid base (compression -> ACTIVE)
+            // u_n < 0 => lifting off rigid base (tension -> DETACHED)
+            let u_max = u.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs())).max(1e-12);
+            let tol_n = 1e-13 * u_max;
+            let mut changed = 0usize;
+            for (cn, act) in contact_nodes.iter().zip(active_contact.iter_mut()) {
+                let ui = Vec3::new(u[3 * cn.node], u[3 * cn.node + 1], u[3 * cn.node + 2]);
+                let u_n = ui.dot(cn.normal);
+                let next_act = if *act { u_n >= -tol_n } else { u_n > tol_n };
+                if next_act != *act {
+                    *act = next_act;
+                    changed += 1;
+                }
+            }
+            if changed == 0 {
+                break;
             }
         }
-        LinearSolverChoice::PcgBlockJacobi => {
-            let cfg = PcgConfig {
-                tol: problem.pcg_tol,
-                max_iters: problem.pcg_max_iters,
-            };
-            let bj = BlockJacobi3Preconditioner::build(&k);
-            let stats = pcg_solve(&k, &rhs, &mut u, &bj, cfg)?;
-            (
-                stats.iterations,
-                stats.relative_residual,
-                "PCG + Block-Jacobi(3x3)".to_string(),
-            )
-        }
-        LinearSolverChoice::PcgAmg => {
-            let cfg = PcgConfig {
-                tol: problem.pcg_tol,
-                max_iters: problem.pcg_max_iters,
-            };
-            let amg = AmgPreconditioner::build(&k, 3);
-            let n_lvls = amg.num_levels();
-            let stats = pcg_solve(&k, &rhs, &mut u, &amg, cfg)?;
-            (
-                stats.iterations,
-                stats.relative_residual,
-                format!("PCG + AMG({n_lvls}-level Block-GS)"),
-            )
-        }
-        LinearSolverChoice::Auto => unreachable!(),
-    };
+    }
     let solve_time_ms = t_solve.elapsed().as_secs_f64() * 1e3;
 
-    // Post-process displacements, reactions, compliance, and stresses
+    let contact_active_nodes = active_contact.iter().filter(|&&a| a).count();
+    let contact_detached_nodes = active_contact.len() - contact_active_nodes;
+
+    // Post-process displacements, reactions, compliance, stresses, Tsai-Wu, and ZZ error
     let mut displacements = Vec::with_capacity(n_nodes);
     let mut max_disp = 0.0;
     let mut max_disp_node = 0usize;
@@ -616,7 +826,13 @@ pub fn solve_static(mesh: &VolumeMesh, problem: &StaticProblem) -> Result<Static
         displacements.push(d);
     }
 
-    // Equilibrium & reaction forces R = K_orig * u - F_orig at fixed DOFs
+    // Equilibrium & reaction forces R = K_orig * u - F_orig at fixed DOFs and active contact nodes
+    let mut is_active_contact_node = vec![false; n_nodes];
+    for (cn, &is_act) in contact_nodes.iter().zip(active_contact.iter()) {
+        if is_act {
+            is_active_contact_node[cn.node] = true;
+        }
+    }
     let ku = k_orig.mul_vec(&u);
     let mut applied_sum = Vec3::ZERO;
     let mut reaction_sum = Vec3::ZERO;
@@ -628,7 +844,7 @@ pub fn solve_static(mesh: &VolumeMesh, problem: &StaticProblem) -> Result<Static
         for axis in 0..3 {
             let dof = 3 * i + axis;
             compliance += u[dof] * f_orig[dof];
-            if fixed_map[dof].is_some() {
+            if fixed_map[dof].is_some() || is_active_contact_node[i] {
                 let r = ku[dof] - f_orig[dof];
                 match axis {
                     0 => reaction_sum.x += r,
@@ -682,6 +898,15 @@ pub fn solve_static(mesh: &VolumeMesh, problem: &StaticProblem) -> Result<Static
     let mut max_p1 = f64::NEG_INFINITY;
     let mut min_p3 = f64::INFINITY;
 
+    let has_tw = problem.material.ortho_strength.is_some();
+    let mut nodal_tw_vec = if has_tw {
+        Vec::with_capacity(n_nodes)
+    } else {
+        Vec::new()
+    };
+    let mut max_tw_fi = 0.0_f64;
+    let mut min_tw_sr = 999.0_f64;
+
     for i in 0..n_nodes {
         let inv_w = if nodal_wt[i] > 1e-30 {
             1.0 / nodal_wt[i]
@@ -698,17 +923,49 @@ pub fn solve_static(mesh: &VolumeMesh, problem: &StaticProblem) -> Result<Static
         }
         max_p1 = max_p1.max(p1);
         min_p3 = min_p3.min(p3);
+        if let Some((fi, sr)) = problem.material.tsai_wu_eval(&st) {
+            max_tw_fi = max_tw_fi.max(fi);
+            min_tw_sr = min_tw_sr.min(sr);
+            nodal_tw_vec.push(fi);
+        }
         nodal_stresses.push(st);
         nodal_vm.push(vm);
     }
 
+    let (nodal_tsai_wu, max_tsai_wu_index, min_tsai_wu_fos) = if has_tw {
+        (Some(nodal_tw_vec), Some(max_tw_fi), Some(min_tw_sr))
+    } else {
+        (None, None, None)
+    };
+
+    // Zienkiewicz-Zhu (ZZ) energy-norm discretization error estimator
+    let (zz_error_pct, element_zz_error_pct) = compute_zz_error_estimator(
+        mesh,
+        &problem.material,
+        &d_mat,
+        &u,
+        &nodal_stresses,
+        nodal_dt.as_deref(),
+        problem.incompatible_modes,
+        problem.element_stiffness_scale.as_deref(),
+    )?;
+
     let yield_s = problem.material.yield_strength;
-    let min_safety_factor = if max_vm > 1e-6 {
+    let vm_fos = if max_vm > 1e-6 {
         yield_s / max_vm
     } else {
         999.0
     };
-    let yield_ratio = max_vm / yield_s;
+    let min_safety_factor = if let Some(tw_fos) = min_tsai_wu_fos {
+        tw_fos
+    } else {
+        vm_fos
+    };
+    let yield_ratio = if let Some(tw_fi) = max_tsai_wu_index {
+        tw_fi.sqrt()
+    } else {
+        max_vm / yield_s
+    };
 
     let effective_mass = if let Some(scales) = &problem.element_stiffness_scale {
         let avg_scale = scales.iter().sum::<f64>() / scales.len().max(1) as f64;
@@ -733,6 +990,14 @@ pub fn solve_static(mesh: &VolumeMesh, problem: &StaticProblem) -> Result<Static
         min_principal_stress: min_p3,
         min_safety_factor,
         yield_ratio,
+        nodal_tsai_wu,
+        max_tsai_wu_index,
+        min_tsai_wu_fos,
+        zz_error_pct,
+        element_zz_error_pct,
+        contact_active_nodes,
+        contact_detached_nodes,
+        contact_iterations,
         compliance,
         total_volume,
         total_mass_kg: effective_mass,
@@ -740,7 +1005,7 @@ pub fn solve_static(mesh: &VolumeMesh, problem: &StaticProblem) -> Result<Static
         reaction_force_sum: reaction_sum,
         assembly_time_ms,
         solve_time_ms,
-        iterations,
+        iterations: total_iters,
         relative_residual,
         solver_name,
     })

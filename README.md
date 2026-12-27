@@ -1,8 +1,8 @@
-# Voigt `v3.1.0`
+# Voigt `v3.2.0`
 
 **English** | [简体中文](./README.zh-CN.md) | [Competitor Analysis](./COMPETITOR_ANALYSIS.md) | [Benchmark Report](./BENCHMARK_REPORT.md) | [Iteration Log](./ITERATION_LOG.md)
 
-**A `735 KB` (`0.72 MB`) pure-Rust, zero-dependency, AI-native headless 3D Finite Element Analysis (FEA) engine for linear static structural stress, steady/transient heat transfer, thermo-elastic coupling, modal resonance, linear buckling, and 3D SIMP topology optimization.**
+**A `783 KB` (`0.77 MB`) pure-Rust, zero-unsafe, single-dependency (`flate2`), AI-native headless 3D Finite Element Analysis (FEA) engine for isotropic & 3D orthotropic composite statics (Tsai-Wu), nonlinear J2 elasto-plasticity, compression-only unilateral contact, Zienkiewicz-Zhu (ZZ) mesh error estimation, steady/transient heat transfer, thermo-elastic coupling, modal resonance, linear buckling, and 3D SIMP topology optimization.**
 
 > Replace 30–50 GB Ansys/COMSOL installations and fragile Fortran/LAPACK toolchains for 3D-printed parts, aerospace CNC mechanical brackets, skived heatsinks, drones, and robotics with a single `< 1 MB` binary that goes from **STL / OBJ / `bary.scene.v1` / Parametric CSG → 2D-Manifold-Faired Conformal 3D Volume Mesh → Real Multi-Threaded AMG-PCG Sparse Solve → Cinema-Grade 2.5K QHD (`2400×1440`, 2×2 SSAA + SSAO) PNG Reports + ParaView `.vtu` + Deterministic AI Structural Audit**.
 
@@ -10,13 +10,15 @@
 
 ## Key Highlights
 
-- **Ultra-Compact Single Binary (`735 KB` `release-lite` / `1.00 MB` `release`)**: Pure Rust with **zero Fortran, zero C++, zero BLAS/LAPACK/MKL/PETSc/JVM**. Ships anywhere, runs instantly in headless CI or AI agent sandboxes.
+- **Ultra-Compact Single Binary (`783 KB` `release-lite` / `1.11 MB` `release`)**: 100% safe pure Rust (`0 unsafe`, sole dependency `flate2`) with **zero Fortran, zero C++, zero BLAS/LAPACK/MKL/PETSc/JVM**. Ships anywhere, runs instantly in headless CI or AI agent sandboxes.
 - **Rigorous 3D Finite Element Math Kernel**:
-  - **HEX8 C3D8I** (Wilson-Taylor-Beresford incompatible modes statically condensed at the element level — eliminates bending shear locking while passing the 3D constant-strain patch test), **TET4**, and quadratic **TET10** (`C3D10`, 4-pt stiffness / 11-pt consistent mass / HRZ positive lumped mass).
-  - **11 Built-in Engineering Materials (SI)**: `Al6061_T6`, `Al7075_T6`, `Steel_304`, `Steel_4140`, `Ti_6Al_4V`, `Copper_C110`, `CFRP`, `PLA`, `PETG`, `ABS`, `Nylon_PA12`.
+  - **HEX8 C3D8I** (Wilson-Taylor-Beresford incompatible modes statically condensed at the element level — eliminates bending shear locking while passing the 3D constant-strain patch test), **HEX8 $\bar{B}$** (selective reduced volumetric integration for incompressible J2 plasticity), **TET4**, and quadratic **TET10** (`C3D10`, 4-pt stiffness / 11-pt consistent mass / HRZ positive lumped mass).
+  - **14 Built-in Engineering Materials (SI)** including **True 3D Orthotropic Elasticity & 3D Tsai-Wu Composite Failure**: `Al6061_T6`, `Al7075_T6`, `Steel_304`, `Steel_4140`, `Ti_6Al_4V`, `Copper_C110`, unidirectional `CFRP` ($E_1=135\text{ GPa}, E_2=10\text{ GPa}$), `CFRP_Woven`, anisotropic 3D-printed `PLA_FDM` & `PETG_FDM` (weak Z-interlayer modulus & strength), plus isotropic `PLA`, `PETG`, `ABS`, `Nylon_PA12`, with arbitrary 3D fiber/layup orientation rotation ($C_{\text{global}} = T_\varepsilon^T C_{\text{local}} T_\varepsilon$).
   - **Direct-CSR Parallel Assembly + Multi-Level Block-GS AMG-PCG** + `IC(0)` + `RCM Skyline LDL^T` exact solver + BFS disconnected-body & rigid-body singularity guard.
-- **Full Multiphysics Suite**:
-  - **3D Linear Static Structural**: Von Mises, principal stresses ($\sigma_1, \sigma_2, \sigma_3$), Factor of Safety, gravity, face traction/pressure, bolt-hole loads.
+- **Full Nonlinear & Multiphysics Suite**:
+  - **3D Linear & Orthotropic Static Structural**: Von Mises, principal stresses ($\sigma_1, \sigma_2, \sigma_3$), **3D Tsai-Wu Composite Failure Index & Strength Ratio**, **Zienkiewicz-Zhu (ZZ) Stress Energy-Norm Error Estimator ($\eta\%$)**, gravity, face traction/pressure, bolt-hole loads.
+  - **Nonlinear J2 Von Mises Elasto-Plastic Solver (`solve: plastic(...)`)**: Incremental load stepping with adaptive sub-step bisection, exact 3D radial-return plasticity mapping, linear isotropic hardening ($H$ / $E_t/E$), consistent algorithmic elastoplastic tangent modulus $C^{\text{ep}}$, and equivalent plastic strain ($\varepsilon_p$) fields in JSON / VTU / 2.5K PNG.
+  - **Compression-Only Unilateral Contact Support (`support(face="...", mode="compression_only")`)**: Iterative active-set Signorini penalty contact where nodes in compression carry load and nodes in tension detach freely.
   - **Steady & Transient Heat Transfer + Thermo-Elastic Coupling**: Dirichlet temperature, heat power/flux, consistent surface-integrated Robin convection, Backward Euler / Crank-Nicolson transient stepping, and thermal expansion stress.
   - **Modal Eigenvalue & Linear Buckling**: Bathe inverse subspace iteration with $M$-norm column scaling, consistent mass + lumped payload point masses, automatic Torsion/Bending mode classifier, and Euler geometric-stiffness buckling.
   - **3D SIMP Topology Optimization**: Bourdin density filter + Wang-Lazarov-Sigmund Heaviside $\beta$-continuation + Optimality Criteria bisection + connectivity-guaranteed solid extraction + full FEA re-verification + hollowed `.stl` export.
@@ -43,7 +45,7 @@
 
 ## Analytical Verification & Scaling Benchmarks
 
-All 10 analytical / NAFEMS benchmarks are enforced automatically via `cargo test --test analytical_benchmarks`:
+All analytical, nonlinear, and NAFEMS benchmarks are enforced automatically via `cargo test --test analytical_benchmarks` (**45/45** total unit + analytical + chaos tests passing):
 
 | Verification Benchmark | Exact / Analytical Reference | Voigt Error | Status |
 | :--- | :--- | ---: | :---: |
@@ -54,6 +56,10 @@ All 10 analytical / NAFEMS benchmarks are enforced automatically via `cargo test
 | Constrained Thermo-Elastic Bar | $\sigma_{xx} = -E \alpha \Delta T$ | **< 0.01%** | PASS |
 | Cantilever Beam Natural Frequencies (Modes 1–3) | Exact Euler-Bernoulli $f_1, f_2, f_3$ | **0.83% / 0.61% / 0.74%** | PASS |
 | Euler Column Linear Buckling | $P_{cr} = \pi^2 E I / (4 L^2)$ | **0.89%** | PASS |
+| 3D Orthotropic `CFRP` & `PLA_FDM` (0°/90°/45° + Tsai-Wu) | Exact $E_1/E_2=13.50$, 45° shear-extension coupling & $FI=1.0$ | **< 0.01%** | PASS |
+| J2 Elasto-Plastic Bilinear Uniaxial Bar (`HEX8 / TET10`) | Exact $\sigma = \sigma_{y0} + H\varepsilon_p$, $E_t/E=5\%$ | **< 0.01%** | PASS |
+| J2 Elasto-Plastic Cantilever Plastic Hinge ($P = 1.50 P_y$) | Exact bilinear $M(\kappa)$ deflection `59.32 mm` vs `58.77 mm` | **0.93%** | PASS |
+| Compression-Only Contact & ZZ Energy-Norm Error Estimator | Active-set detachment/equilibrium + ZZ patch `0.00%`, mesh conv `10.07%→4.30%` | **Exact / Monotonic** | PASS |
 
 ### Real Scale & OS Memory Benchmarks (`release`, `975 KB`, 8-Core Apple Silicon)
 
@@ -68,7 +74,7 @@ All 10 analytical / NAFEMS benchmarks are enforced automatically via `cargo test
 ## Quick Start
 
 ```bash
-# Build ultra-compact single binary (719 KB release-lite or 975 KB release)
+# Build ultra-compact single binary (783 KB release-lite or 1.11 MB release)
 cargo build --profile release-lite
 cargo build --release
 
@@ -92,11 +98,12 @@ cargo build --release
 model "cnc_servo_bracket" {
   geometry: part("cnc_servo_bracket")   // or stl("part.stl") / obj("part.obj") / bary("scene.json")
   mesh: hex8(size=3.0mm, snap=true)     // hex8 (C3D8I), tet4, or tet10
-  material: Al6061_T6
+  material: CFRP(angle=45deg)           // or Al6061_T6, PLA_FDM, PETG_FDM, CFRP_Woven...
   fix(face="left")
+  support(face="bottom", mode="compression_only")
   load(face="top_hole", force=[0, -1800N, 0])
   gravity: [0, -9.81, 0]
-  solve: static(safety_factor=2.0)      // static / thermal / thermo_elastic / modal / topopt
+  solve: plastic(steps=10, hardening=0.05) // static / plastic / thermal / thermo_elastic / modal / topopt
 }
 ```
 

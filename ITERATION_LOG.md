@@ -187,3 +187,21 @@
 ## v3.1.0 — 全量文档升级、终版单文件体积与全红线最终回归验收（第 31 个本地版本）
 - 同步更新 `README.md`、`README.zh-CN.md`、`BENCHMARK_REPORT.md` 与 `ITERATION_LOG.md` 至 `v3.1.0`（完整记录 2.5K QHD 2×SSAA+SSAO 渲染、176k DOF 航空 CNC 支架、12.8k 单元仿生 SIMP 拓扑、144k DOF 11 翅片热力耦合与 1.97 s 22k DOF 无人机模态数据）。
 - 最终全红线验收：`RUSTFLAGS="-D warnings" cargo test`（39/39 全绿）、`cargo clippy --all-targets -- -D warnings` 全绿、`release-lite` 体积严格 `<= 3.0 MB`（实测 `~735 KB`）、`voigt mcp` 真实 stdio 管道实测通过、`git remote -v` 零远程仓库仅保留本地。
+
+
+## v3.2.0 — 真 3D 正交各向异性复合材料（Tsai-Wu）、非线性 J2 弹塑性求解器、仅受压单边接触支座与 ZZ 网格误差估计器
+- **CI 规范与 Rust 1.101 Lint 清理**：
+  - 移除 `Cargo.toml` 冗余 `homepage` 字段（消除 Rust 1.101 `cargo::redundant_homepage` 警告），升级版本至 `3.2.0`，全库保持 **0 `unsafe`** 与唯一外部依赖 `flate2`。
+- **真 3D 正交各向异性弹性本构与 Tsai-Wu 复合材料失效准则**：
+  - 升级 `src/material.rs`：新增 `OrthotropicElastic`（9 独立常数 $E_1,E_2,E_3,\nu_{12},\nu_{23},\nu_{13},G_{12},G_{23},G_{13}$ 与热力学正定校验）、`OrthotropicStrength` 与 3D 欧拉角纤维旋转矩阵（$C_{\text{global}} = T_\varepsilon^T C_{\text{local}} T_\varepsilon$，采用几何均值模量无量纲缩放彻底避免 $1/E^3 \sim 10^{-32}$ 行列式下溢），以及 3D **Tsai-Wu 复合材料失效指数（$FI$）与强度比（$SR$）**。
+  - 将 `CFRP` 升级为真实单向 T300/Epoxy 正交各向异性碳纤维复合材料，并新增 `CFRP_Woven`（2×2 编织碳纤维）与各向异性 3D 打印材料 `PLA_FDM`、`PETG_FDM`（真实刻画 Z 向层间弱刚度与弱粘结强度），内置材料扩充至 14 种。
+  - 升级 `src/element.rs`：`accumulate_btdb` 全面重构为通用 6×6 对称本构内核（支持任意拉剪耦合项与切线模量），同步升级 `element_thermal_load` 支持正交各向异性热膨胀应力。
+- **非线性 J2 弹塑性静力学求解器（`src/plastic.rs`）**：
+  - 实现完整 3D J2 Von Mises 弹塑性增量牛顿-拉夫逊求解器：预构建复用 CSR 稀疏图 + 并行切线组装 + HEX8 $\bar{B}$ 选择性缩减体积积分（消除不可压缩塑性体积锁死）+ 精确径向回归塑性映射 + 各向同性线性强化（$H$ / $E_t/E$）+ 一致算法切线模量 $C^{\text{ep}}$（通过 6×6 中心有限差分全分量验证）+ 困难步自动二分回退。
+  - 全链路接入 `.vgt` DSL（`solve: plastic(steps=10, hardening=0.05)`）、JSON/VTU（`EquivalentPlasticStrain`）/2.5K PNG 云图、`eval` 工程审计与 MCP 服务器。
+- **仅受压单边接触支座与 Zienkiewicz-Zhu（ZZ）网格误差估计器**：
+  - 在 `src/structural.rs` 新增主动集 Signorini 罚函数单边接触求解器（`support(face="...", mode="compression_only")`），受压节点承载并计入精确支反力平衡、受拉节点自动脱开。
+  - 在 `src/element.rs` 新增 **Zienkiewicz-Zhu（ZZ）应力能量范数离散误差估计器**，利用精确柔度阵 $S=D^{-1}$ 积分全局相对离散误差 $\eta\%$ 及逐单元误差指标，接入 `eval` / JSON / VTU / PNG，超 10% 时自动向 AI Agent 触发 `MESH_REFINE` 加密建议（实测 176k-DOF 航空 CNC 支架 $\eta = 6.42\%$）。
+- **黄金解析解验证与全红线验收**：
+  - 在 `tests/analytical_benchmarks.rs` 新增 4 项重量级基准：正交各向异性 $E_1/E_2=13.500$ 与 45° 偏轴拉剪耦合（`< 0.01%`）、双线性 J2 单轴拉杆（`< 0.01%`）、3D 悬臂梁全塑性铰 $P=1.50 P_y$（`0.93% < 1.0%`）、仅受压接触与 ZZ 误差单调收敛（`0.00%` 斑块 / `10.07% → 4.30%` 加密）。
+  - 全量验收：`RUSTFLAGS="-D warnings" cargo clippy --all-targets -- -D warnings` 零警告、`RUSTFLAGS="-D warnings" cargo test` **45/45 全绿**、`release-lite` 单文件体积 **783 KB**（严格 `<= 880 KB`）、`release` **1.11 MB**。

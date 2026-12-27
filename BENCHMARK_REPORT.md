@@ -8,10 +8,10 @@
 
 | 构建配置 | 优化参数 | 实测二进制大小 | 相对 3.0 MB 红线余量 | 对比 Ansys Mechanical (~45 GB) |
 | :--- | :--- | ---: | ---: | ---: |
-| **`release-lite`** | `opt-level = "z"`, `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`, `strip = true` | **735 KB (0.72 MB)** | **4.18× 低于红线** | **~63,000× 更小** |
-| **`release`** | `opt-level = 3`, `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`, `strip = true` | **1,023 KB (1.00 MB)** | **3.00× 低于红线** | **~45,000× 更小** |
+| **`release-lite`** | `opt-level = "z"`, `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`, `strip = true` | **783 KB (0.77 MB)** | **严格低于 880 KB / 3.0 MB 红线** | **~59,000× 更小** |
+| **`release`** | `opt-level = 3`, `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`, `strip = true` | **1,136 KB (1.11 MB)** | **2.70× 低于 3.0 MB 红线** | **~40,000× 更小** |
 
-> 全量内嵌：STL/OBJ/`bary.scene.v1`/CSG 导入 + 2D 流形光顺共形 HEX8/TET4/TET10 体网格生成 + 线弹性/稳态瞬态热传导/热力耦合/模态/线性屈曲/SIMP 拓扑优化求解器 + 多级 AMG-PCG + 纯 Rust 2.5K QHD（2×2 SSAA + Vogel-Disk SSAO）3D 云图 PNG 渲染器 + VTK `.vtu` 导出 + 紧凑 DSL + AI 工程审计 + Slim 5 工具 MCP 服务器。
+> 全量内嵌：STL/OBJ/`bary.scene.v1`/CSG 导入 + 2D 流形光顺共形 HEX8/TET4/TET10 体网格生成 + 各向同性/真 3D 正交各向异性（Tsai-Wu）/非线性 J2 弹塑性/仅受压单边接触/ZZ 误差估计/稳态瞬态热传导/热力耦合/模态/线性屈曲/SIMP 拓扑优化求解器 + 多级 AMG-PCG + 纯 Rust 2.5K QHD（2×2 SSAA + Vogel-Disk SSAO）3D 云图 PNG 渲染器 + VTK `.vtu` 导出 + 紧凑 DSL + AI 工程审计 + Slim 5 工具 MCP 服务器（`0 unsafe`，唯一依赖 `flate2`）。
 
 ---
 
@@ -52,6 +52,10 @@
 | **B5. 约束热膨胀热应力** | 热-力单向耦合（Steel 304, $\Delta T=100\,\text{K}$） | $\sigma_{xx} = -E \alpha \Delta T$ | 等效应力精确吻合 | **< 0.01%** | `< 0.01%` | **PASS** |
 | **B6. 悬臂梁前 3 阶固有频率** | 模态特征值（HEX8 C3D8I + 一致质量） | Mode 1: `32.64 Hz` / Mode 2: `48.96 Hz` / Mode 3: `204.56 Hz` | `32.91` / `49.26` / `206.08 Hz` | **0.83% / 0.61% / 0.74%** | `< 2.0%` | **PASS** |
 | **B7. 欧拉压杆线性屈曲** | 预应力屈曲（Steel 304 固支-自由杆） | $P_{cr} = \frac{\pi^2 E I}{4 L^2} = 152,386.7\,\text{N}$ | `153,741.0 N` | **0.89%** | `< 3.0%` | **PASS** |
+| **B8. 3D 正交各向异性与铺层旋转** | 正交各向异性静力学（`CFRP` 0°/90°/45° + `PLA_FDM` Z向 + Tsai-Wu） | $E_1/E_2 = 13.500$、45° 偏轴柔度与拉剪耦合、Z向 $FI=1.0$ | `E1/E2=13.500`，45° $\varepsilon_x$/$\gamma_{xy}$ 与 Tsai-Wu 全吻合 | **< 0.01%** | `< 0.1%` | **PASS** |
+| **B9a. J2 弹塑性双线性单轴拉杆** | 非线性 J2 弹塑性（HEX8 $\bar{B}$ / TET10，$E_t/E=5\%$，$\sigma=350\,\text{MPa}$） | $\varepsilon_p = (\sigma-\sigma_{y0})/H$，$u_x=(\varepsilon_e+\varepsilon_p)L$ | 轴向伸长、Von Mises 与 $\varepsilon_p$ 精确吻合 | **< 0.01%** | `< 0.1%` | **PASS** |
+| **B9b. 3D 悬臂梁全塑性铰形成** | 非线性 J2 弹塑性（TET10，$P = P_p = 1.50 P_y$，5% 强化） | 双线性弯矩-曲率 $M(\kappa)$ 精确积分挠度 `59.32 mm` | `58.77 mm`（塑性铰 $\max\varepsilon_p=0.422\%$，塑性区 9.7%） | **0.93%** | `< 1.0%` | **PASS** |
+| **B10. 仅受压单边接触与 ZZ 误差估计** | 主动集单边接触 + Zienkiewicz-Zhu 能量范数误差 $\eta\%$ | 上拉自由脱开 / 下压全接触平衡；常应变斑块 $\eta=0\%$ 且加密单调收敛 | 上拉脱开 21 节点，平衡误差 `<1e-5`；ZZ 斑块 `0.000%`、梁加密 `10.07%→4.30%`（176k CNC 支架 `6.42%`） | **精确闭合** | 严格收敛 | **PASS** |
 
 ---
 

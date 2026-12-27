@@ -499,3 +499,509 @@ fn golden_euler_column_linear_buckling() {
     );
     assert!(err < 0.03, "Euler buckling error {:.2}% >= 3%", err * 100.0);
 }
+
+/// Golden Benchmark 8: True 3D Orthotropic Elasticity (Exact E1/E2 Ratio, 45-deg Off-Axis Compliance,
+/// Shear-Extension Coupling, Anisotropic FDM Z-Layer Weakness, and 3D Tsai-Wu Composite Failure).
+#[test]
+fn golden_orthotropic_elasticity_and_rotated_fiber_compliance() {
+    let l = 0.50;
+    let w = 0.10;
+    let h = 0.05;
+    let sigma0 = 100.0e6; // 100 MPa
+    let mesh = VolumeMesh::structured_hex8_box(Vec3::ZERO, Vec3::new(l, w, h), 4, 2, 2);
+
+    // Helper: uniaxial roller constraints on x=0, y=0, z=0 (exact for 0-deg and 90-deg principal axes)
+    let build_uniaxial_prob = |mat: voigt::material::Material, stress: f64| {
+        let mut prob = StaticProblem::new(mat);
+        for (i, p) in mesh.nodes.iter().enumerate() {
+            if p.x.abs() < 1e-9 {
+                prob.constraints.push(NodeConstraint::roller_x(i));
+            }
+            if p.y.abs() < 1e-9 {
+                prob.constraints.push(NodeConstraint::roller_y(i));
+            }
+            if p.z.abs() < 1e-9 {
+                prob.constraints.push(NodeConstraint::roller_z(i));
+            }
+        }
+        let right_faces = mesh.select_faces(|f| (f.centroid.x - l).abs() < 1e-6);
+        prob.loads.push(StructuralLoad::SurfaceTraction {
+            face_indices: right_faces,
+            traction: Vec3::new(stress, 0.0, 0.0),
+        });
+        prob
+    };
+
+    // Part A: UD CFRP 0-deg vs 90-deg exact axial/transverse stiffness ratio E1 / E2 = 135 / 10 = 13.50
+    let cfrp_0 = lookup_material("CFRP").unwrap();
+    let cfrp_90 = lookup_material("CFRP").unwrap().with_fiber_angle_deg(90.0);
+    let ortho = cfrp_0.orthotropic.unwrap();
+
+    let res_0 = solve_static(&mesh, &build_uniaxial_prob(cfrp_0.clone(), sigma0)).unwrap();
+    let res_90 = solve_static(&mesh, &build_uniaxial_prob(cfrp_90, sigma0)).unwrap();
+
+    let right_nodes = mesh.select_nodes(|_, p| (p.x - l).abs() < 1e-9);
+    let ux_0: f64 = right_nodes
+        .iter()
+        .map(|&i| res_0.displacements[i].x)
+        .sum::<f64>()
+        / right_nodes.len() as f64;
+    let ux_90: f64 = right_nodes
+        .iter()
+        .map(|&i| res_90.displacements[i].x)
+        .sum::<f64>()
+        / right_nodes.len() as f64;
+
+    let expected_ux_0 = sigma0 * l / ortho.e1;
+    let expected_ux_90 = sigma0 * l / ortho.e2;
+    let err_0 = (ux_0 - expected_ux_0).abs() / expected_ux_0;
+    let err_90 = (ux_90 - expected_ux_90).abs() / expected_ux_90;
+    let ratio_num = ux_90 / ux_0;
+    let ratio_exact = ortho.e1 / ortho.e2;
+    assert!(
+        err_0 < 1e-4 && err_90 < 1e-4,
+        "CFRP 0/90 err_0={err_0:.3e}, err_90={err_90:.3e}"
+    );
+    assert!(
+        (ratio_num - ratio_exact).abs() / ratio_exact < 1e-4,
+        "E1/E2 stiffness ratio got {ratio_num:.6} vs exact {ratio_exact:.6}"
+    );
+
+    // Verify Tsai-Wu failure index & Strength Ratio:
+    // 0-deg: 100 MPa vs Xt=1500 MPa -> SR = 15.0; 90-deg: 100 MPa vs Yt=50 MPa -> SR = 0.50 (FAIL!)
+    let sr_0 = res_0.min_tsai_wu_fos.unwrap();
+    let sr_90 = res_90.min_tsai_wu_fos.unwrap();
+    assert!((sr_0 - 15.0).abs() / 15.0 < 1e-4, "CFRP 0-deg Tsai-Wu SR={sr_0}");
+    assert!((sr_90 - 0.5).abs() / 0.5 < 1e-4, "CFRP 90-deg Tsai-Wu SR={sr_90}");
+    assert!(res_90.max_tsai_wu_index.unwrap() > 1.0);
+
+    // Part B: 45-deg off-axis rotated UD CFRP under pure uniaxial sigma_x (with free shear distortion!)
+    let cfrp_45 = lookup_material("CFRP").unwrap().with_fiber_angle_deg(45.0);
+    let sigma_off = 20.0e6; // 20 MPa
+    let mut prob_45 = StaticProblem::new(cfrp_45.clone());
+    // Minimal 6-DOF kinematic constraint set allowing uniform [eps_x, eps_y, eps_z, gamma_xy] with zero overconstraint:
+    // (0,0,0) fixed XYZ; (L,0,0) fixed YZ; (0,0,H) fixed Y.
+    for (i, p) in mesh.nodes.iter().enumerate() {
+        if p.x.abs() < 1e-9 && p.y.abs() < 1e-9 && p.z.abs() < 1e-9 {
+            prob_45.constraints.push(NodeConstraint::fixed_all(i));
+        } else if (p.x - l).abs() < 1e-9 && p.y.abs() < 1e-9 && p.z.abs() < 1e-9 {
+            prob_45.constraints.push(NodeConstraint {
+                node: i,
+                mask: [false, true, true],
+                values: [0.0; 3],
+            });
+        } else if p.x.abs() < 1e-9 && p.y.abs() < 1e-9 && (p.z - h).abs() < 1e-9 {
+            prob_45.constraints.push(NodeConstraint::roller_y(i));
+        }
+    }
+    let left_faces = mesh.select_faces(|f| f.centroid.x.abs() < 1e-6);
+    let right_faces = mesh.select_faces(|f| (f.centroid.x - l).abs() < 1e-6);
+    prob_45.loads.push(StructuralLoad::SurfaceTraction {
+        face_indices: right_faces,
+        traction: Vec3::new(sigma_off, 0.0, 0.0),
+    });
+    prob_45.loads.push(StructuralLoad::SurfaceTraction {
+        face_indices: left_faces,
+        traction: Vec3::new(-sigma_off, 0.0, 0.0),
+    });
+    let res_45 = solve_static(&mesh, &prob_45).unwrap();
+    let s_45 = cfrp_45.compliance_matrix_voigt();
+    let eps_x_exact = s_45[0][0] * sigma_off;
+    let gamma_xy_exact = s_45[3][0] * sigma_off;
+
+    // Measure axial elongation between (0,0,0) and (L,0,0), and shear-extension skew between (0,0,0) and (0,W,0)
+    let n_l00 = mesh
+        .select_nodes(|_, p| (p.x - l).abs() < 1e-9 && p.y.abs() < 1e-9 && p.z.abs() < 1e-9)[0];
+    let n_0w0 = mesh
+        .select_nodes(|_, p| p.x.abs() < 1e-9 && (p.y - w).abs() < 1e-9 && p.z.abs() < 1e-9)[0];
+    let eps_x_num = res_45.displacements[n_l00].x / l;
+    let gamma_xy_num = res_45.displacements[n_0w0].x / w;
+    let err_45_x = (eps_x_num - eps_x_exact).abs() / eps_x_exact;
+    let err_45_g = (gamma_xy_num - gamma_xy_exact).abs() / gamma_xy_exact.abs();
+    println!(
+        "[Orthotropic] CFRP E1/E2={ratio_num:.3} (exact {ratio_exact:.3}) | 45-deg eps_x err={:.4}%, shear-ext gamma_xy err={:.4}%",
+        err_45_x * 100.0,
+        err_45_g * 100.0
+    );
+    assert!(err_45_x < 1e-3, "45-deg off-axis axial compliance err={err_45_x:.3e}");
+    assert!(
+        err_45_g < 1e-3,
+        "45-deg shear-extension coupling err={err_45_g:.3e}"
+    );
+
+    // Part C: Anisotropic 3D-printed PLA_FDM weak Z-interlayer modulus & Tsai-Wu failure check
+    let pla_fdm = lookup_material("PLA_FDM").unwrap();
+    let pla_o = pla_fdm.orthotropic.unwrap();
+    let mut prob_z = StaticProblem::new(pla_fdm);
+    for (i, p) in mesh.nodes.iter().enumerate() {
+        if p.x.abs() < 1e-9 {
+            prob_z.constraints.push(NodeConstraint::roller_x(i));
+        }
+        if p.y.abs() < 1e-9 {
+            prob_z.constraints.push(NodeConstraint::roller_y(i));
+        }
+        if p.z.abs() < 1e-9 {
+            prob_z.constraints.push(NodeConstraint::roller_z(i));
+        }
+    }
+    let front_faces = mesh.select_faces(|f| (f.centroid.z - h).abs() < 1e-6);
+    prob_z.loads.push(StructuralLoad::SurfaceTraction {
+        face_indices: front_faces,
+        traction: Vec3::new(0.0, 0.0, 22.0e6), // exact Zt = 22 MPa interlayer failure!
+    });
+    let res_z = solve_static(&mesh, &prob_z).unwrap();
+    let front_nodes = mesh.select_nodes(|_, p| (p.z - h).abs() < 1e-9);
+    let uz_avg: f64 = front_nodes
+        .iter()
+        .map(|&i| res_z.displacements[i].z)
+        .sum::<f64>()
+        / front_nodes.len() as f64;
+    let uz_exact = 22.0e6 * h / pla_o.e3;
+    assert!((uz_avg - uz_exact).abs() / uz_exact < 1e-4);
+    assert!(
+        (res_z.max_tsai_wu_index.unwrap() - 1.0).abs() < 1e-4,
+        "PLA_FDM Z-layer failure index={}",
+        res_z.max_tsai_wu_index.unwrap()
+    );
+}
+
+/// Golden Benchmark 9: Nonlinear J2 Elasto-Plastic Exact Bilinear Uniaxial Bar & Cantilever Plastic Hinge (< 1% error!).
+#[test]
+fn golden_j2_elastoplastic_uniaxial_and_cantilever_plastic_hinge() {
+    use voigt::plastic::{PlasticConfig, PlasticProblem, solve_plastic};
+
+    let mat = lookup_material("Al6061_T6").unwrap(); // E = 68.9 GPa, sy0 = 276 MPa
+    let et_ratio = 0.05; // 5% bilinear isotropic hardening
+    let h_mod = mat.youngs_modulus * et_ratio / (1.0 - et_ratio);
+
+    // Part A: Bilinear Elasto-Plastic Uniaxial Tension Bar (HEX8 and TET10)
+    let l = 1.0;
+    let w = 0.1;
+    let h = 0.1;
+    let sigma_target = 350.0e6; // 350 MPa > 276 MPa yield!
+    let eps_e_exact = sigma_target / mat.youngs_modulus;
+    let eps_p_exact = (sigma_target - mat.yield_strength) / h_mod;
+    let ux_exact = (eps_e_exact + eps_p_exact) * l;
+
+    for (label, mesh) in [
+        ("HEX8", VolumeMesh::structured_hex8_box(Vec3::ZERO, Vec3::new(l, w, h), 4, 2, 2)),
+        ("TET10", VolumeMesh::structured_tet10_box(Vec3::ZERO, Vec3::new(l, w, h), 2, 1, 1)),
+    ] {
+        let cfg = PlasticConfig::from_tangent_ratio(mat.youngs_modulus, et_ratio, 8);
+        let mut prob = PlasticProblem::new(mat.clone(), cfg);
+        for (i, p) in mesh.nodes.iter().enumerate() {
+            if p.x.abs() < 1e-9 {
+                prob.constraints.push(NodeConstraint::roller_x(i));
+            }
+            if p.y.abs() < 1e-9 {
+                prob.constraints.push(NodeConstraint::roller_y(i));
+            }
+            if p.z.abs() < 1e-9 {
+                prob.constraints.push(NodeConstraint::roller_z(i));
+            }
+        }
+        let right_faces = mesh.select_faces(|f| (f.centroid.x - l).abs() < 1e-6);
+        prob.loads.push(StructuralLoad::SurfaceTraction {
+            face_indices: right_faces,
+            traction: Vec3::new(sigma_target, 0.0, 0.0),
+        });
+        let res = solve_plastic(&mesh, &prob).expect(label);
+        let right_nodes = mesh.select_nodes(|_, p| (p.x - l).abs() < 1e-9);
+        let ux_num: f64 = right_nodes
+            .iter()
+            .map(|&i| res.static_result.displacements[i].x)
+            .sum::<f64>()
+            / right_nodes.len() as f64;
+        let err_ux = (ux_num - ux_exact).abs() / ux_exact;
+        let err_ep = (res.max_eq_plastic_strain - eps_p_exact).abs() / eps_p_exact;
+        let err_vm = (res.static_result.max_von_mises - sigma_target).abs() / sigma_target;
+        assert!(
+            err_ux < 1e-4 && err_ep < 1e-4 && err_vm < 1e-4,
+            "[{label}] Bilinear uniaxial err_ux={err_ux:.3e}, err_ep={err_ep:.3e}, err_vm={err_vm:.3e}"
+        );
+    }
+
+    // Part B: 3D Cantilever Beam Plastic Hinge (TET10, 45% past first yield P = 1.45 * P_y!)
+    // Exact analytical elastoplastic beam deflection via exact bilinear moment-curvature M(kappa) + Timoshenko shear.
+    let lb: f64 = 1.0;
+    let hb: f64 = 0.08;
+    let bb: f64 = 0.04;
+    let i_zz = bb * hb.powi(3) / 12.0;
+    let area = bb * hb;
+    let sy0 = mat.yield_strength;
+    let m_y = sy0 * bb * hb * hb / 6.0;
+    let p_y = m_y / lb;
+    let p_load = 1.50 * p_y; // Exact classical full plastic hinge load P_p = 1.5 * P_y (carried by hardening)!
+    let kappa_y = m_y / (mat.youngs_modulus * i_zz);
+
+    // Exact inverse of rectangular bilinear M(kappa) = M_y * [(1-a)*(1.5 - 0.5*(ky/k)^2) + a*(k/ky)]
+    let solve_kappa = |m_val: f64| -> f64 {
+        if m_val <= m_y {
+            return m_val / (mat.youngs_modulus * i_zz);
+        }
+        let target = m_val / m_y;
+        let mut lo = 1.0_f64;
+        let mut hi = 40.0_f64;
+        for _ in 0..60 {
+            let mid = 0.5 * (lo + hi);
+            let m_ratio =
+                (1.0 - et_ratio) * (1.5 - 0.5 / (mid * mid)) + et_ratio * mid;
+            if m_ratio < target {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        0.5 * (lo + hi) * kappa_y
+    };
+    // Exact Simpson integration of w(L) = int_0^L x * kappa(P * x) dx + Timoshenko shear deflection
+    let n_int = 2000usize;
+    let dx = lb / n_int as f64;
+    let mut bend_exact = 0.0;
+    for i in 0..=n_int {
+        let x = i as f64 * dx;
+        let coeff = if i == 0 || i == n_int {
+            1.0
+        } else if i % 2 == 1 {
+            4.0
+        } else {
+            2.0
+        };
+        bend_exact += coeff * x * solve_kappa(p_load * x);
+    }
+    bend_exact *= dx / 3.0;
+    let shear_k = 10.0 * (1.0 + mat.poissons_ratio) / (12.0 + 11.0 * mat.poissons_ratio);
+    let delta_exact = bend_exact + p_load * lb / (shear_k * mat.shear_modulus() * area);
+
+    let beam_mesh = VolumeMesh::structured_tet10_box(Vec3::ZERO, Vec3::new(lb, hb, bb), 12, 3, 1);
+    let mut cfg_b = PlasticConfig::from_tangent_ratio(mat.youngs_modulus, et_ratio, 12);
+    cfg_b.solver = LinearSolverChoice::PcgIc0;
+    let mut prob_b = PlasticProblem::new(mat.clone(), cfg_b);
+    // Clamped root (allow lateral Poisson contraction on root plane via x=0 roller_x + centerline pins to match 1D beam theory!)
+    for (i, p) in beam_mesh.nodes.iter().enumerate() {
+        if p.x.abs() < 1e-9 {
+            let on_mid_y = (p.y - 0.5 * hb).abs() < 1e-6;
+            let on_mid_z = (p.z - 0.5 * bb).abs() < 1e-6;
+            prob_b.constraints.push(NodeConstraint {
+                node: i,
+                mask: [true, on_mid_y, on_mid_z],
+                values: [0.0; 3],
+            });
+        }
+    }
+    let tip_faces = beam_mesh.select_faces(|f| (f.centroid.x - lb).abs() < 1e-6);
+    prob_b.loads.push(StructuralLoad::TotalFaceForce {
+        face_indices: tip_faces,
+        total_force: Vec3::new(0.0, -p_load, 0.0),
+    });
+
+    let res_b = solve_plastic(&beam_mesh, &prob_b).unwrap();
+    let tip_nodes = beam_mesh.select_nodes(|_, p| (p.x - lb).abs() < 1e-9);
+    let tip_uy: f64 = tip_nodes
+        .iter()
+        .map(|&i| -res_b.static_result.displacements[i].y)
+        .sum::<f64>()
+        / tip_nodes.len() as f64;
+    let delta_elastic =
+        p_load * lb.powi(3) / (3.0 * mat.youngs_modulus * i_zz)
+            + p_load * lb / (shear_k * mat.shear_modulus() * area);
+    let err_hinge = (tip_uy - delta_exact).abs() / delta_exact;
+    println!(
+        "[J2 Plastic Hinge] elastic={delta_elastic:.5}m | exact_ep={delta_exact:.5}m | FEM_ep={tip_uy:.5}m (err={:.2}%) | max_ep={:.4}% | zone={:.1}%",
+        err_hinge * 100.0,
+        res_b.max_eq_plastic_strain * 100.0,
+        res_b.plastic_zone_fraction * 100.0
+    );
+    assert!(tip_uy > delta_elastic * 1.15, "Plastic hinge must significantly increase deflection beyond elastic");
+    assert!(res_b.max_eq_plastic_strain > 0.004, "Plastic hinge must accumulate > 0.4% plastic strain");
+    assert!(
+        err_hinge < 0.01,
+        "Cantilever plastic hinge tip deflection error {:.2}% >= 1.0%",
+        err_hinge * 100.0
+    );
+}
+
+/// Golden Benchmark 10: Nonlinear Compression-Only Unilateral Contact Support & Zienkiewicz-Zhu (ZZ) Error Estimator.
+#[test]
+fn golden_compression_only_contact_and_zz_error_estimator() {
+    use voigt::structural::CompressionSupport;
+
+    let mat = lookup_material("Steel_304").unwrap();
+    let l = 0.20;
+    let h = 0.04;
+    let b = 0.04;
+    let mesh = VolumeMesh::structured_hex8_box(Vec3::ZERO, Vec3::new(l, h, b), 8, 2, 2);
+    let bottom_faces = mesh.select_faces(|f| f.centroid.y.abs() < 1e-6 && f.normal.y < -0.5);
+    let right_faces = mesh.select_faces(|f| (f.centroid.x - l).abs() < 1e-6 && f.normal.x > 0.5);
+    let left_edge_nodes = mesh.select_nodes(|_, p| p.x.abs() < 1e-9 && p.y.abs() < 1e-9);
+
+    // Case 1: Bolted base plate pinned at x=0,y=0 resting on compression-only floor under UPWARD pull at right end
+    // -> Right portion of bottom face MUST lift off freely (detached > 0), with zero penetration anywhere!
+    let mut prob_lift = StaticProblem::new(mat.clone());
+    prob_lift.fix_nodes(&left_edge_nodes);
+    prob_lift
+        .compression_supports
+        .push(CompressionSupport::new(bottom_faces.clone()));
+    prob_lift.loads.push(StructuralLoad::TotalFaceForce {
+        face_indices: right_faces.clone(),
+        total_force: Vec3::new(0.0, 2000.0, 0.0), // upward pull -> lifts off base!
+    });
+    let res_lift = solve_static(&mesh, &prob_lift).unwrap();
+    assert!(
+        res_lift.contact_detached_nodes > 0,
+        "Upward pull must detach resting base nodes"
+    );
+    let tip_nodes = mesh.select_nodes(|_, p| (p.x - l).abs() < 1e-9);
+    let tip_uy_lift: f64 = tip_nodes
+        .iter()
+        .map(|&i| res_lift.displacements[i].y)
+        .sum::<f64>()
+        / tip_nodes.len() as f64;
+    assert!(tip_uy_lift > 1e-5, "Detached tip must lift upward");
+
+    // Case 2: Same plate under DOWNWARD push at right end -> bottom face stays in compression!
+    let mut prob_press = StaticProblem::new(mat.clone());
+    prob_press.fix_nodes(&left_edge_nodes);
+    prob_press
+        .compression_supports
+        .push(CompressionSupport::new(bottom_faces));
+    prob_press.loads.push(StructuralLoad::TotalFaceForce {
+        face_indices: right_faces,
+        total_force: Vec3::new(0.0, -2000.0, 0.0), // downward push -> carried by rigid floor!
+    });
+    let res_press = solve_static(&mesh, &prob_press).unwrap();
+    let tip_uy_press: f64 = tip_nodes
+        .iter()
+        .map(|&i| res_press.displacements[i].y.abs())
+        .sum::<f64>()
+        / tip_nodes.len() as f64;
+    assert!(
+        res_press.contact_active_nodes > res_lift.contact_active_nodes,
+        "Downward load must engage more contact nodes than upward lift"
+    );
+    assert!(
+        tip_uy_press < tip_uy_lift * 0.05,
+        "Compression-supported downward deflection ({tip_uy_press:.3e}) must be << lifted deflection ({tip_uy_lift:.3e})"
+    );
+    // Global force equilibrium with unilateral contact reactions
+    let eq_err = (res_press.applied_force_sum + res_press.reaction_force_sum).norm() / 2000.0;
+    assert!(eq_err < 1e-5, "Unilateral contact equilibrium err={eq_err:.3e}");
+
+    // Part B: Zienkiewicz-Zhu (ZZ) Error Estimator Monotonic Mesh Convergence & Patch Exactness
+    // 1. Constant-strain patch test -> ZZ error == 0.00%
+    let patch_mesh = VolumeMesh::structured_hex8_box(Vec3::ZERO, Vec3::new(1.0, 0.2, 0.2), 4, 2, 2);
+    let mut prob_patch = StaticProblem::new(mat.clone());
+    for (i, p) in patch_mesh.nodes.iter().enumerate() {
+        if p.x.abs() < 1e-9 {
+            prob_patch.constraints.push(NodeConstraint::roller_x(i));
+        }
+        if p.y.abs() < 1e-9 {
+            prob_patch.constraints.push(NodeConstraint::roller_y(i));
+        }
+        if p.z.abs() < 1e-9 {
+            prob_patch.constraints.push(NodeConstraint::roller_z(i));
+        }
+    }
+    prob_patch.loads.push(StructuralLoad::SurfaceTraction {
+        face_indices: patch_mesh.select_faces(|f| (f.centroid.x - 1.0).abs() < 1e-6),
+        traction: Vec3::new(50.0e6, 0.0, 0.0),
+    });
+    let res_patch = solve_static(&patch_mesh, &prob_patch).unwrap();
+    assert!(
+        res_patch.zz_error_pct < 1e-3,
+        "ZZ error on exact constant-strain patch must be ~0%, got {:.4}%",
+        res_patch.zz_error_pct
+    );
+
+    // 2. Cantilever bending coarse vs refined mesh -> ZZ error strictly drops on refinement!
+    let solve_beam_zz = |nx, ny, nz| {
+        let bm = VolumeMesh::structured_hex8_box(Vec3::ZERO, Vec3::new(1.0, 0.1, 0.05), nx, ny, nz);
+        let mut p = StaticProblem::new(mat.clone());
+        p.fix_nodes(&bm.select_nodes(|_, q| q.x.abs() < 1e-9));
+        p.loads.push(StructuralLoad::TotalFaceForce {
+            face_indices: bm.select_faces(|f| (f.centroid.x - 1.0).abs() < 1e-6),
+            total_force: Vec3::new(0.0, -1000.0, 0.0),
+        });
+        solve_static(&bm, &p).unwrap().zz_error_pct
+    };
+    let zz_coarse = solve_beam_zz(6, 2, 1);
+    let zz_fine = solve_beam_zz(16, 4, 2);
+    println!(
+        "[Contact & ZZ] lift_detached={} press_active={} | ZZ patch={:.4}% coarse={:.2}% fine={:.2}%",
+        res_lift.contact_detached_nodes,
+        res_press.contact_active_nodes,
+        res_patch.zz_error_pct,
+        zz_coarse,
+        zz_fine
+    );
+    assert!(zz_coarse > 1.0 && zz_fine > 0.0);
+    assert!(
+        zz_fine < zz_coarse * 0.65,
+        "Refining mesh must substantially reduce ZZ error (coarse={zz_coarse:.2}%, fine={zz_fine:.2}%)"
+    );
+}
+
+/// End-to-End v3.2.0 DSL, JSON/VTU Export, AI Audit & MCP Integration Test
+/// covering orthotropic orientation, compression-only support, J2 plasticity, and ZZ error!
+#[test]
+fn golden_v32_dsl_plastic_orthotropic_contact_mcp_integration() {
+    use voigt::audit::audit_executed_simulation;
+    use voigt::dsl::{SimulationOutcome, execute_spec, parse_dsl};
+    use voigt::export::{format_vtu, plastic_result_to_json, vtu_fields_from_plastic};
+    use voigt::mcp::handle_mcp_message;
+
+    // 1. Orthotropic CFRP(angle=30) + compression_only support DSL
+    let dsl_ortho = r#"
+        model "cfrp_contact_plate" {
+          geometry: box(120mm, 30mm, 20mm)
+          mesh: hex8(size=15mm)
+          material: CFRP(angle=30deg)
+          fix(face="left")
+          support(face="bottom", mode="compression_only")
+          load(face="right", force=[0, -500N, 0])
+          solve: static(safety_factor=2.0)
+        }
+    "#;
+    let exec_o = execute_spec(parse_dsl(dsl_ortho).unwrap(), None).unwrap();
+    assert_eq!(exec_o.material.orientation_deg, [0.0, 0.0, 30.0]);
+    let audit_o = audit_executed_simulation(&exec_o);
+    let audit_o_json = audit_o.to_json().to_json_pretty();
+    assert!(audit_o_json.contains("\"zz_error_pct\""));
+    assert!(audit_o_json.contains("\"max_tsai_wu_index\""));
+
+    // 2. Nonlinear J2 Elasto-Plastic DSL + VTU + JSON + MCP voigt_solve & voigt_eval
+    let dsl_plastic = r#"
+        model "plastic_bar_dsl" {
+          geometry: box(100mm, 20mm, 20mm)
+          mesh: hex8(size=20mm)
+          material: Al6061_T6
+          fix(face="left")
+          load(face="right", force=[130kN, 0, 0])
+          solve: plastic(steps=6, hardening=0.05)
+        }
+    "#;
+    let exec_p = execute_spec(parse_dsl(dsl_plastic).unwrap(), None).unwrap();
+    match &exec_p.outcome {
+        SimulationOutcome::Plastic(pl) => {
+            assert!(pl.max_eq_plastic_strain > 1e-4);
+            assert_eq!(pl.load_steps.len(), 6);
+            let vtu = format_vtu(&exec_p.mesh, &vtu_fields_from_plastic(pl));
+            assert!(vtu.contains("Name=\"EquivalentPlasticStrain\""));
+            assert!(vtu.contains("Name=\"ZZ_Error_Pct\""));
+            let json = plastic_result_to_json(&exec_p.spec.name, &exec_p.mesh, &exec_p.material, pl)
+                .to_json_pretty();
+            assert!(json.contains("\"j2_elasto_plastic\""));
+            assert!(json.contains("\"max_eq_plastic_strain\""));
+        }
+        _ => panic!("expected Plastic outcome"),
+    }
+
+    // Verify MCP voigt_solve handles solve: plastic(...) cleanly!
+    let escaped = dsl_plastic.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n");
+    let mcp_req = format!(
+        r#"{{"jsonrpc":"2.0","id":99,"method":"tools/call","params":{{"name":"voigt_solve","arguments":{{"dsl":"{escaped}"}}}}}}"#
+    );
+    let mcp_resp = handle_mcp_message(&mcp_req).unwrap().to_json_string();
+    assert!(mcp_resp.contains("j2_elasto_plastic"));
+    assert!(mcp_resp.contains("max_eq_plastic_strain"));
+}

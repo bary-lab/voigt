@@ -7,7 +7,10 @@ use crate::math::Vec3;
 use crate::mesh::{BBox, ElementKind, VolumeMesh};
 use crate::mesher::{MesherConfig, mesh_parametric_part, mesh_trimesh};
 use crate::modal::{ModalProblem, ModalResult, PointMass, solve_modal};
-use crate::structural::{NodeConstraint, StaticProblem, StaticResult, StructuralLoad, solve_static};
+use crate::plastic::{PlasticConfig, PlasticProblem, PlasticResult, solve_plastic};
+use crate::structural::{
+    CompressionSupport, NodeConstraint, StaticProblem, StaticResult, StructuralLoad, solve_static,
+};
 use crate::thermal::{
     ThermalBC, ThermalProblem, ThermalResult, solve_thermal_steady, solve_thermo_elastic,
 };
@@ -25,6 +28,11 @@ pub enum GeometrySpec {
 #[derive(Debug, Clone)]
 pub enum SolveSpec {
     Static {
+        target_fos: f64,
+    },
+    Plastic {
+        steps: usize,
+        hardening: f64,
         target_fos: f64,
     },
     Thermal,
@@ -47,6 +55,10 @@ pub enum DslStatement {
     Fix {
         anchor: String,
         axes: [bool; 3],
+    },
+    CompressionSupport {
+        anchor: String,
+        penalty_factor: f64,
     },
     ForceLoad {
         anchor: String,
@@ -88,6 +100,7 @@ pub struct SimulationSpec {
     pub cell_size_m: f64,
     pub surface_snap: bool,
     pub material_id: String,
+    pub orientation_deg: [f64; 3],
     pub statements: Vec<DslStatement>,
     pub solve: SolveSpec,
 }
@@ -96,6 +109,7 @@ pub struct SimulationSpec {
 #[derive(Debug, Clone)]
 pub enum SimulationOutcome {
     Static(StaticResult),
+    Plastic(Box<PlasticResult>),
     Thermal(ThermalResult),
     ThermoElastic(ThermalResult, StaticResult),
     Modal(ModalResult),
@@ -118,6 +132,7 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
     let mut cell_size_m = 0.0;
     let mut surface_snap = true;
     let mut material_id = "Al6061_T6".to_string();
+    let mut orientation_deg = [0.0; 3];
     let mut statements = Vec::new();
     let mut solve = SolveSpec::Static { target_fos: 2.0 };
 
@@ -150,7 +165,24 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
                     surface_snap = snap;
                 }
                 "material" => {
-                    material_id = unquote(val).unwrap_or_else(|| val.to_string());
+                    if let Some((mat_name, args_str)) = split_call(val) {
+                        material_id = unquote(mat_name).unwrap_or_else(|| mat_name.to_string());
+                        let map = parse_named_args(args_str, line_no + 1)?;
+                        if let Some(ang) = map.get("angle").or_else(|| map.get("fiber_angle")) {
+                            let deg = parse_value_with_unit(ang, line_no + 1)?;
+                            orientation_deg = [0.0, 0.0, deg];
+                        }
+                        if let Some(ori) = map.get("orientation") {
+                            let v = parse_vec3_expr(ori, line_no + 1)?;
+                            orientation_deg = v.to_array();
+                        }
+                    } else {
+                        material_id = unquote(val).unwrap_or_else(|| val.to_string());
+                    }
+                }
+                "orientation" => {
+                    let v = parse_vec3_expr(val, line_no + 1)?;
+                    orientation_deg = v.to_array();
                 }
                 "gravity" => {
                     let v = parse_vec3_expr(val, line_no + 1)?;
@@ -176,6 +208,23 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
             match fn_name.to_ascii_lowercase().as_str() {
                 "fix" => {
                     let anchor = get_anchor(&args, line_no + 1)?;
+                    if let Some(mode) = args.get("mode") {
+                        let m = unquote(mode)
+                            .unwrap_or_else(|| mode.clone())
+                            .to_ascii_lowercase();
+                        if m == "compression_only" || m == "unilateral" {
+                            let pen = args
+                                .get("penalty")
+                                .map(|s| parse_value_with_unit(s, line_no + 1))
+                                .transpose()?
+                                .unwrap_or(1.0e4);
+                            statements.push(DslStatement::CompressionSupport {
+                                anchor,
+                                penalty_factor: pen,
+                            });
+                            continue;
+                        }
+                    }
                     let axes = if let Some(ax) = args.get("axes") {
                         let s = unquote(ax).unwrap_or_else(|| ax.clone()).to_ascii_lowercase();
                         [s.contains('x'), s.contains('y'), s.contains('z')]
@@ -183,6 +232,38 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
                         [true, true, true]
                     };
                     statements.push(DslStatement::Fix { anchor, axes });
+                }
+                "support" => {
+                    let anchor = get_anchor(&args, line_no + 1)?;
+                    let mode = args
+                        .get("mode")
+                        .map(|s| unquote(s).unwrap_or_else(|| s.clone()).to_ascii_lowercase())
+                        .unwrap_or_else(|| "compression_only".into());
+                    match mode.as_str() {
+                        "compression_only" | "unilateral" | "contact" => {
+                            let pen = args
+                                .get("penalty")
+                                .map(|s| parse_value_with_unit(s, line_no + 1))
+                                .transpose()?
+                                .unwrap_or(1.0e4);
+                            statements.push(DslStatement::CompressionSupport {
+                                anchor,
+                                penalty_factor: pen,
+                            });
+                        }
+                        "fixed" => {
+                            statements.push(DslStatement::Fix {
+                                anchor,
+                                axes: [true, true, true],
+                            });
+                        }
+                        other => {
+                            return Err(VoigtError::Parse(format!(
+                                "Line {}: unknown support mode '{other}' (expected compression_only or fixed)",
+                                line_no + 1
+                            )));
+                        }
+                    }
                 }
                 "load" => {
                     let anchor = get_anchor(&args, line_no + 1)?;
@@ -288,6 +369,7 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
         cell_size_m,
         surface_snap,
         material_id,
+        orientation_deg,
         statements,
         solve,
     })
@@ -295,7 +377,7 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
 
 /// Execute a parsed DSL `SimulationSpec` end-to-end: build/load geometry -> mesh -> resolve semantic anchors -> solve!
 pub fn execute_spec(spec: SimulationSpec, base_dir: Option<&Path>) -> Result<ExecutedSimulation> {
-    let material = lookup_material(&spec.material_id)?;
+    let material = lookup_material(&spec.material_id)?.with_orientation_deg(spec.orientation_deg);
     let mesh_cfg = MesherConfig {
         element_kind: spec.element_kind,
         cell_size: spec.cell_size_m,
@@ -350,8 +432,9 @@ pub fn execute_spec(spec: SimulationSpec, base_dir: Option<&Path>) -> Result<Exe
         }
     };
 
-    // Resolve structural constraints, loads, thermal BCs, and point masses from statements
+    // Resolve structural constraints, unilateral supports, loads, thermal BCs, and point masses
     let mut constraints = Vec::new();
+    let mut compression_supports = Vec::new();
     let mut struct_loads = Vec::new();
     let mut thermal_bcs = Vec::new();
     let mut point_masses = Vec::new();
@@ -367,6 +450,16 @@ pub fn execute_spec(spec: SimulationSpec, base_dir: Option<&Path>) -> Result<Exe
                         values: [0.0, 0.0, 0.0],
                     });
                 }
+            }
+            DslStatement::CompressionSupport {
+                anchor,
+                penalty_factor,
+            } => {
+                let faces = resolve_anchor_faces(&mesh, &holes, anchor)?;
+                compression_supports.push(CompressionSupport {
+                    face_indices: faces,
+                    penalty_factor: *penalty_factor,
+                });
             }
             DslStatement::ForceLoad { anchor, force } => {
                 let faces = resolve_anchor_faces(&mesh, &holes, anchor)?;
@@ -443,8 +536,24 @@ pub fn execute_spec(spec: SimulationSpec, base_dir: Option<&Path>) -> Result<Exe
         SolveSpec::Static { .. } => {
             let mut prob = StaticProblem::new(material.clone());
             prob.constraints = constraints;
+            prob.compression_supports = compression_supports;
             prob.loads = struct_loads;
             SimulationOutcome::Static(solve_static(&mesh, &prob)?)
+        }
+        SolveSpec::Plastic {
+            steps, hardening, ..
+        } => {
+            let cfg = if *hardening >= 1.0 {
+                let mut c = PlasticConfig::from_tangent_ratio(material.youngs_modulus, 0.0, *steps);
+                c.hardening_modulus_pa = *hardening;
+                c
+            } else {
+                PlasticConfig::from_tangent_ratio(material.youngs_modulus, *hardening, *steps)
+            };
+            let mut prob = PlasticProblem::new(material.clone(), cfg);
+            prob.constraints = constraints;
+            prob.loads = struct_loads;
+            SimulationOutcome::Plastic(Box::new(solve_plastic(&mesh, &prob)?))
         }
         SolveSpec::Thermal => {
             let mut prob = ThermalProblem::new(material.clone());
@@ -821,6 +930,30 @@ fn parse_solve_expr(val: &str, line_no: usize) -> Result<SolveSpec> {
                     .unwrap_or(2.0);
                 Ok(SolveSpec::Static { target_fos: fos })
             }
+            "plastic" | "elastoplastic" | "elasto_plastic" | "j2" => {
+                let steps = map
+                    .get("steps")
+                    .map(|s| parse_value_with_unit(s, line_no))
+                    .transpose()?
+                    .unwrap_or(10.0) as usize;
+                let hardening = map
+                    .get("hardening")
+                    .or_else(|| map.get("h"))
+                    .map(|s| parse_value_with_unit(s, line_no))
+                    .transpose()?
+                    .unwrap_or(0.05);
+                let fos = map
+                    .get("safety_factor")
+                    .or_else(|| map.get("fos"))
+                    .map(|s| parse_value_with_unit(s, line_no))
+                    .transpose()?
+                    .unwrap_or(1.5);
+                Ok(SolveSpec::Plastic {
+                    steps: steps.max(1),
+                    hardening,
+                    target_fos: fos,
+                })
+            }
             "thermal" => Ok(SolveSpec::Thermal),
             "thermo_elastic" | "coupled" => {
                 let ref_t = map
@@ -882,6 +1015,11 @@ fn parse_solve_expr(val: &str, line_no: usize) -> Result<SolveSpec> {
     } else {
         match val.to_ascii_lowercase().as_str() {
             "static" => Ok(SolveSpec::Static { target_fos: 2.0 }),
+            "plastic" | "elastoplastic" | "j2" => Ok(SolveSpec::Plastic {
+                steps: 10,
+                hardening: 0.05,
+                target_fos: 1.5,
+            }),
             "thermal" => Ok(SolveSpec::Thermal),
             "modal" => Ok(SolveSpec::Modal {
                 num_modes: 4,
@@ -944,7 +1082,8 @@ pub fn parse_value_with_unit(raw: &str, line_no: usize) -> Result<f64> {
     })?;
     let unit = s[num_end..].trim();
     let mult = match unit {
-        "" | "m" | "N" | "Pa" | "W" | "C" | "degC" | "K" | "kg" | "Hz" | "W/m2" | "W/m2K" => 1.0,
+        "" | "m" | "N" | "Pa" | "W" | "C" | "degC" | "K" | "kg" | "Hz" | "W/m2" | "W/m2K"
+        | "deg" => 1.0,
         "mm" | "mN" | "g" => 1e-3,
         "cm" => 1e-2,
         "kN" | "kPa" | "kW" => 1e3,

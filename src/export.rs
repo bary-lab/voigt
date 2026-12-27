@@ -10,6 +10,7 @@ use crate::material::Material;
 use crate::math::Vec3;
 use crate::mesh::{Element, VolumeMesh};
 use crate::modal::ModalResult;
+use crate::plastic::PlasticResult;
 use crate::structural::StaticResult;
 use crate::thermal::ThermalResult;
 use crate::topopt::TopOptResult;
@@ -157,7 +158,7 @@ pub fn write_vtu(path: &Path, mesh: &VolumeMesh, fields: &VtuFields) -> Result<(
     Ok(())
 }
 
-/// Build VTU field bundle from a linear static structural result.
+/// Build VTU field bundle from a linear/orthotropic/contact static structural result.
 pub fn vtu_fields_from_static(res: &StaticResult) -> VtuFields {
     let vm_mpa: Vec<f64> = res.nodal_von_mises.iter().map(|&v| v * 1e-6).collect();
     let p1_mpa: Vec<f64> = res
@@ -167,15 +168,37 @@ pub fn vtu_fields_from_static(res: &StaticResult) -> VtuFields {
         .collect();
     let elem_vm_mpa: Vec<f64> = res.element_von_mises.iter().map(|&v| v * 1e-6).collect();
     let disp_mag_mm: Vec<f64> = res.displacements.iter().map(|d| d.norm() * 1e3).collect();
-    VtuFields {
-        point_scalars: vec![
-            ("VonMises_MPa".into(), vm_mpa),
-            ("PrincipalStress1_MPa".into(), p1_mpa),
-            ("DisplacementMag_mm".into(), disp_mag_mm),
-        ],
-        point_vectors: vec![("Displacement_m".into(), res.displacements.clone())],
-        cell_scalars: vec![("ElementVonMises_MPa".into(), elem_vm_mpa)],
+    let mut point_scalars = vec![
+        ("VonMises_MPa".into(), vm_mpa),
+        ("PrincipalStress1_MPa".into(), p1_mpa),
+        ("DisplacementMag_mm".into(), disp_mag_mm),
+    ];
+    if let Some(ref tw) = res.nodal_tsai_wu {
+        point_scalars.push(("TsaiWu_Index".into(), tw.clone()));
     }
+    let mut cell_scalars = vec![("ElementVonMises_MPa".into(), elem_vm_mpa)];
+    if !res.element_zz_error_pct.is_empty() {
+        cell_scalars.push(("ZZ_Error_Pct".into(), res.element_zz_error_pct.clone()));
+    }
+    VtuFields {
+        point_scalars,
+        point_vectors: vec![("Displacement_m".into(), res.displacements.clone())],
+        cell_scalars,
+    }
+}
+
+/// Build VTU field bundle from a nonlinear J2 elasto-plastic structural result.
+pub fn vtu_fields_from_plastic(res: &PlasticResult) -> VtuFields {
+    let mut f = vtu_fields_from_static(&res.static_result);
+    f.point_scalars.push((
+        "EquivalentPlasticStrain".into(),
+        res.nodal_eq_plastic_strain.clone(),
+    ));
+    f.cell_scalars.push((
+        "ElementEqPlasticStrain".into(),
+        res.element_eq_plastic_strain.clone(),
+    ));
+    f
 }
 
 /// Build VTU field bundle from thermal (and optional coupled static) results.
@@ -267,6 +290,42 @@ pub fn static_result_to_json(
             JsonValue::Number(round4(res.max_von_mises_pos.z * 1e3)),
         ]),
     );
+    m.insert(
+        "zz_error_pct".into(),
+        JsonValue::Number(round4(res.zz_error_pct)),
+    );
+    if mat.is_orthotropic() {
+        m.insert("orthotropic".into(), JsonValue::Bool(true));
+        m.insert(
+            "orientation_deg".into(),
+            JsonValue::Array(
+                mat.orientation_deg
+                    .iter()
+                    .map(|&a| JsonValue::Number(round4(a)))
+                    .collect(),
+            ),
+        );
+    }
+    if let Some(fi) = res.max_tsai_wu_index {
+        m.insert("max_tsai_wu_index".into(), JsonValue::Number(round4(fi)));
+    }
+    if let Some(sr) = res.min_tsai_wu_fos {
+        m.insert("min_tsai_wu_fos".into(), JsonValue::Number(round4(sr)));
+    }
+    if res.contact_iterations > 0 {
+        m.insert(
+            "contact_active_nodes".into(),
+            JsonValue::Number(res.contact_active_nodes as f64),
+        );
+        m.insert(
+            "contact_detached_nodes".into(),
+            JsonValue::Number(res.contact_detached_nodes as f64),
+        );
+        m.insert(
+            "contact_iterations".into(),
+            JsonValue::Number(res.contact_iterations as f64),
+        );
+    }
     m.insert("solver".into(), JsonValue::String(res.solver_name.clone()));
     m.insert(
         "iterations".into(),
@@ -280,6 +339,79 @@ pub fn static_result_to_json(
         "solve_time_ms".into(),
         JsonValue::Number(round4(res.solve_time_ms)),
     );
+    JsonValue::Object(m)
+}
+
+/// Serialize a nonlinear J2 elasto-plastic simulation summary to a structured JSON report.
+pub fn plastic_result_to_json(
+    model_name: &str,
+    mesh: &VolumeMesh,
+    mat: &Material,
+    res: &PlasticResult,
+) -> JsonValue {
+    let base = static_result_to_json(model_name, mesh, mat, &res.static_result);
+    let mut m = match base {
+        JsonValue::Object(map) => map,
+        _ => BTreeMap::new(),
+    };
+    m.insert(
+        "analysis".into(),
+        JsonValue::String("j2_elasto_plastic".into()),
+    );
+    m.insert(
+        "max_eq_plastic_strain".into(),
+        JsonValue::Number(round6(res.max_eq_plastic_strain)),
+    );
+    m.insert(
+        "plastic_zone_pct".into(),
+        JsonValue::Number(round4(res.plastic_zone_fraction * 100.0)),
+    );
+    m.insert(
+        "hardening_modulus_mpa".into(),
+        JsonValue::Number(round4(res.hardening_modulus_pa * 1e-6)),
+    );
+    m.insert(
+        "tangent_modulus_ratio".into(),
+        JsonValue::Number(round4(res.tangent_modulus_ratio)),
+    );
+    m.insert(
+        "total_nr_iterations".into(),
+        JsonValue::Number(res.total_nr_iterations as f64),
+    );
+    m.insert(
+        "total_time_ms".into(),
+        JsonValue::Number(round4(res.total_time_ms)),
+    );
+    let steps_arr: Vec<JsonValue> = res
+        .load_steps
+        .iter()
+        .map(|s| {
+            let mut sm = BTreeMap::new();
+            sm.insert("step".into(), JsonValue::Number(s.step as f64));
+            sm.insert(
+                "load_factor".into(),
+                JsonValue::Number(round4(s.load_factor)),
+            );
+            sm.insert(
+                "max_displacement_mm".into(),
+                JsonValue::Number(round6(s.max_displacement * 1e3)),
+            );
+            sm.insert(
+                "max_von_mises_mpa".into(),
+                JsonValue::Number(round4(s.max_von_mises * 1e-6)),
+            );
+            sm.insert(
+                "max_eq_plastic_strain".into(),
+                JsonValue::Number(round6(s.max_eq_plastic_strain)),
+            );
+            sm.insert(
+                "nr_iterations".into(),
+                JsonValue::Number(s.nr_iterations as f64),
+            );
+            JsonValue::Object(sm)
+        })
+        .collect();
+    m.insert("load_steps".into(), JsonValue::Array(steps_arr));
     JsonValue::Object(m)
 }
 

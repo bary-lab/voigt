@@ -7,8 +7,9 @@ use crate::dsl::{SimulationOutcome, SolveSpec, execute_spec, parse_dsl};
 use crate::element::audit_mesh_quality;
 use crate::error::{Result, VoigtError};
 use crate::export::{
-    modal_result_to_json, static_result_to_json, thermal_result_to_json, topopt_result_to_json,
-    vtu_fields_from_modal, vtu_fields_from_static, vtu_fields_from_thermal, write_vtu,
+    modal_result_to_json, plastic_result_to_json, static_result_to_json, thermal_result_to_json,
+    topopt_result_to_json, vtu_fields_from_modal, vtu_fields_from_plastic, vtu_fields_from_static,
+    vtu_fields_from_thermal, write_vtu,
 };
 use crate::geometry::{TriMesh, builtin_part};
 use crate::json::{JsonValue, parse_json};
@@ -17,8 +18,8 @@ use crate::mesh::ElementKind;
 use crate::mesher::{MesherConfig, mesh_parametric_part, mesh_trimesh, volume_mesh_to_trimesh};
 use crate::render::Colormap;
 use crate::report_gfx::{
-    ViewAngle, render_modal_gallery_png, render_static_report_png, render_thermal_coupled_png,
-    render_topopt_comparison_png,
+    ViewAngle, render_modal_gallery_png, render_plastic_report_png, render_static_report_png,
+    render_thermal_coupled_png, render_topopt_comparison_png,
 };
 
 /// Run the Voigt Slim 5-Tool MCP JSON-RPC 2.0 server over stdin/stdout.
@@ -133,7 +134,7 @@ fn mcp_tools_list() -> JsonValue {
         ),
         tool_schema(
             "voigt_solve",
-            "Run 3D linear static, steady thermal, thermo-elastic, modal eigenvalue, or SIMP topology optimization from a compact Voigt DSL script; optionally export VTU/JSON/STL.",
+            "Run 3D linear/orthotropic static (with Tsai-Wu, compression-only contact & ZZ error), J2 elasto-plastic, steady thermal, thermo-elastic, modal eigenvalue, or SIMP topology optimization from a compact Voigt DSL script; optionally export VTU/JSON/STL.",
             &[
                 ("dsl", "string", "Compact Voigt .vgt simulation DSL script"),
                 ("out_vtu", "string", "Optional path to export ParaView .vtu file"),
@@ -153,7 +154,7 @@ fn mcp_tools_list() -> JsonValue {
         ),
         tool_schema(
             "voigt_eval",
-            "Run deterministic AI structural engineering audit: computes max Von Mises stress, yield ratio, min Safety Factor, 3D hotspot coordinates, Kt, and quantitative thicken/fillet/material-swap redesign recommendations.",
+            "Run deterministic AI structural engineering audit: computes max Von Mises, Tsai-Wu failure index, equivalent plastic strain, ZZ discretization error eta%, min Safety Factor, 3D hotspot coordinates, Kt, and quantitative redesign recommendations.",
             &[("dsl", "string", "Compact Voigt .vgt simulation DSL script")],
             &["dsl"],
         ),
@@ -393,6 +394,9 @@ fn tool_solve(args: &JsonValue) -> Result<JsonValue> {
             SimulationOutcome::Static(r) => {
                 write_vtu(Path::new(vtu_path), &exec.mesh, &vtu_fields_from_static(r))?;
             }
+            SimulationOutcome::Plastic(pl) => {
+                write_vtu(Path::new(vtu_path), &exec.mesh, &vtu_fields_from_plastic(pl))?;
+            }
             SimulationOutcome::Thermal(th) => {
                 write_vtu(
                     Path::new(vtu_path),
@@ -431,6 +435,9 @@ fn tool_solve(args: &JsonValue) -> Result<JsonValue> {
     let report = match &exec.outcome {
         SimulationOutcome::Static(r) => {
             static_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, r)
+        }
+        SimulationOutcome::Plastic(pl) => {
+            plastic_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, pl)
         }
         SimulationOutcome::Thermal(th) => {
             thermal_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, th, None)
@@ -486,6 +493,17 @@ fn tool_render(args: &JsonValue) -> Result<JsonValue> {
                 view,
                 cm,
                 None,
+            )?;
+        }
+        SimulationOutcome::Plastic(pl) => {
+            render_plastic_report_png(
+                path,
+                &exec.spec.name.to_uppercase(),
+                &exec.mesh,
+                &exec.material,
+                pl,
+                view,
+                cm,
             )?;
         }
         SimulationOutcome::ThermoElastic(th, st) => {

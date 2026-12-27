@@ -76,7 +76,7 @@ pub fn tet10_shape(xi: f64, eta: f64, zeta: f64) -> ([f64; 10], [[f64; 3]; 10]) 
 /// Compute 3x3 Jacobian matrix J = [dx/dxi, dy/dxi, dz/dxi; dx/deta, ...; dx/dzeta, ...]
 /// so that dN/d(xi,eta,zeta) = J * dN/d(x,y,z) => dN/d(x,y,z) = J^{-1} * dN/d(xi,eta,zeta).
 #[inline]
-fn jacobian_from_dn(coords: &[Vec3], dn: &[[f64; 3]]) -> Mat3 {
+pub(crate) fn jacobian_from_dn(coords: &[Vec3], dn: &[[f64; 3]]) -> Mat3 {
     let mut j = [[0.0; 3]; 3];
     for (p, d) in coords.iter().zip(dn.iter()) {
         j[0][0] += d[0] * p.x;
@@ -92,52 +92,52 @@ fn jacobian_from_dn(coords: &[Vec3], dn: &[[f64; 3]]) -> Mat3 {
     Mat3(j)
 }
 
-/// Accumulate `w * B^T * D * B` into a flat row-major symmetric element stiffness matrix `ke` (size (3*m) x (3*m)).
-/// `grads` holds `[dN_a/dx, dN_a/dy, dN_a/dz]` for each shape function `a` (0..m).
+/// Accumulate `w * B^T * D * B` into a flat row-major symmetric element stiffness matrix `ke` (size (3*m) x (3*m))
+/// for ANY general symmetric 6x6 constitutive matrix `d` (isotropic, 3D orthotropic, rotated anisotropic, or J2 tangent C^ep).
+/// `grads` holds `[dN_a/dx, dN_a/dy, dN_a/dz]` for each shape function `a` (0..m, m <= 11).
 #[inline]
-fn accumulate_btdb(
+pub(crate) fn accumulate_btdb(
     ke: &mut [f64],
     m: usize,
     grads: &[[f64; 3]],
     d: &[[f64; 6]; 6],
     weight: f64,
 ) {
+    debug_assert!(m <= 11);
     let dim = 3 * m;
-    // Precompute D * B_col for each shape function a (3 columns per node -> 6x3 block)
-    // Using sparsity of 3D strain-displacement matrix B_a:
-    // B_a = [ gx  0   0  ]
+    // Precompute DB_b = D * B_b (6x3) for each shape function b in 0..m.
+    // B_b = [ gx  0   0  ]
     //       [ 0   gy  0  ]
     //       [ 0   0   gz ]
     //       [ gy  gx  0  ]
     //       [ 0   gz  gy ]
     //       [ gz  0   gx ]
-    let d11 = d[0][0];
-    let d12 = d[0][1];
-    let g = d[3][3];
+    let mut db = [[[0.0_f64; 3]; 6]; 11];
+    for (b, &[gx, gy, gz]) in grads.iter().enumerate().take(m) {
+        for r in 0..6 {
+            let dr = &d[r];
+            db[b][r][0] = dr[0] * gx + dr[3] * gy + dr[5] * gz;
+            db[b][r][1] = dr[1] * gy + dr[3] * gx + dr[4] * gz;
+            db[b][r][2] = dr[2] * gz + dr[4] * gy + dr[5] * gx;
+        }
+    }
 
-    for a in 0..m {
-        let [gax, gay, gaz] = grads[a];
-        // Columns of D * B_a:
-        // col 0 (ux): [d11*gax, d12*gax, d12*gax, g*gay, 0, g*gaz]
-        // col 1 (uy): [d12*gay, d11*gay, d12*gay, g*gax, g*gaz, 0]
-        // col 2 (uz): [d12*gaz, d12*gaz, d11*gaz, 0, g*gay, g*gax]
-        for (b, &[gbx, gby, gbz]) in grads.iter().enumerate().take(m).skip(a) {
-
-            // K_ab = B_a^T * (D * B_b) * weight
-            let k00 = (d11 * gax * gbx + g * (gay * gby + gaz * gbz)) * weight;
-            let k01 = (d12 * gax * gby + g * gay * gbx) * weight;
-            let k02 = (d12 * gax * gbz + g * gaz * gbx) * weight;
-
-            let k10 = (d12 * gay * gbx + g * gax * gby) * weight;
-            let k11 = (d11 * gay * gby + g * (gax * gbx + gaz * gbz)) * weight;
-            let k12 = (d12 * gay * gbz + g * gaz * gby) * weight;
-
-            let k20 = (d12 * gaz * gbx + g * gax * gbz) * weight;
-            let k21 = (d12 * gaz * gby + g * gay * gbz) * weight;
-            let k22 = (d11 * gaz * gbz + g * (gax * gbx + gay * gby)) * weight;
-
-            let r0 = 3 * a;
+    for (a, &[gax, gay, gaz]) in grads.iter().enumerate().take(m) {
+        let r0 = 3 * a;
+        for (b, dbb) in db.iter().enumerate().take(m).skip(a) {
             let c0 = 3 * b;
+            let k00 = (gax * dbb[0][0] + gay * dbb[3][0] + gaz * dbb[5][0]) * weight;
+            let k01 = (gax * dbb[0][1] + gay * dbb[3][1] + gaz * dbb[5][1]) * weight;
+            let k02 = (gax * dbb[0][2] + gay * dbb[3][2] + gaz * dbb[5][2]) * weight;
+
+            let k10 = (gay * dbb[1][0] + gax * dbb[3][0] + gaz * dbb[4][0]) * weight;
+            let k11 = (gay * dbb[1][1] + gax * dbb[3][1] + gaz * dbb[4][1]) * weight;
+            let k12 = (gay * dbb[1][2] + gax * dbb[3][2] + gaz * dbb[4][2]) * weight;
+
+            let k20 = (gaz * dbb[2][0] + gay * dbb[4][0] + gax * dbb[5][0]) * weight;
+            let k21 = (gaz * dbb[2][1] + gay * dbb[4][1] + gax * dbb[5][1]) * weight;
+            let k22 = (gaz * dbb[2][2] + gay * dbb[4][2] + gax * dbb[5][2]) * weight;
+
             ke[r0 * dim + c0] += k00;
             ke[r0 * dim + c0 + 1] += k01;
             ke[r0 * dim + c0 + 2] += k02;
@@ -377,15 +377,22 @@ pub fn element_structural_stiffness(
 }
 
 /// Compute element structural thermal load vector f_th = integral(B^T * D * eps_th) dV
-/// where eps_th = alpha * (T - T_ref) * [1, 1, 1, 0, 0, 0]^T.
+/// where eps_th = alpha * (T - T_ref) * [1, 1, 1, 0, 0, 0]^T. Works for isotropic and orthotropic D!
 pub fn element_thermal_load(
     elem: &Element,
     nodes: &[Vec3],
     mat: &Material,
     nodal_delta_t: &[f64],
 ) -> Result<Vec<f64>> {
-    // D * [1, 1, 1, 0, 0, 0]^T = (E / (1 - 2*nu)) * [1, 1, 1, 0, 0, 0]^T = 3 * K_bulk * [1, 1, 1, 0, 0, 0]^T
-    let coeff = mat.youngs_modulus * mat.thermal_expansion / (1.0 - 2.0 * mat.poissons_ratio);
+    let d = mat.elasticity_matrix_voigt();
+    let alpha = mat.thermal_expansion;
+    // s_unit = D * [alpha, alpha, alpha, 0, 0, 0]^T
+    let s_unit: [f64; 6] = std::array::from_fn(|r| (d[r][0] + d[r][1] + d[r][2]) * alpha);
+    let accum_bts = |f: &mut [f64], i: usize, g: [f64; 3], scale: f64| {
+        f[3 * i] += (g[0] * s_unit[0] + g[1] * s_unit[3] + g[2] * s_unit[5]) * scale;
+        f[3 * i + 1] += (g[1] * s_unit[1] + g[0] * s_unit[3] + g[2] * s_unit[4]) * scale;
+        f[3 * i + 2] += (g[2] * s_unit[2] + g[1] * s_unit[4] + g[0] * s_unit[5]) * scale;
+    };
     match *elem {
         Element::Tet4(n) => {
             let p = [nodes[n[0]], nodes[n[1]], nodes[n[2]], nodes[n[3]]];
@@ -401,13 +408,10 @@ pub fn element_thermal_load(
             let vol = det / 6.0;
             let dt_avg =
                 0.25 * (nodal_delta_t[n[0]] + nodal_delta_t[n[1]] + nodal_delta_t[n[2]] + nodal_delta_t[n[3]]);
-            let s_th = coeff * dt_avg * vol;
+            let scale = dt_avg * vol;
             let mut f = vec![0.0; 12];
-            for i in 0..4 {
-                let g = j_inv.mul_vec(dn_ref[i]);
-                f[3 * i] = g[0] * s_th;
-                f[3 * i + 1] = g[1] * s_th;
-                f[3 * i + 2] = g[2] * s_th;
+            for (i, dn) in dn_ref.iter().enumerate() {
+                accum_bts(&mut f, i, j_inv.mul_vec(*dn), scale);
             }
             Ok(f)
         }
@@ -423,12 +427,9 @@ pub fn element_thermal_load(
                 for i in 0..10 {
                     dt += sf[i] * nodal_delta_t[n[i]];
                 }
-                let s_th = coeff * dt * det * w;
-                for i in 0..10 {
-                    let g = j_inv.mul_vec(dn[i]);
-                    f[3 * i] += g[0] * s_th;
-                    f[3 * i + 1] += g[1] * s_th;
-                    f[3 * i + 2] += g[2] * s_th;
+                let scale = dt * det * w;
+                for (i, dnv) in dn.iter().enumerate() {
+                    accum_bts(&mut f, i, j_inv.mul_vec(*dnv), scale);
                 }
             }
             Ok(f)
@@ -449,12 +450,9 @@ pub fn element_thermal_load(
                         for i in 0..8 {
                             dt += sf[i] * nodal_delta_t[n[i]];
                         }
-                        let s_th = coeff * dt * det;
-                        for i in 0..8 {
-                            let g = j_inv.mul_vec(dn[i]);
-                            f[3 * i] += g[0] * s_th;
-                            f[3 * i + 1] += g[1] * s_th;
-                            f[3 * i + 2] += g[2] * s_th;
+                        let scale = dt * det;
+                        for (i, dnv) in dn.iter().enumerate() {
+                            accum_bts(&mut f, i, j_inv.mul_vec(*dnv), scale);
                         }
                     }
                 }
@@ -707,7 +705,7 @@ pub fn element_thermal_matrices(
 
 /// Evaluate strain [exx, eyy, ezz, gxy, gyz, gzx] from nodal displacements `u` and shape gradients.
 #[inline]
-fn eval_strain(grads: &[[f64; 3]], elem_nodes: &[usize], u: &[f64]) -> [f64; 6] {
+pub(crate) fn eval_strain(grads: &[[f64; 3]], elem_nodes: &[usize], u: &[f64]) -> [f64; 6] {
     let mut eps = [0.0; 6];
     for (&ni, g) in elem_nodes.iter().zip(grads.iter()) {
         let ux = u[3 * ni];
@@ -1179,6 +1177,251 @@ pub fn element_geometric_stiffness(
             Ok(kg)
         }
     }
+}
+
+/// Evaluate quadratic form v^T * S * v for a 6-component Voigt stress vector and 6x6 compliance S.
+#[inline]
+fn energy_density_voigt(v: &[f64; 6], s: &[[f64; 6]; 6]) -> f64 {
+    let mut sum = 0.0;
+    for i in 0..6 {
+        let mut row = 0.0;
+        for j in 0..6 {
+            row += s[i][j] * v[j];
+        }
+        sum += v[i] * row;
+    }
+    sum.max(0.0)
+}
+
+/// Zienkiewicz-Zhu (ZZ) Superconvergent Patch / Nodal-Averaging Stress Energy-Norm Error Estimator.
+/// Integrates ||sigma* - sigma_h||_E over all elements using exact compliance S = D^{-1} (isotropic or orthotropic).
+/// Returns `(global_eta_pct, element_eta_pct)`.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_zz_error_estimator(
+    mesh: &VolumeMesh,
+    mat: &Material,
+    d: &[[f64; 6]; 6],
+    u: &[f64],
+    nodal_stresses: &[StressTensor],
+    nodal_delta_t: Option<&[f64]>,
+    incompatible_modes: bool,
+    scale_per_elem: Option<&[f64]>,
+) -> Result<(f64, Vec<f64>)> {
+    let s_comp = mat.compliance_matrix_voigt();
+    let n_elem = mesh.num_elements();
+    let mut elem_e_sq = vec![0.0; n_elem];
+    let mut total_e_sq = 0.0;
+    let mut total_u_sq = 0.0;
+
+    for (ei, elem) in mesh.elements.iter().enumerate() {
+        let scale = scale_per_elem.map(|s| s[ei]).unwrap_or(1.0);
+        if scale <= 1e-12 {
+            continue;
+        }
+        let inv_scale = 1.0 / scale;
+        let mut e_sq = 0.0;
+        let mut u_sq = 0.0;
+
+        match *elem {
+            Element::Tet4(n) => {
+                let p = [
+                    mesh.nodes[n[0]],
+                    mesh.nodes[n[1]],
+                    mesh.nodes[n[2]],
+                    mesh.nodes[n[3]],
+                ];
+                let dn_ref = [
+                    [-1.0, -1.0, -1.0],
+                    [1.0, 0.0, 0.0],
+                    [0.0, 1.0, 0.0],
+                    [0.0, 0.0, 1.0],
+                ];
+                if let Some((j_inv, det)) = jacobian_from_dn(&p, &dn_ref).inverse() {
+                    let mut grads = [[0.0; 3]; 4];
+                    for i in 0..4 {
+                        grads[i] = j_inv.mul_vec(dn_ref[i]);
+                    }
+                    let eps = eval_strain(&grads, &n, u);
+                    let dt = nodal_delta_t
+                        .map(|t| 0.25 * (t[n[0]] + t[n[1]] + t[n[2]] + t[n[3]]))
+                        .unwrap_or(0.0);
+                    let sh = stress_from_strain(d, eps, mat.thermal_expansion * dt)
+                        .voigt
+                        .map(|v| v * scale);
+                    // Integrate linear sigma* over tet using 4-pt Gauss quadrature
+                    for (gp, w) in tet_gauss_4() {
+                        let l = [1.0 - gp[0] - gp[1] - gp[2], gp[0], gp[1], gp[2]];
+                        let mut s_star = [0.0; 6];
+                        for a in 0..4 {
+                            for (dst, &sv) in s_star.iter_mut().zip(nodal_stresses[n[a]].voigt.iter())
+                            {
+                                *dst += l[a] * sv;
+                            }
+                        }
+                        let diff: [f64; 6] = std::array::from_fn(|k| s_star[k] - sh[k]);
+                        let wt = det.abs() * w * inv_scale;
+                        e_sq += wt * energy_density_voigt(&diff, &s_comp);
+                        u_sq += wt * energy_density_voigt(&sh, &s_comp);
+                    }
+                }
+            }
+            Element::Tet10(n) => {
+                let p: [Vec3; 10] = std::array::from_fn(|i| mesh.nodes[n[i]]);
+                for (gp, w) in tet_gauss_4() {
+                    let (sf, dn) = tet10_shape(gp[0], gp[1], gp[2]);
+                    if let Some((j_inv, det)) = jacobian_from_dn(&p, &dn).inverse() {
+                        let mut grads = [[0.0; 3]; 10];
+                        for i in 0..10 {
+                            grads[i] = j_inv.mul_vec(dn[i]);
+                        }
+                        let dt = nodal_delta_t
+                            .map(|t| (0..10).map(|i| sf[i] * t[n[i]]).sum())
+                            .unwrap_or(0.0);
+                        let sh = stress_from_strain(
+                            d,
+                            eval_strain(&grads, &n, u),
+                            mat.thermal_expansion * dt,
+                        )
+                        .voigt
+                        .map(|v| v * scale);
+                        let mut s_star = [0.0; 6];
+                        for a in 0..10 {
+                            for (dst, &sv) in s_star.iter_mut().zip(nodal_stresses[n[a]].voigt.iter())
+                            {
+                                *dst += sf[a] * sv;
+                            }
+                        }
+                        let diff: [f64; 6] = std::array::from_fn(|k| s_star[k] - sh[k]);
+                        let wt = det.abs() * w * inv_scale;
+                        e_sq += wt * energy_density_voigt(&diff, &s_comp);
+                        u_sq += wt * energy_density_voigt(&sh, &s_comp);
+                    }
+                }
+            }
+            Element::Hex8(n) => {
+                let p: [Vec3; 8] = std::array::from_fn(|i| mesh.nodes[n[i]]);
+                let (_, dn0) = hex8_shape(0.0, 0.0, 0.0);
+                let Some((j0_inv, det0)) = jacobian_from_dn(&p, &dn0).inverse() else {
+                    continue;
+                };
+                let mut a_dofs = [0.0; 9];
+                if incompatible_modes {
+                    let mut k_full = vec![0.0; 33 * 33];
+                    for &xi in &GAUSS_2_PTS {
+                        for &eta in &GAUSS_2_PTS {
+                            for &zeta in &GAUSS_2_PTS {
+                                let (_, dn) = hex8_shape(xi, eta, zeta);
+                                if let Some((j_inv, det)) = jacobian_from_dn(&p, &dn).inverse() {
+                                    let mut grads = [[0.0; 3]; 11];
+                                    for i in 0..8 {
+                                        grads[i] = j_inv.mul_vec(dn[i]);
+                                    }
+                                    let sc = det0 / det;
+                                    let dm = [
+                                        [-2.0 * xi, 0.0, 0.0],
+                                        [0.0, -2.0 * eta, 0.0],
+                                        [0.0, 0.0, -2.0 * zeta],
+                                    ];
+                                    for b in 0..3 {
+                                        let g = j0_inv.mul_vec(dm[b]);
+                                        grads[8 + b] = [g[0] * sc, g[1] * sc, g[2] * sc];
+                                    }
+                                    accumulate_btdb(&mut k_full, 11, &grads, d, det);
+                                }
+                            }
+                        }
+                    }
+                    let mut k_aa = vec![0.0; 9 * 9];
+                    let mut rhs = [0.0; 9];
+                    for i in 0..9 {
+                        for j in 0..9 {
+                            k_aa[i * 9 + j] = k_full[(24 + i) * 33 + (24 + j)];
+                        }
+                        let mut sum = 0.0;
+                        for c in 0..8 {
+                            let base = 3 * c;
+                            sum += k_full[(24 + i) * 33 + base] * u[3 * n[c]]
+                                + k_full[(24 + i) * 33 + base + 1] * u[3 * n[c] + 1]
+                                + k_full[(24 + i) * 33 + base + 2] * u[3 * n[c] + 2];
+                        }
+                        rhs[i] = -sum;
+                    }
+                    if let Some(sol) = dense_cholesky_solve(9, &k_aa, &rhs) {
+                        a_dofs.copy_from_slice(&sol);
+                    }
+                }
+
+                for &[si, ei_s, zi] in &HEX8_CORNERS {
+                    let xi = si * GAUSS_2_PTS[1];
+                    let eta = ei_s * GAUSS_2_PTS[1];
+                    let zeta = zi * GAUSS_2_PTS[1];
+                    let (sf, dn) = hex8_shape(xi, eta, zeta);
+                    let (j_inv, det) = jacobian_from_dn(&p, &dn)
+                        .inverse()
+                        .unwrap_or((j0_inv, det0));
+                    let mut grads = [[0.0; 3]; 8];
+                    for i in 0..8 {
+                        grads[i] = j_inv.mul_vec(dn[i]);
+                    }
+                    let mut eps = eval_strain(&grads, &n, u);
+                    if incompatible_modes {
+                        let sc = det0 / det;
+                        let dm = [
+                            [-2.0 * xi, 0.0, 0.0],
+                            [0.0, -2.0 * eta, 0.0],
+                            [0.0, 0.0, -2.0 * zeta],
+                        ];
+                        for b in 0..3 {
+                            let g = j0_inv.mul_vec(dm[b]);
+                            let gx = g[0] * sc;
+                            let gy = g[1] * sc;
+                            let gz = g[2] * sc;
+                            let ax = a_dofs[3 * b];
+                            let ay = a_dofs[3 * b + 1];
+                            let az = a_dofs[3 * b + 2];
+                            eps[0] += gx * ax;
+                            eps[1] += gy * ay;
+                            eps[2] += gz * az;
+                            eps[3] += gy * ax + gx * ay;
+                            eps[4] += gz * ay + gy * az;
+                            eps[5] += gz * ax + gx * az;
+                        }
+                    }
+                    let dt = nodal_delta_t
+                        .map(|t| (0..8).map(|i| sf[i] * t[n[i]]).sum())
+                        .unwrap_or(0.0);
+                    let sh = stress_from_strain(d, eps, mat.thermal_expansion * dt)
+                        .voigt
+                        .map(|v| v * scale);
+                    let mut s_star = [0.0; 6];
+                    for a in 0..8 {
+                        for (dst, &sv) in s_star.iter_mut().zip(nodal_stresses[n[a]].voigt.iter()) {
+                            *dst += sf[a] * sv;
+                        }
+                    }
+                    let diff: [f64; 6] = std::array::from_fn(|k| s_star[k] - sh[k]);
+                    let wt = det.abs() * inv_scale;
+                    e_sq += wt * energy_density_voigt(&diff, &s_comp);
+                    u_sq += wt * energy_density_voigt(&sh, &s_comp);
+                }
+            }
+        }
+        elem_e_sq[ei] = e_sq;
+        total_e_sq += e_sq;
+        total_u_sq += u_sq;
+    }
+
+    let denom_sq = total_u_sq + total_e_sq;
+    if denom_sq <= 1e-30 {
+        return Ok((0.0, vec![0.0; n_elem]));
+    }
+    let global_eta_pct = (total_e_sq / denom_sq).sqrt() * 100.0;
+    let avg_elem_u = (denom_sq / n_elem.max(1) as f64).max(1e-30);
+    let elem_eta_pct = elem_e_sq
+        .into_iter()
+        .map(|es| (es / avg_elem_u).sqrt() * 100.0)
+        .collect();
+    Ok((global_eta_pct, elem_eta_pct))
 }
 
 #[cfg(test)]

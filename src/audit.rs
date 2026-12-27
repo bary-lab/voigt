@@ -6,6 +6,7 @@ use crate::material::{Material, builtin_materials};
 use crate::math::Vec3;
 use crate::mesh::VolumeMesh;
 use crate::modal::ModalResult;
+use crate::plastic::PlasticResult;
 use crate::structural::StaticResult;
 use crate::thermal::ThermalResult;
 
@@ -63,6 +64,10 @@ pub struct EngineeringAudit {
     pub max_von_mises_mpa: Option<f64>,
     pub max_displacement_mm: Option<f64>,
     pub stress_concentration_est: Option<f64>,
+    pub zz_error_pct: Option<f64>,
+    pub max_tsai_wu_index: Option<f64>,
+    pub max_eq_plastic_strain: Option<f64>,
+    pub plastic_zone_pct: Option<f64>,
     pub max_temp_c: Option<f64>,
     pub thermal_margin_c: Option<f64>,
     pub first_natural_freq_hz: Option<f64>,
@@ -100,6 +105,18 @@ impl EngineeringAudit {
         }
         if let Some(v) = self.stress_concentration_est {
             m.insert("stress_concentration_kt_est".into(), JsonValue::Number(r4(v)));
+        }
+        if let Some(v) = self.zz_error_pct {
+            m.insert("zz_error_pct".into(), JsonValue::Number(r4(v)));
+        }
+        if let Some(v) = self.max_tsai_wu_index {
+            m.insert("max_tsai_wu_index".into(), JsonValue::Number(r4(v)));
+        }
+        if let Some(v) = self.max_eq_plastic_strain {
+            m.insert("max_eq_plastic_strain".into(), JsonValue::Number(r4(v)));
+        }
+        if let Some(v) = self.plastic_zone_pct {
+            m.insert("plastic_zone_pct".into(), JsonValue::Number(r2(v)));
         }
         if let Some(v) = self.max_temp_c {
             m.insert("max_temp_c".into(), JsonValue::Number(r4(v)));
@@ -181,6 +198,13 @@ pub fn audit_executed_simulation(exec: &ExecutedSimulation) -> EngineeringAudit 
                 _ => 2.0,
             };
             audit_static(&exec.spec.name, &exec.mesh, &exec.material, res, target)
+        }
+        SimulationOutcome::Plastic(pl) => {
+            let target = match exec.spec.solve {
+                SolveSpec::Plastic { target_fos, .. } => target_fos,
+                _ => 1.5,
+            };
+            audit_plastic(&exec.spec.name, &exec.mesh, &exec.material, pl, target)
         }
         SimulationOutcome::Thermal(th) => {
             audit_thermal(&exec.spec.name, &exec.mesh, &exec.material, th, None, 2.0)
@@ -394,9 +418,53 @@ pub fn audit_static(
         }
     }
 
+    if let Some(fi) = res.max_tsai_wu_index {
+        if fi >= 1.0 / (target_fos * target_fos) {
+            recs.push(RedesignAction {
+                category: "COMPOSITE_LAYUP".into(),
+                priority: if fi >= 1.0 { "CRITICAL" } else { "RECOMMENDED" }.into(),
+                summary: format!(
+                    "Anisotropic Tsai-Wu failure index FI = {fi:.3} (FoS = {:.2}x); align principal fibers/print layers with peak load path",
+                    res.min_tsai_wu_fos.unwrap_or(fos)
+                ),
+                quantitative_detail: format!(
+                    "Orthotropic {} exhibits directional strength sensitivity (orientation {:?} deg). Re-orienting build/fiber axes or switching to CFRP_Woven eliminates transverse/Z-interlayer delamination.",
+                    mat.id, mat.orientation_deg
+                ),
+            });
+        }
+    }
+
+    if res.zz_error_pct > 10.0 {
+        recs.push(RedesignAction {
+            category: "MESH_REFINE".into(),
+            priority: if res.zz_error_pct > 20.0 {
+                "CRITICAL"
+            } else {
+                "RECOMMENDED"
+            }
+            .into(),
+            summary: format!(
+                "Zienkiewicz-Zhu discretization error eta = {:.1}% (> 10% target); refine mesh size by 0.6x or switch to TET10",
+                res.zz_error_pct
+            ),
+            quantitative_detail: format!(
+                "High stress-gradient discontinuity detected across elements (ZZ energy-norm error {:.2}%). Reducing cell size cuts discretization error roughly linearly for HEX8 and quadratically for TET10.",
+                res.zz_error_pct
+            ),
+        });
+    }
+
     EngineeringAudit {
         model_name: model_name.into(),
-        analysis: "linear_static".into(),
+        analysis: if res.contact_iterations > 0 {
+            "static_compression_contact"
+        } else if mat.is_orthotropic() {
+            "orthotropic_static"
+        } else {
+            "linear_static"
+        }
+        .into(),
         verdict,
         score_0_100: score,
         target_safety_factor: target_fos,
@@ -405,6 +473,10 @@ pub fn audit_static(
         max_von_mises_mpa: Some(max_vm_mpa),
         max_displacement_mm: Some(max_disp_mm),
         stress_concentration_est: Some(kt_est),
+        zz_error_pct: Some(res.zz_error_pct),
+        max_tsai_wu_index: res.max_tsai_wu_index,
+        max_eq_plastic_strain: None,
+        plastic_zone_pct: None,
         max_temp_c: None,
         thermal_margin_c: None,
         first_natural_freq_hz: None,
@@ -412,6 +484,64 @@ pub fn audit_static(
         recommendations: recs,
         material_alternatives: alts,
     }
+}
+
+/// Deterministic AI Engineering Audit for Nonlinear J2 Elasto-Plastic Simulations.
+pub fn audit_plastic(
+    model_name: &str,
+    mesh: &VolumeMesh,
+    mat: &Material,
+    pl: &PlasticResult,
+    target_fos: f64,
+) -> EngineeringAudit {
+    let mut base = audit_static(model_name, mesh, mat, &pl.static_result, target_fos);
+    base.analysis = "j2_elasto_plastic".into();
+    base.max_eq_plastic_strain = Some(pl.max_eq_plastic_strain);
+    base.plastic_zone_pct = Some(pl.plastic_zone_fraction * 100.0);
+
+    if pl.max_eq_plastic_strain > 0.02 {
+        base.verdict = AuditVerdict::Fail;
+        base.score_0_100 = base.score_0_100.min(35);
+        base.recommendations.insert(
+            0,
+            RedesignAction {
+                category: "PLASTIC_YIELD".into(),
+                priority: "CRITICAL".into(),
+                summary: format!(
+                    "Excessive permanent plastic strain eps_p = {:.3}% ({:.1}% volume yielded)",
+                    pl.max_eq_plastic_strain * 100.0,
+                    pl.plastic_zone_fraction * 100.0
+                ),
+                quantitative_detail: format!(
+                    "J2 elasto-plastic solve exceeded 2.0% plastic strain limit over {:.1}% of volume ({} Newton iterations). Reinforce plastic hinge zone or upgrade to higher-yield alloy.",
+                    pl.plastic_zone_fraction * 100.0,
+                    pl.total_nr_iterations
+                ),
+            },
+        );
+    } else if pl.max_eq_plastic_strain > 1e-5 {
+        if base.verdict == AuditVerdict::Pass {
+            base.verdict = AuditVerdict::Warning;
+            base.score_0_100 = base.score_0_100.min(78);
+        }
+        base.recommendations.insert(
+            0,
+            RedesignAction {
+                category: "LOCAL_PLASTICITY".into(),
+                priority: "RECOMMENDED".into(),
+                summary: format!(
+                    "Localized yielding detected: max eps_p = {:.4}% ({:.2}% volume yielded)",
+                    pl.max_eq_plastic_strain * 100.0,
+                    pl.plastic_zone_fraction * 100.0
+                ),
+                quantitative_detail: format!(
+                    "Structure remains stable under isotropic hardening (Et/E = {:.1}%), but permanent set will remain after unloading.",
+                    pl.tangent_modulus_ratio * 100.0
+                ),
+            },
+        );
+    }
+    base
 }
 
 /// Deterministic Thermal & Thermo-Elastic Engineering Audit.
@@ -503,6 +633,10 @@ pub fn audit_thermal(
         max_von_mises_mpa: coupled_static.map(|s| s.max_von_mises * 1e-6),
         max_displacement_mm: coupled_static.map(|s| s.max_displacement * 1e3),
         stress_concentration_est: None,
+        zz_error_pct: coupled_static.map(|s| s.zz_error_pct),
+        max_tsai_wu_index: coupled_static.and_then(|s| s.max_tsai_wu_index),
+        max_eq_plastic_strain: None,
+        plastic_zone_pct: None,
         max_temp_c: Some(th.max_temp_c),
         thermal_margin_c: Some(margin_c),
         first_natural_freq_hz: None,
@@ -595,6 +729,10 @@ pub fn audit_modal(
         max_von_mises_mpa: None,
         max_displacement_mm: None,
         stress_concentration_est: None,
+        zz_error_pct: None,
+        max_tsai_wu_index: None,
+        max_eq_plastic_strain: None,
+        plastic_zone_pct: None,
         max_temp_c: None,
         thermal_margin_c: None,
         first_natural_freq_hz: Some(f1),

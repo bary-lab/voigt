@@ -6,6 +6,7 @@ use crate::material::Material;
 use crate::math::Vec3;
 use crate::mesh::VolumeMesh;
 use crate::modal::ModalResult;
+use crate::plastic::PlasticResult;
 use crate::render::{
     Canvas, Colormap, MeshRenderOptions, OrthoCamera, Viewport, render_mesh_contour,
 };
@@ -569,18 +570,28 @@ pub fn render_static_report_png(
         &format!("{:.2} MPA", res.max_von_mises * 1e-6),
         [251, 146, 60],
     );
+    let fos_label = if res.max_tsai_wu_index.is_some() {
+        "TSAI-WU FOS / INDEX"
+    } else {
+        "SAFETY FACTOR (YIELD)"
+    };
+    let fos_val = if let Some(fi) = res.max_tsai_wu_index {
+        format!("{:.2}X  (FI {:.3})", res.min_safety_factor, fi)
+    } else {
+        format!(
+            "{:.2}X  ({:.0} MPA)",
+            res.min_safety_factor,
+            mat.yield_strength * 1e-6
+        )
+    };
     draw_kpi_card(
         &mut canvas,
         card_x,
         894,
         card_w,
         84,
-        "SAFETY FACTOR (YIELD)",
-        &format!(
-            "{:.2}X  ({:.0} MPA)",
-            res.min_safety_factor,
-            mat.yield_strength * 1e-6
-        ),
+        fos_label,
+        &fos_val,
         badge_col,
     );
     draw_kpi_card(
@@ -613,8 +624,11 @@ pub fn render_static_report_png(
         1200,
         card_w,
         84,
-        "SOLVER CONVERGENCE",
-        &format!("{} ITERS | {:.0} MS", res.iterations, res.solve_time_ms),
+        "ZZ ERROR / SOLVER",
+        &format!(
+            "ETA {:.1}% | {} IT ({:.0} MS)",
+            res.zz_error_pct, res.iterations, res.solve_time_ms
+        ),
         TEXT_MUTED,
     );
 
@@ -634,6 +648,228 @@ pub fn render_static_report_png(
         1396.0,
         15.0,
         1.75,
+        TEXT_MUTED,
+    );
+
+    canvas.write_png(out_path)
+}
+
+/// Render 2.5K QHD Nonlinear J2 Elasto-Plastic Report (Von Mises Main + Equivalent Plastic Strain Inset).
+#[allow(clippy::too_many_arguments)]
+pub fn render_plastic_report_png(
+    out_path: &Path,
+    title: &str,
+    mesh: &VolumeMesh,
+    mat: &Material,
+    pl: &PlasticResult,
+    view: ViewAngle,
+    colormap: Colormap,
+) -> Result<()> {
+    let res = &pl.static_result;
+    let w = W_QHD;
+    let h = H_QHD;
+    let mut canvas = Canvas::new(w, h, BG_TOP);
+    canvas.fill_gradient_rect(0, 108, w, h - 108, BG_TOP, BG_BOT);
+
+    let ep_pct = pl.max_eq_plastic_strain * 100.0;
+    let (badge_txt, badge_col) = if ep_pct < 0.01 {
+        ("ELASTIC - PASS".into(), BADGE_PASS)
+    } else if ep_pct < 2.0 {
+        (format!("YIELD EP {:.2}%", ep_pct), BADGE_WARN)
+    } else {
+        (format!("PLASTIC EP {:.2}%", ep_pct), BADGE_FAIL)
+    };
+
+    let subtitle = format!(
+        "J2 ELASTO-PLASTIC | MAT: {} | STEPS: {} | NR ITERS: {} | ET/E: {:.1}% | {:.0} MS",
+        mat.id,
+        pl.load_steps.len(),
+        pl.total_nr_iterations,
+        pl.tangent_modulus_ratio * 100.0,
+        pl.total_time_ms
+    );
+    draw_header(&mut canvas, title, &subtitle, &badge_txt, badge_col);
+
+    let vp = Viewport {
+        x: 34,
+        y: 136,
+        w: 1796,
+        h: 1236,
+    };
+    canvas.fill_studio_backdrop(vp.x, vp.y, vp.w, vp.h, VP_TOP, VP_BOT, VP_GLOW);
+    canvas.stroke_rect(vp.x, vp.y, vp.w, vp.h, BORDER);
+
+    let deform_scale = auto_deform_scale(mesh, res.max_displacement);
+    let mut all_pts = mesh.nodes.clone();
+    for (p, &d) in mesh.nodes.iter().zip(res.displacements.iter()) {
+        all_pts.push(*p + d * deform_scale);
+    }
+    let cam = OrthoCamera::auto_frame(&all_pts, vp, view.azimuth_deg, view.elevation_deg, 0.72);
+    let ep_nodal_pct: Vec<f64> = pl.nodal_eq_plastic_strain.iter().map(|&e| e * 100.0).collect();
+    let ep_max = ep_pct.max(1e-4);
+
+    render_mesh_contour(
+        &mut canvas,
+        mesh,
+        &ep_nodal_pct,
+        Some(&res.displacements),
+        &cam,
+        &MeshRenderOptions {
+            colormap: Colormap::Inferno,
+            scalar_min: 0.0,
+            scalar_max: ep_max,
+            deform_scale,
+            show_undeformed_ghost: true,
+            show_mesh_edges: false,
+            show_feature_edges: true,
+            show_iso_contours: true,
+            smooth_angle_deg: 66.0,
+            ultra_quality: true,
+        },
+    );
+
+    // Inset: Von Mises stress field
+    let inset_vp = Viewport {
+        x: vp.x + vp.w - 430,
+        y: vp.y + vp.h - 330,
+        w: 406,
+        h: 306,
+    };
+    canvas.fill_studio_backdrop(
+        inset_vp.x,
+        inset_vp.y,
+        inset_vp.w,
+        inset_vp.h,
+        [11, 17, 30],
+        [20, 29, 46],
+        [38, 56, 86],
+    );
+    let cam_inset = OrthoCamera::auto_frame(&all_pts, inset_vp, 8.0, 8.0, 0.78);
+    let vm_mpa: Vec<f64> = res.nodal_von_mises.iter().map(|&v| v * 1e-6).collect();
+    render_mesh_contour(
+        &mut canvas,
+        mesh,
+        &vm_mpa,
+        Some(&res.displacements),
+        &cam_inset,
+        &MeshRenderOptions {
+            colormap,
+            scalar_min: 0.0,
+            scalar_max: (res.max_von_mises * 1e-6).max(1e-3),
+            deform_scale,
+            show_undeformed_ghost: true,
+            show_mesh_edges: false,
+            show_feature_edges: true,
+            show_iso_contours: true,
+            smooth_angle_deg: 66.0,
+            ultra_quality: true,
+        },
+    );
+    canvas.stroke_rect(inset_vp.x, inset_vp.y, inset_vp.w, inset_vp.h, ACCENT_CYAN);
+    draw_text(
+        &mut canvas,
+        "VON MISES STRESS INSET",
+        inset_vp.x as f64 + 14.0,
+        inset_vp.y as f64 + 12.0,
+        13.5,
+        1.7,
+        ACCENT_CYAN,
+    );
+
+    draw_text(
+        &mut canvas,
+        &format!(
+            "EQUIVALENT PLASTIC STRAIN [%] | DEFORMED X{:.0} + GHOST",
+            deform_scale
+        ),
+        vp.x as f64 + 22.0,
+        vp.y as f64 + 22.0,
+        17.0,
+        2.0,
+        TEXT_MUTED,
+    );
+    draw_orientation_triad(
+        &mut canvas,
+        &cam,
+        vp.x as f64 + 86.0,
+        (vp.y + vp.h) as f64 - 86.0,
+        52.0,
+    );
+
+    let sx = 1858usize;
+    let sw = w - sx - 34;
+    canvas.fill_rect(sx, 136, sw, 1236, PANEL_BG);
+    canvas.stroke_rect(sx, 136, sw, 1236, BORDER);
+    draw_colorbar(
+        &mut canvas,
+        sx + 38,
+        204,
+        48,
+        540,
+        Colormap::Inferno,
+        0.0,
+        ep_max,
+        "EQ PLASTIC STRAIN [%]",
+        None,
+    );
+
+    let card_x = sx + 26;
+    let card_w = sw - 52;
+    draw_kpi_card(
+        &mut canvas,
+        card_x,
+        792,
+        card_w,
+        84,
+        "MAX EQ PLASTIC STRAIN",
+        &format!("{:.4} %", ep_pct),
+        badge_col,
+    );
+    draw_kpi_card(
+        &mut canvas,
+        card_x,
+        894,
+        card_w,
+        84,
+        "PLASTIC ZONE VOLUME",
+        &format!("{:.2} %", pl.plastic_zone_fraction * 100.0),
+        [251, 146, 60],
+    );
+    draw_kpi_card(
+        &mut canvas,
+        card_x,
+        996,
+        card_w,
+        84,
+        "MAX VON MISES / YIELD",
+        &format!(
+            "{:.1} / {:.0} MPA",
+            res.max_von_mises * 1e-6,
+            mat.yield_strength * 1e-6
+        ),
+        TEXT_PRIMARY,
+    );
+    draw_kpi_card(
+        &mut canvas,
+        card_x,
+        1098,
+        card_w,
+        84,
+        "MAX DISPLACEMENT",
+        &format!("{:.3} MM", res.max_displacement * 1e3),
+        ACCENT_CYAN,
+    );
+    draw_kpi_card(
+        &mut canvas,
+        card_x,
+        1200,
+        card_w,
+        84,
+        "ZZ ERROR / NR STEPS",
+        &format!(
+            "ETA {:.1}% | {} NR ({:.0} MS)",
+            res.zz_error_pct, pl.total_nr_iterations, pl.total_time_ms
+        ),
         TEXT_MUTED,
     );
 

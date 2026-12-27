@@ -8,8 +8,9 @@ use voigt::dsl::{SimulationOutcome, SolveSpec, execute_spec, parse_dsl};
 use voigt::element::audit_mesh_quality;
 use voigt::error::Result;
 use voigt::export::{
-    modal_result_to_json, static_result_to_json, thermal_result_to_json, topopt_result_to_json,
-    vtu_fields_from_modal, vtu_fields_from_static, vtu_fields_from_thermal, write_vtu,
+    modal_result_to_json, plastic_result_to_json, static_result_to_json, thermal_result_to_json,
+    topopt_result_to_json, vtu_fields_from_modal, vtu_fields_from_plastic, vtu_fields_from_static,
+    vtu_fields_from_thermal, write_vtu,
 };
 use voigt::geometry::{TriMesh, builtin_part};
 use voigt::material::{builtin_materials, lookup_material};
@@ -19,8 +20,8 @@ use voigt::mesh::VolumeMesh;
 use voigt::mesher::volume_mesh_to_trimesh;
 use voigt::render::Colormap;
 use voigt::report_gfx::{
-    ViewAngle, render_modal_gallery_png, render_static_report_png, render_thermal_coupled_png,
-    render_topopt_comparison_png,
+    ViewAngle, render_modal_gallery_png, render_plastic_report_png, render_static_report_png,
+    render_thermal_coupled_png, render_topopt_comparison_png,
 };
 use voigt::structural::{LinearSolverChoice, StaticProblem, StructuralLoad, solve_static};
 
@@ -139,14 +140,29 @@ fn run_cli() -> Result<()> {
             let report_json = match &exec.outcome {
                 SimulationOutcome::Static(r) => {
                     println!(
-                        "  [Static] max_VM={:.2} MPa | FoS={:.2}x | max_disp={:.3} mm | solver={} ({} iters, {:.1} ms)",
+                        "  [Static] max_VM={:.2} MPa | FoS={:.2}x | max_disp={:.3} mm | ZZ_err={:.2}% | solver={} ({} iters, {:.1} ms)",
                         r.max_von_mises * 1e-6,
                         r.min_safety_factor,
                         r.max_displacement * 1e3,
+                        r.zz_error_pct,
                         r.solver_name,
                         r.iterations,
                         r.solve_time_ms
                     );
+                    if let Some(fi) = r.max_tsai_wu_index {
+                        println!(
+                            "  [Composite Tsai-Wu] max_FI={:.4} | min_SR(FoS)={:.2}x | orientation={:?} deg",
+                            fi,
+                            r.min_tsai_wu_fos.unwrap_or(r.min_safety_factor),
+                            exec.material.orientation_deg
+                        );
+                    }
+                    if r.contact_iterations > 0 {
+                        println!(
+                            "  [Compression Contact] active={} detached={} ({} active-set iters)",
+                            r.contact_active_nodes, r.contact_detached_nodes, r.contact_iterations
+                        );
+                    }
                     if let Some(ref p) = out_png {
                         render_static_report_png(
                             Path::new(p),
@@ -163,6 +179,35 @@ fn run_cli() -> Result<()> {
                         write_vtu(Path::new(p), &exec.mesh, &vtu_fields_from_static(r))?;
                     }
                     static_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, r)
+                }
+                SimulationOutcome::Plastic(pl) => {
+                    let r = &pl.static_result;
+                    println!(
+                        "  [J2 Plastic] max_VM={:.2} MPa | max_ep={:.4}% | plastic_zone={:.1}% | max_disp={:.3} mm | ZZ_err={:.2}% | steps={} nr_iters={} ({:.1} ms)",
+                        r.max_von_mises * 1e-6,
+                        pl.max_eq_plastic_strain * 100.0,
+                        pl.plastic_zone_fraction * 100.0,
+                        r.max_displacement * 1e3,
+                        r.zz_error_pct,
+                        pl.load_steps.len(),
+                        pl.total_nr_iterations,
+                        pl.total_time_ms
+                    );
+                    if let Some(ref p) = out_png {
+                        render_plastic_report_png(
+                            Path::new(p),
+                            &exec.spec.name.to_uppercase(),
+                            &exec.mesh,
+                            &exec.material,
+                            pl,
+                            view,
+                            cm,
+                        )?;
+                    }
+                    if let Some(ref p) = out_vtu {
+                        write_vtu(Path::new(p), &exec.mesh, &vtu_fields_from_plastic(pl))?;
+                    }
+                    plastic_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, pl)
                 }
                 SimulationOutcome::Thermal(th) => {
                     println!(
@@ -311,6 +356,19 @@ fn run_cli() -> Result<()> {
                         audit.max_displacement_mm.unwrap_or(0.0)
                     );
                 }
+                if let Some(zz) = audit.zz_error_pct {
+                    println!("Zienkiewicz-Zhu Mesh Error (eta): {:.2}%", zz);
+                }
+                if let Some(fi) = audit.max_tsai_wu_index {
+                    println!("Peak Tsai-Wu Failure Index: {:.4}", fi);
+                }
+                if let Some(ep) = audit.max_eq_plastic_strain {
+                    println!(
+                        "Max Eq Plastic Strain: {:.4}% | Plastic Zone: {:.2}%",
+                        ep * 100.0,
+                        audit.plastic_zone_pct.unwrap_or(0.0)
+                    );
+                }
                 if let Some(t) = audit.max_temp_c {
                     println!(
                         "Peak Temp: {:.1} C | Thermal Margin: {:.1} C",
@@ -350,7 +408,7 @@ fn run_cli() -> Result<()> {
             println!("  eval <file.vgt>     Run deterministic AI structural audit & redesign advisor (--json)");
             println!("  inspect <target>    Inspect STL/OBJ/bary file or built-in parametric part");
             println!("  bench [10k|50k|200k|all]  Run 10k/50k/200k DOF scaling & analytical accuracy benchmarks");
-            println!("  materials           List 11 built-in engineering materials (SI units)");
+            println!("  materials           List 14 built-in engineering materials (isotropic & 3D orthotropic SI)");
             println!("  mcp                 Start Slim 5-Tool JSON-RPC 2.0 MCP server on stdio");
             println!("  version             Print Voigt version");
         }
