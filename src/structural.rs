@@ -983,8 +983,8 @@ fn apply_hydrostatic_face(
     }
 }
 
-/// Pre-factored / pre-built sparse linear solver reusable across multiple right-hand sides (loadcases).
-enum PreparedLinearSolver {
+/// Pre-factored / pre-built sparse linear solver reusable across multiple right-hand sides (loadcases / creep steps).
+pub(crate) enum PreparedLinearSolver {
     DirectLdlt(SkylineLdlt),
     PcgIc0(Ic0Preconditioner),
     PcgBlockJacobi(BlockJacobi3Preconditioner, &'static str),
@@ -992,7 +992,7 @@ enum PreparedLinearSolver {
 }
 
 impl PreparedLinearSolver {
-    fn build(k: &CsrMatrix, solver: LinearSolverChoice) -> Result<Self> {
+    pub(crate) fn build(k: &CsrMatrix, solver: LinearSolverChoice) -> Result<Self> {
         let n_dof = k.nrows;
         let chosen = match solver {
             LinearSolverChoice::Auto => {
@@ -1031,7 +1031,7 @@ impl PreparedLinearSolver {
         }
     }
 
-    fn name(&self) -> String {
+    pub(crate) fn name(&self) -> String {
         match self {
             Self::DirectLdlt(_) => "Direct RCM Skyline LDLT".to_string(),
             Self::PcgIc0(_) => "PCG + IC(0)".to_string(),
@@ -1040,7 +1040,7 @@ impl PreparedLinearSolver {
         }
     }
 
-    fn solve(
+    pub(crate) fn solve(
         &self,
         k: &CsrMatrix,
         rhs: &[f64],

@@ -3,7 +3,8 @@ use std::collections::BTreeMap;
 use crate::dsl::{AdaptiveStep, DslStatement, ExecutedSimulation, SimulationOutcome, SolveSpec};
 use crate::dynamics::TransientDynamicResult;
 use crate::export::{
-    fracture_result_to_json, laminate_audit_to_json, response_spectrum_summary_json,
+    creep_summary_json, fracture_result_to_json, laminate_audit_to_json,
+    response_spectrum_summary_json,
 };
 use crate::geometry::NamedHole;
 use crate::harmonic::{FatigueResult, FractureResult, HarmonicResult, evaluate_fatigue};
@@ -12,7 +13,7 @@ use crate::material::{LaminateAudit, Material, builtin_materials};
 use crate::math::Vec3;
 use crate::mesh::VolumeMesh;
 use crate::modal::{ModalResult, PrestressedModalResult};
-use crate::plastic::PlasticResult;
+use crate::plastic::{CreepResult, PlasticResult};
 use crate::random_vib::{RandomVibResult, ResponseSpectrumResult};
 use crate::structural::{
     AnchorReaction, LoadcaseEnvelopeResult, StaticResult, StressLinearizationResult,
@@ -110,6 +111,7 @@ pub struct EngineeringAudit {
     pub bolt_joints: Vec<BoltJointAudit>,
     pub laminate_audit: Option<LaminateAudit>,
     pub fracture_audit: Option<FractureResult>,
+    pub creep_audit: Option<Box<CreepResult>>,
     pub modal_mass_ratios_xyz: Option<[f64; 3]>,
     pub response_spectrum: Option<Box<ResponseSpectrumResult>>,
     pub hotspots: Vec<HotspotInfo>,
@@ -315,6 +317,9 @@ impl EngineeringAudit {
         if let Some(ref fr) = self.fracture_audit {
             m.insert("fracture_audit".into(), fracture_result_to_json(fr));
         }
+        if let Some(ref cr) = self.creep_audit {
+            m.insert("creep_audit".into(), creep_summary_json(cr));
+        }
         if let Some(mr) = self.modal_mass_ratios_xyz {
             m.insert(
                 "cumulative_modal_mass_ratios_xyz".into(),
@@ -428,6 +433,13 @@ pub fn audit_executed_simulation(exec: &ExecutedSimulation) -> EngineeringAudit 
                 _ => 1.5,
             };
             audit_plastic(&exec.spec.name, &exec.mesh, &exec.material, pl, target)
+        }
+        SimulationOutcome::Creep(cr) => {
+            let target = match exec.spec.solve {
+                SolveSpec::Creep { target_fos, .. } => target_fos,
+                _ => 1.5,
+            };
+            audit_creep(&exec.spec.name, &exec.mesh, &exec.material, cr, target)
         }
         SimulationOutcome::Thermal(th) => {
             audit_thermal(&exec.spec.name, &exec.mesh, &exec.material, th, None, 2.0)
@@ -998,6 +1010,7 @@ pub fn audit_static(
         bolt_joints: Vec::new(),
         laminate_audit: None,
         fracture_audit: None,
+        creep_audit: None,
         modal_mass_ratios_xyz: None,
         response_spectrum: None,
         hotspots,
@@ -1057,6 +1070,87 @@ pub fn audit_plastic(
                 quantitative_detail: format!(
                     "Structure remains stable under isotropic hardening (Et/E = {:.1}%), but permanent set will remain after unloading.",
                     pl.tangent_modulus_ratio * 100.0
+                ),
+            },
+        );
+    }
+    base
+}
+
+/// Deterministic AI Engineering Audit for 3D Norton Creep & Larson-Miller Rupture.
+pub fn audit_creep(
+    model_name: &str,
+    mesh: &VolumeMesh,
+    mat: &Material,
+    cr: &CreepResult,
+    target_fos: f64,
+) -> EngineeringAudit {
+    let mut base = audit_static(model_name, mesh, mat, &cr.static_result, target_fos);
+    base.analysis = "norton_creep".into();
+    base.creep_audit = Some(Box::new(cr.clone()));
+
+    let eps_pct = cr.max_eq_creep_strain * 100.0;
+    if !cr.strain_limit_passes {
+        base.verdict = AuditVerdict::Fail;
+        base.score_0_100 = base.score_0_100.min(35);
+        base.recommendations.insert(
+            0,
+            RedesignAction {
+                category: "CREEP_STRAIN_EXCEEDED".into(),
+                priority: "CRITICAL".into(),
+                summary: format!(
+                    "Creep strain {:.4}% exceeds engineering limit {:.2}% over {:.1}h at {:.0}C",
+                    eps_pct, cr.max_strain_limit_pct, cr.duration_hours, cr.service_temp_c
+                ),
+                quantitative_detail: format!(
+                    "Peak Norton creep strain reached {:.4}% (initial VM {:.2} MPa -> final {:.2} MPa, relaxation {:.1}%). Lower operating temperature, thicken load-bearing section, or upgrade to a superalloy (e.g. Inconel_718).",
+                    eps_pct,
+                    cr.initial_max_von_mises_pa * 1e-6,
+                    cr.final_max_von_mises_pa * 1e-6,
+                    cr.stress_relaxation_pct
+                ),
+            },
+        );
+    }
+    if !cr.rupture_passes {
+        base.verdict = AuditVerdict::Fail;
+        base.score_0_100 = base.score_0_100.min(30);
+        base.recommendations.insert(
+            0,
+            RedesignAction {
+                category: "CREEP_RUPTURE_RISK".into(),
+                priority: "CRITICAL".into(),
+                summary: format!(
+                    "Larson-Miller rupture life {:.1}h < required {:.1}h (life FoS = {:.2}x)",
+                    cr.rupture_time_hours, cr.duration_hours, cr.rupture_life_fos
+                ),
+                quantitative_detail: format!(
+                    "At T={:.0}C (P_LM={:.1}, C_LM={:.1}), predicted creep-rupture time {:.1}h is below target service duration {:.1}h. Reduce peak stress or temperature immediately.",
+                    cr.service_temp_c,
+                    cr.larson_miller_param,
+                    cr.larson_miller_c,
+                    cr.rupture_time_hours,
+                    cr.duration_hours
+                ),
+            },
+        );
+    } else if cr.rupture_life_fos < target_fos {
+        if base.verdict == AuditVerdict::Pass {
+            base.verdict = AuditVerdict::Warning;
+            base.score_0_100 = base.score_0_100.min(72);
+        }
+        base.recommendations.insert(
+            0,
+            RedesignAction {
+                category: "CREEP_RUPTURE_RISK".into(),
+                priority: "RECOMMENDED".into(),
+                summary: format!(
+                    "Low Larson-Miller rupture life margin: FoS = {:.2}x < target {:.2}x",
+                    cr.rupture_life_fos, target_fos
+                ),
+                quantitative_detail: format!(
+                    "Predicted rupture time {:.1}h vs service {:.1}h (creep strain {:.4}%). Consider modest section thickening or active cooling.",
+                    cr.rupture_time_hours, cr.duration_hours, eps_pct
                 ),
             },
         );
@@ -1178,6 +1272,7 @@ pub fn audit_thermal(
         bolt_joints: Vec::new(),
         laminate_audit: None,
         fracture_audit: None,
+        creep_audit: None,
         modal_mass_ratios_xyz: None,
         response_spectrum: None,
         hotspots,
@@ -1313,6 +1408,7 @@ pub fn audit_modal(
         bolt_joints: Vec::new(),
         laminate_audit: None,
         fracture_audit: None,
+        creep_audit: None,
         modal_mass_ratios_xyz: Some(modal.cumulative_mass_ratios),
         response_spectrum: None,
         hotspots: Vec::new(),
@@ -1386,6 +1482,7 @@ pub fn audit_harmonic(model_name: &str, hm: &HarmonicResult) -> EngineeringAudit
         bolt_joints: Vec::new(),
         laminate_audit: None,
         fracture_audit: None,
+        creep_audit: None,
         modal_mass_ratios_xyz: None,
         response_spectrum: None,
         hotspots: Vec::new(),
@@ -1467,6 +1564,7 @@ pub fn audit_transient_dynamic(
         bolt_joints: Vec::new(),
         laminate_audit: None,
         fracture_audit: None,
+        creep_audit: None,
         modal_mass_ratios_xyz: None,
         response_spectrum: None,
         hotspots: vec![HotspotInfo {
@@ -1565,6 +1663,7 @@ pub fn audit_random_vibration(
         bolt_joints: Vec::new(),
         laminate_audit: None,
         fracture_audit: None,
+        creep_audit: None,
         modal_mass_ratios_xyz: None,
         response_spectrum: None,
         hotspots: vec![HotspotInfo {
@@ -1733,6 +1832,7 @@ pub fn audit_response_spectrum(
         bolt_joints: Vec::new(),
         laminate_audit: None,
         fracture_audit: None,
+        creep_audit: None,
         modal_mass_ratios_xyz: Some(rs.modal_result.cumulative_mass_ratios),
         response_spectrum: Some(Box::new(rs.clone())),
         hotspots: vec![HotspotInfo {
@@ -2035,6 +2135,7 @@ fn outcome_mass_kg(exec: &ExecutedSimulation) -> f64 {
             .unwrap_or(0.0),
         SimulationOutcome::NonlinearStatic(nl) => nl.static_result.total_mass_kg,
         SimulationOutcome::Plastic(pl) => pl.static_result.total_mass_kg,
+        SimulationOutcome::Creep(cr) => cr.static_result.total_mass_kg,
         SimulationOutcome::ThermoElastic(_, st) => st.total_mass_kg,
         SimulationOutcome::Modal(md) => md.total_mass_kg,
         SimulationOutcome::PrestressedModal(pm) => pm.prestressed_modal.total_mass_kg,

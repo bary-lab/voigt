@@ -565,6 +565,24 @@ pub fn builtin_materials() -> Vec<Material> {
             orientation_deg: [0.0; 3],
         },
         Material {
+            id: "Inconel_718".into(),
+            name: "Inconel 718 Nickel Superalloy (Aged)".into(),
+            category: "High-Temp Superalloy".into(),
+            youngs_modulus: 200.0e9,
+            poissons_ratio: 0.29,
+            yield_strength: 1035.0e6,
+            ultimate_strength: 1240.0e6,
+            density: 8190.0,
+            thermal_conductivity: 11.4,
+            specific_heat: 435.0,
+            thermal_expansion: 13.0e-6,
+            max_service_temp_c: 700.0,
+            relative_cost: 7.5,
+            orthotropic: None,
+            ortho_strength: None,
+            orientation_deg: [0.0; 3],
+        },
+        Material {
             id: "CFRP".into(),
             name: "Carbon Fiber UD Orthotropic (T300/Epoxy)".into(),
             category: "Orthotropic Composite".into(),
@@ -799,10 +817,13 @@ pub fn lookup_material(query: &str) -> Result<Material> {
             "Al6061_T6"
         }
         "al7075" | "al7075_t6" | "7075" | "7075_t6" => "Al7075_T6",
-        "steel304" | "steel_304" | "304" | "ss304" | "stainless" | "stainless_304" => "Steel_304",
-        "steel4140" | "steel_4140" | "4140" | "chromoly" | "steel" => "Steel_4140",
+        "steel304" | "steel_304" | "304" | "ss304" | "stainless" | "stainless_304"
+        | "ss316l" | "316l" | "steel_316l" => "Steel_304",
+        "steel4140" | "steel_4140" | "4140" | "chromoly" | "steel" | "steel4340"
+        | "steel_4340" | "4340" => "Steel_4140",
         "ti6al4v" | "ti_6al_4v" | "ti64" | "titanium" | "ti" => "Ti_6Al_4V",
         "copper" | "cu" | "copper_c110" | "c110" => "Copper_C110",
+        "inconel718" | "inconel_718" | "in718" | "inconel" | "718" => "Inconel_718",
         "cfrp" | "cfrp_ud" | "cfrp_t300" | "t300" | "carbon" | "carbon_fiber" | "carbon_fibre"
         | "cf" => "CFRP",
         "cfrp_woven" | "woven_cfrp" | "carbon_woven" | "cf_woven" => "CFRP_Woven",

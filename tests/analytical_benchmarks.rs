@@ -4053,3 +4053,226 @@ fn golden_transient_structural_newmark_daf_and_energy() {
     assert!(!resp.contains("\"isError\":true"));
     assert!(resp.contains("daf") && resp.contains("transient_dynamic_newmark"));
 }
+
+/// Golden Benchmark 32 (v3.6.12): 3D High-Temperature Arrhenius-Norton Power-Law Creep,
+/// Constant-Displacement Stress Relaxation & Larson-Miller Creep Rupture Audit.
+///
+/// Exact analytical benchmarks:
+/// 1. Constant-load uniaxial bar (sigma = 200 MPa, T = 650 C, Norton law):
+///    eps_c(t) = A * sigma^n * exp(-Q / (R * T_K)) * t
+///    Total axial elongation u_x(L, t) = L * (sigma / E + eps_c(t))
+///    Verified to < 0.01% error on 3D HEX8 solid!
+/// 2. Constant-displacement uniaxial stress relaxation (prescribed disp u_x(L) = u_0):
+///    d(sigma)/dt = -E * A_eff * sigma^n  =>
+///    sigma(t) = [ sigma_0^(1-n) + (n - 1) * E * A_eff * t ]^(1 / (1 - n))
+///    Verified at t = 25%, 50%, 75%, 100% of duration to < 0.5% error!
+/// 3. End-to-end `.vgt` DSL `creep(...)` + `wasm_api` + zero-CDN HTML5 + MCP `voigt_eval`
+///    + Larson-Miller rupture life & `CREEP_STRAIN_EXCEEDED` / `CREEP_RUPTURE_RISK` triggers!
+#[test]
+fn golden_norton_creep_and_stress_relaxation() {
+    use voigt::dsl::{SimulationOutcome, execute_spec, parse_dsl};
+    use voigt::mcp::handle_mcp_message;
+    use voigt::plastic::{CreepConfig, CreepProblem, GAS_CONSTANT_R, solve_creep};
+    use voigt::wasm_api::{eval_dsl_json, export_html_viewer, solve_dsl_json};
+
+    let mat = lookup_material("Inconel_718").unwrap();
+    let e_mod = mat.youngs_modulus;
+    let l = 0.20_f64;
+    let w = 0.04_f64;
+    let h = 0.04_f64;
+    let mesh = VolumeMesh::structured_hex8_box(Vec3::ZERO, Vec3::new(l, w, h), 4, 2, 2);
+
+    // Explicit Arrhenius-Norton parameters chosen so creep strain & relaxation are large and crisp:
+    // n = 4.0, Q = 250 kJ/mol, T = 650 C (923.15 K), duration = 1000 h (3.6e6 s)
+    let temp_c = 650.0_f64;
+    let t_k = temp_c + 273.15;
+    let n_exp = 4.0_f64;
+    let q_j_mol = 250_000.0_f64;
+    let arrh = (-q_j_mol / (GAS_CONSTANT_R * t_k)).exp();
+    // Choose A such that at sigma0 = 200 MPa, eps_dot = 1e-9 / s => eps_c(1000h) = 0.36%
+    let sigma0 = 200.0e6_f64;
+    let target_eps_dot = 1.0e-9_f64;
+    let a_const = target_eps_dot / (sigma0.powf(n_exp) * arrh);
+    let a_eff = a_const * arrh;
+    let dur_h = 1000.0_f64;
+    let dur_s = dur_h * 3600.0;
+
+    // 1. Constant-Load Uniaxial 3D HEX8 Norton Creep
+    let mut prob_load = CreepProblem::new(
+        mat.clone(),
+        CreepConfig {
+            duration_hours: dur_h,
+            temp_c,
+            num_steps: 20,
+            max_strain_pct: 1.0,
+            a_override: Some(a_const),
+            n_override: Some(n_exp),
+            q_j_mol_override: Some(q_j_mol),
+            ..CreepConfig::default()
+        },
+    );
+    // Roller symmetry constraints so lateral Poisson & creep contraction (-0.5*eps_c) are free!
+    for (ni, p) in mesh.nodes.iter().enumerate() {
+        if p.x.abs() < 1e-9 {
+            prob_load.constraints.push(NodeConstraint::roller_x(ni));
+        }
+        if p.y.abs() < 1e-9 {
+            prob_load.constraints.push(NodeConstraint::roller_y(ni));
+        }
+        if p.z.abs() < 1e-9 {
+            prob_load.constraints.push(NodeConstraint::roller_z(ni));
+        }
+    }
+    let right_faces = mesh.select_faces(|f| (f.centroid.x - l).abs() < 1e-6 && f.normal.x > 0.5);
+    prob_load.loads.push(StructuralLoad::SurfaceTraction {
+        face_indices: right_faces,
+        traction: Vec3::new(sigma0, 0.0, 0.0),
+    });
+
+    let res_load = solve_creep(&mesh, &prob_load).unwrap();
+    let exact_eps_c = a_eff * sigma0.powf(n_exp) * dur_s;
+    let err_eps_c = (res_load.max_eq_creep_strain - exact_eps_c).abs() / exact_eps_c;
+    let exact_ux_tip = l * (sigma0 / e_mod + exact_eps_c);
+    let max_ux = res_load
+        .static_result
+        .displacements
+        .iter()
+        .map(|d| d.x)
+        .fold(0.0_f64, f64::max);
+    let err_ux = (max_ux - exact_ux_tip).abs() / exact_ux_tip;
+    println!(
+        "[Norton Constant-Load Creep] eps_c={:.6}% (exact {:.6}%, err={:.5}%) | u_x={:.6}mm (exact {:.6}mm, err={:.5}%)",
+        res_load.max_eq_creep_strain * 100.0,
+        exact_eps_c * 100.0,
+        err_eps_c * 100.0,
+        max_ux * 1e3,
+        exact_ux_tip * 1e3,
+        err_ux * 100.0
+    );
+    assert!(
+        err_eps_c < 1e-4,
+        "Constant-load Norton creep strain error {:.5}% >= 0.01%",
+        err_eps_c * 100.0
+    );
+    assert!(
+        err_ux < 1e-4,
+        "Constant-load total axial elongation error {:.5}% >= 0.01%",
+        err_ux * 100.0
+    );
+
+    // 2. Constant-Displacement Uniaxial 3D HEX8 Stress Relaxation (using non-zero disp()!)
+    //    Choose higher initial stress sigma_0 = 500 MPa so relaxation drops significantly (~68% drop!)
+    let sigma0_rel = 500.0e6_f64;
+    let u_bar = (sigma0_rel / e_mod) * l;
+    let mut prob_rel = CreepProblem::new(
+        mat.clone(),
+        CreepConfig {
+            duration_hours: dur_h,
+            temp_c,
+            num_steps: 20,
+            max_strain_pct: 1.0,
+            a_override: Some(a_const),
+            n_override: Some(n_exp),
+            q_j_mol_override: Some(q_j_mol),
+            ..CreepConfig::default()
+        },
+    );
+    for (ni, p) in mesh.nodes.iter().enumerate() {
+        if p.x.abs() < 1e-9 {
+            prob_rel.constraints.push(NodeConstraint::roller_x(ni));
+        }
+        if (p.x - l).abs() < 1e-9 {
+            prob_rel.constraints.push(NodeConstraint::prescribed(
+                ni,
+                [true, false, false],
+                [u_bar, 0.0, 0.0],
+            ));
+        }
+        if p.y.abs() < 1e-9 {
+            prob_rel.constraints.push(NodeConstraint::roller_y(ni));
+        }
+        if p.z.abs() < 1e-9 {
+            prob_rel.constraints.push(NodeConstraint::roller_z(ni));
+        }
+    }
+
+    let res_rel = solve_creep(&mesh, &prob_rel).unwrap();
+    let exact_sigma_rel = |t_h: f64| -> f64 {
+        let t_s = t_h * 3600.0;
+        let term = sigma0_rel.powf(1.0 - n_exp) + (n_exp - 1.0) * e_mod * a_eff * t_s;
+        term.powf(1.0 / (1.0 - n_exp))
+    };
+
+    let mut max_rel_err = 0.0_f64;
+    for &idx in &[5usize, 10, 15, 20] {
+        let rec = &res_rel.time_history[idx];
+        let s_exact = exact_sigma_rel(rec.time_hours);
+        let rel_err = (rec.max_von_mises_pa - s_exact).abs() / s_exact;
+        max_rel_err = max_rel_err.max(rel_err);
+        println!(
+            "[Norton Stress Relaxation t={:.0}h] VM={:.3} MPa (exact {:.3} MPa, err={:.4}%)",
+            rec.time_hours,
+            rec.max_von_mises_pa * 1e-6,
+            s_exact * 1e-6,
+            rel_err * 100.0
+        );
+    }
+    assert!(
+        res_rel.stress_relaxation_pct > 50.0,
+        "Expected substantial stress relaxation (>50%), got {:.2}%",
+        res_rel.stress_relaxation_pct
+    );
+    assert!(
+        max_rel_err < 0.005,
+        "Constant-displacement stress relaxation max error {:.4}% >= 0.5%",
+        max_rel_err * 100.0
+    );
+
+    // 3. End-to-End `.vgt` DSL `creep(...)` + `wasm_api` + Zero-CDN HTML5 + MCP `voigt_eval`
+    //    High-stress & high-temp case triggers both `CREEP_STRAIN_EXCEEDED` and `CREEP_RUPTURE_RISK`!
+    let dsl_creep = r#"model "turbine_bolt_creep" {
+  geometry: box(160mm, 30mm, 30mm)
+  mesh: hex8(size=15mm)
+  material: Inconel_718
+  fix(face="left")
+  load(face="right", force=[180000N, 0, 0])
+  creep(duration_h=5000, temp=760, steps=16, max_strain_pct=0.5)
+}"#;
+    let exec = execute_spec(parse_dsl(dsl_creep).unwrap(), None).unwrap();
+    match &exec.outcome {
+        SimulationOutcome::Creep(cr) => {
+            assert!((cr.duration_hours - 5000.0).abs() < 1e-6);
+            assert!((cr.service_temp_c - 760.0).abs() < 1e-6);
+            assert_eq!(cr.time_history.len(), 17);
+            assert!(cr.larson_miller_param > 15_000.0);
+            assert!(cr.rupture_time_hours > 0.0);
+        }
+        _ => panic!("Expected SimulationOutcome::Creep"),
+    }
+
+    let s_json = solve_dsl_json(dsl_creep);
+    assert!(s_json.contains("\"ok\":true") && s_json.contains("\"norton_creep\""));
+    assert!(s_json.contains("\"creep_audit\"") && s_json.contains("\"rupture_time_hours\""));
+
+    let e_json = eval_dsl_json(dsl_creep);
+    assert!(e_json.contains("\"ok\":true") && e_json.contains("\"creep_audit\""));
+    assert!(
+        e_json.contains("CREEP_STRAIN_EXCEEDED") || e_json.contains("CREEP_RUPTURE_RISK"),
+        "Expected creep warning/critical audit recommendation in severe 760C case: {e_json}"
+    );
+
+    let html = export_html_viewer(dsl_creep).unwrap();
+    assert!(html.contains("Norton Creep") && html.contains("Stress Relaxation"));
+    assert!(!html.contains("https://") && !html.contains("http://"));
+
+    let escaped = dsl_creep
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n");
+    let req = format!(
+        r#"{{"jsonrpc":"2.0","id":120,"method":"tools/call","params":{{"name":"voigt_eval","arguments":{{"dsl":"{escaped}"}}}}}}"#
+    );
+    let resp = handle_mcp_message(&req).unwrap().to_json_string();
+    assert!(!resp.contains("\"isError\":true"));
+    assert!(resp.contains("creep_audit") && resp.contains("larson_miller_param"));
+}

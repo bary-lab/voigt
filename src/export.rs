@@ -14,7 +14,7 @@ use crate::math::Vec3;
 use crate::mesh::{Element, VolumeMesh};
 use crate::modal::{ModalResult, PrestressedModalResult};
 use crate::nonlinear::NonlinearStaticResult;
-use crate::plastic::PlasticResult;
+use crate::plastic::{CreepResult, PlasticResult};
 use crate::random_vib::{RandomVibResult, ResponseSpectrumResult};
 use crate::report_gfx::auto_deform_scale;
 use crate::structural::{
@@ -205,6 +205,20 @@ pub fn vtu_fields_from_plastic(res: &PlasticResult) -> VtuFields {
     f.cell_scalars.push((
         "ElementEqPlasticStrain".into(),
         res.element_eq_plastic_strain.clone(),
+    ));
+    f
+}
+
+/// Build VTU field bundle from a 3D Norton power-law creep & stress relaxation result.
+pub fn vtu_fields_from_creep(res: &CreepResult) -> VtuFields {
+    let mut f = vtu_fields_from_static(&res.static_result);
+    f.point_scalars.push((
+        "EquivalentCreepStrain".into(),
+        res.nodal_eq_creep_strain.clone(),
+    ));
+    f.cell_scalars.push((
+        "ElementEqCreepStrain".into(),
+        res.element_eq_creep_strain.clone(),
     ));
     f
 }
@@ -650,6 +664,116 @@ pub fn plastic_result_to_json(
         })
         .collect();
     m.insert("load_steps".into(), JsonValue::Array(steps_arr));
+    JsonValue::Object(m)
+}
+
+/// Compact structured JSON summary of a 3D Norton creep & Larson-Miller rupture audit.
+pub fn creep_summary_json(res: &CreepResult) -> JsonValue {
+    let mut m = BTreeMap::new();
+    m.insert("duration_hours".into(), JsonValue::Number(round4(res.duration_hours)));
+    m.insert("service_temp_c".into(), JsonValue::Number(round4(res.service_temp_c)));
+    m.insert("norton_a".into(), JsonValue::Number(res.norton_a));
+    m.insert("norton_n".into(), JsonValue::Number(round4(res.norton_n)));
+    m.insert(
+        "activation_q_kj_mol".into(),
+        JsonValue::Number(round4(res.activation_q_kj_mol)),
+    );
+    m.insert(
+        "initial_max_von_mises_mpa".into(),
+        JsonValue::Number(round4(res.initial_max_von_mises_pa * 1e-6)),
+    );
+    m.insert(
+        "final_max_von_mises_mpa".into(),
+        JsonValue::Number(round4(res.final_max_von_mises_pa * 1e-6)),
+    );
+    m.insert(
+        "stress_relaxation_pct".into(),
+        JsonValue::Number(round4(res.stress_relaxation_pct)),
+    );
+    m.insert(
+        "max_eq_creep_strain".into(),
+        JsonValue::Number(round6(res.max_eq_creep_strain)),
+    );
+    m.insert(
+        "max_eq_creep_strain_pct".into(),
+        JsonValue::Number(round6(res.max_eq_creep_strain * 100.0)),
+    );
+    m.insert(
+        "max_strain_limit_pct".into(),
+        JsonValue::Number(round4(res.max_strain_limit_pct)),
+    );
+    m.insert(
+        "larson_miller_c".into(),
+        JsonValue::Number(round4(res.larson_miller_c)),
+    );
+    m.insert(
+        "larson_miller_param".into(),
+        JsonValue::Number(round4(res.larson_miller_param)),
+    );
+    m.insert(
+        "rupture_time_hours".into(),
+        JsonValue::Number(round4(res.rupture_time_hours)),
+    );
+    m.insert(
+        "rupture_life_fos".into(),
+        JsonValue::Number(round4(res.rupture_life_fos)),
+    );
+    m.insert(
+        "strain_limit_passes".into(),
+        JsonValue::Bool(res.strain_limit_passes),
+    );
+    m.insert(
+        "rupture_passes".into(),
+        JsonValue::Bool(res.rupture_passes),
+    );
+    m.insert(
+        "total_substeps".into(),
+        JsonValue::Number(res.total_substeps as f64),
+    );
+    let hist: Vec<JsonValue> = res
+        .time_history
+        .iter()
+        .map(|s| {
+            let mut sm = BTreeMap::new();
+            sm.insert("step".into(), JsonValue::Number(s.step as f64));
+            sm.insert("time_hours".into(), JsonValue::Number(round4(s.time_hours)));
+            sm.insert(
+                "max_displacement_mm".into(),
+                JsonValue::Number(round6(s.max_displacement_m * 1e3)),
+            );
+            sm.insert(
+                "max_von_mises_mpa".into(),
+                JsonValue::Number(round4(s.max_von_mises_pa * 1e-6)),
+            );
+            sm.insert(
+                "max_eq_creep_strain".into(),
+                JsonValue::Number(round6(s.max_eq_creep_strain)),
+            );
+            JsonValue::Object(sm)
+        })
+        .collect();
+    m.insert("time_history".into(), JsonValue::Array(hist));
+    JsonValue::Object(m)
+}
+
+/// Serialize a 3D Norton power-law creep & stress relaxation result to JSON.
+pub fn creep_result_to_json(
+    model_name: &str,
+    mesh: &VolumeMesh,
+    mat: &Material,
+    res: &CreepResult,
+) -> JsonValue {
+    let base = static_result_to_json(model_name, mesh, mat, &res.static_result);
+    let mut m = match base {
+        JsonValue::Object(map) => map,
+        _ => BTreeMap::new(),
+    };
+    m.insert("analysis".into(), JsonValue::String("norton_creep".into()));
+    m.insert("creep_audit".into(), creep_summary_json(res));
+    m.insert(
+        "total_time_ms".into(),
+        JsonValue::Number(round4(res.total_time_ms)),
+    );
     JsonValue::Object(m)
 }
 
@@ -2007,6 +2131,46 @@ pub fn format_html_for_executed(exec: &ExecutedSimulation) -> String {
             };
             format_html_viewer(&exec.mesh, &ep, Some(&r.displacements), &meta)
         }
+        SimulationOutcome::Creep(cr) => {
+            let r = &cr.static_result;
+            let ec_pct: Vec<f64> = cr
+                .nodal_eq_creep_strain
+                .iter()
+                .map(|&v| v * 100.0)
+                .collect();
+            let creep_svg = build_creep_svg(cr);
+            let meta = HtmlViewerMeta {
+                title,
+                analysis: format!(
+                    "Norton Creep ({:.0}h @ {:.0}C)",
+                    cr.duration_hours, cr.service_temp_c
+                ),
+                material: mat_id,
+                field_name: "Eq Creep Strain".into(),
+                unit: "%".into(),
+                min_val: 0.0,
+                max_val: (cr.max_eq_creep_strain * 100.0).max(1e-6),
+                fos: Some(cr.rupture_life_fos.min(r.min_safety_factor)),
+                zz_error_pct: Some(r.zz_error_pct),
+                max_disp_mm: r.max_displacement * 1e3,
+                hotspot_mm: [
+                    r.max_von_mises_pos.x * 1e3,
+                    r.max_von_mises_pos.y * 1e3,
+                    r.max_von_mises_pos.z * 1e3,
+                ],
+                default_deform_scale: auto_deform_scale(&exec.mesh, r.max_displacement),
+                solver: r.solver_name.clone(),
+                extra_kpi: Some((
+                    "Stress Relax / LM FoS".into(),
+                    format!(
+                        "-{:.1}% | {:.2}x",
+                        cr.stress_relaxation_pct, cr.rupture_life_fos
+                    ),
+                )),
+                extra_svg: Some(creep_svg),
+            };
+            format_html_viewer(&exec.mesh, &ec_pct, Some(&r.displacements), &meta)
+        }
         SimulationOutcome::Thermal(th) => {
             let meta = HtmlViewerMeta {
                 title,
@@ -2419,6 +2583,40 @@ fn build_time_history_svg(td: &TransientDynamicResult) -> String {
         t_max * 1e3,
         d_max * 1e3,
         td.peak_time_s * 1e3
+    )
+}
+
+fn build_creep_svg(cr: &CreepResult) -> String {
+    if cr.time_history.len() < 2 {
+        return String::new();
+    }
+    let t_max = cr.duration_hours.max(1e-9);
+    let ec_max = cr.max_eq_creep_strain.max(1e-12);
+    let vm_max = cr
+        .initial_max_von_mises_pa
+        .max(cr.final_max_von_mises_pa)
+        .max(1.0);
+    let mut pts_ec = String::new();
+    let mut pts_vm = String::new();
+    for s in &cr.time_history {
+        let x = 8.0 + (s.time_hours / t_max) * 244.0;
+        let y_ec = 78.0 - (s.max_eq_creep_strain / ec_max).clamp(0.0, 1.0) * 62.0;
+        let y_vm = 78.0 - (s.max_von_mises_pa / vm_max).clamp(0.0, 1.0) * 62.0;
+        let _ = write!(pts_ec, "{x:.1},{y_ec:.1} ");
+        let _ = write!(pts_vm, "{x:.1},{y_vm:.1} ");
+    }
+    format!(
+        "<div class='ctl'><div style='font-weight:600;color:#e2e8f0'>Creep Strain &amp; Stress Relaxation (0..{:.0} h)</div>\
+        <svg viewBox='0 0 260 88' style='width:100%;height:88px;background:#0b1120;border:1px solid #243452;border-radius:4px'>\
+        <polyline fill='none' stroke='#38bdf8' stroke-width='1.6' stroke-dasharray='3,2' points='{pts_vm}'/>\
+        <polyline fill='none' stroke='#f59e0b' stroke-width='2' points='{pts_ec}'/>\
+        <text x='8' y='13' fill='#f59e0b' font-size='8.5'>eps_c {:.4}%</text>\
+        <text x='128' y='13' fill='#38bdf8' font-size='8.5'>VM {:.0}-&gt;{:.0} MPa</text>\
+        </svg></div>",
+        t_max,
+        ec_max * 100.0,
+        cr.initial_max_von_mises_pa * 1e-6,
+        cr.final_max_von_mises_pa * 1e-6
     )
 }
 

@@ -13,11 +13,12 @@ use voigt::element::audit_mesh_quality;
 use voigt::error::Result;
 use voigt::export::{
     attach_adaptive_history_json, attach_fatigue_json, attach_fracture_json, attach_laminate_json,
-    attach_scl_json, attach_submodel_json, harmonic_result_to_json,
+    attach_scl_json, attach_submodel_json, creep_result_to_json, harmonic_result_to_json,
     loadcase_envelope_result_to_json, modal_result_to_json, nonlinear_static_result_to_json,
     plastic_result_to_json, prestressed_modal_result_to_json, random_vib_result_to_json,
     response_spectrum_result_to_json, static_result_to_json, thermal_result_to_json,
-    topopt_result_to_json, transient_dynamic_result_to_json, vtu_fields_from_dynamic,
+    topopt_result_to_json, transient_dynamic_result_to_json, vtu_fields_from_creep,
+    vtu_fields_from_dynamic,
     vtu_fields_from_envelope, vtu_fields_from_harmonic, vtu_fields_from_modal,
     vtu_fields_from_plastic, vtu_fields_from_random_vib, vtu_fields_from_spectrum,
     vtu_fields_from_static, vtu_fields_from_thermal, write_html_for_executed, write_vtu,
@@ -368,6 +369,38 @@ fn run_cli() -> Result<()> {
                         write_vtu(Path::new(p), &exec.mesh, &vtu_fields_from_plastic(pl))?;
                     }
                     plastic_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, pl)
+                }
+                SimulationOutcome::Creep(cr) => {
+                    let r = &cr.static_result;
+                    println!(
+                        "  [Norton Creep] {:.0} h @ {:.0} C | max_eps_c={:.4}% (lim {:.2}%) | VM {:.2}->{:.2} MPa (relax {:.1}%) | LM t_r={:.0} h (FoS {:.2}x) ({:.1} ms)",
+                        cr.duration_hours,
+                        cr.service_temp_c,
+                        cr.max_eq_creep_strain * 100.0,
+                        cr.max_strain_limit_pct,
+                        cr.initial_max_von_mises_pa * 1e-6,
+                        cr.final_max_von_mises_pa * 1e-6,
+                        cr.stress_relaxation_pct,
+                        cr.rupture_time_hours,
+                        cr.rupture_life_fos,
+                        cr.total_time_ms
+                    );
+                    if let Some(ref p) = out_png {
+                        render_static_report_png(
+                            Path::new(p),
+                            &format!("{} (CREEP {:.0}H)", exec.spec.name.to_uppercase(), cr.duration_hours),
+                            &exec.mesh,
+                            &exec.material,
+                            r,
+                            view,
+                            cm,
+                            None,
+                        )?;
+                    }
+                    if let Some(ref p) = out_vtu {
+                        write_vtu(Path::new(p), &exec.mesh, &vtu_fields_from_creep(cr))?;
+                    }
+                    creep_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, cr)
                 }
                 SimulationOutcome::Thermal(th) => {
                     println!(

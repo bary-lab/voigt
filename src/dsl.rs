@@ -24,7 +24,10 @@ use crate::modal::{
 use crate::nonlinear::{
     NonlinearStaticConfig, NonlinearStaticProblem, NonlinearStaticResult, solve_nonlinear_static,
 };
-use crate::plastic::{PlasticConfig, PlasticProblem, PlasticResult, solve_plastic};
+use crate::plastic::{
+    CreepConfig, CreepProblem, CreepResult, PlasticConfig, PlasticProblem, PlasticResult,
+    solve_creep, solve_plastic,
+};
 use crate::random_vib::{
     PsdPoint, RandomVibProblem, RandomVibResult, ResponseSpectrumProblem, ResponseSpectrumResult,
     SpectrumCombination, SpectrumPoint, nasa_gevs_psd, solve_random_vibration,
@@ -64,6 +67,10 @@ pub enum SolveSpec {
     Plastic {
         steps: usize,
         hardening: f64,
+        target_fos: f64,
+    },
+    Creep {
+        config: CreepConfig,
         target_fos: f64,
     },
     Thermal,
@@ -258,6 +265,7 @@ pub enum SimulationOutcome {
     LoadcaseEnvelope(Box<LoadcaseEnvelopeResult>),
     NonlinearStatic(Box<NonlinearStaticResult>),
     Plastic(Box<PlasticResult>),
+    Creep(Box<CreepResult>),
     Thermal(ThermalResult),
     ThermoElastic(ThermalResult, StaticResult),
     Modal(ModalResult),
@@ -761,6 +769,9 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
                 "transient_structural" | "transient_dynamic" | "newmark" => {
                     solve = parse_transient_dynamic_spec(&args, line_no + 1)?;
                 }
+                "creep" | "norton_creep" => {
+                    solve = parse_creep_spec(&args, line_no + 1)?;
+                }
                 "region" => {
                     let box_str = args.get("box").ok_or_else(|| {
                         VoigtError::Parse(format!(
@@ -1260,6 +1271,9 @@ pub fn execute_spec(spec: SimulationSpec, base_dir: Option<&Path>) -> Result<Exe
             SimulationOutcome::Plastic(pl) => {
                 Some((&final_mesh, &pl.static_result.nodal_stresses))
             }
+            SimulationOutcome::Creep(cr) => {
+                Some((&final_mesh, &cr.static_result.nodal_stresses))
+            }
             SimulationOutcome::ThermoElastic(_, st) => Some((&final_mesh, &st.nodal_stresses)),
             SimulationOutcome::PrestressedModal(pm) => {
                 Some((&final_mesh, &pm.preload_static.nodal_stresses))
@@ -1377,6 +1391,7 @@ pub fn execute_spec(spec: SimulationSpec, base_dir: Option<&Path>) -> Result<Exe
                 .map(|c| c.result.nodal_stresses.as_slice()),
             SimulationOutcome::NonlinearStatic(nl) => Some(&nl.static_result.nodal_stresses),
             SimulationOutcome::Plastic(pl) => Some(&pl.static_result.nodal_stresses),
+            SimulationOutcome::Creep(cr) => Some(&cr.static_result.nodal_stresses),
             SimulationOutcome::ThermoElastic(_, st) => Some(&st.nodal_stresses),
             SimulationOutcome::PrestressedModal(pm) => Some(&pm.preload_static.nodal_stresses),
             SimulationOutcome::TopOpt(tp) => Some(&tp.optimized_static.nodal_stresses),
@@ -1400,6 +1415,9 @@ pub fn execute_spec(spec: SimulationSpec, base_dir: Option<&Path>) -> Result<Exe
             }
             SimulationOutcome::Plastic(pl) => {
                 Some(pl.static_result.max_principal_stress.max(0.0))
+            }
+            SimulationOutcome::Creep(cr) => {
+                Some(cr.static_result.max_principal_stress.max(0.0))
             }
             SimulationOutcome::ThermoElastic(_, st) => Some(st.max_principal_stress.max(0.0)),
             SimulationOutcome::PrestressedModal(pm) => {
@@ -1772,6 +1790,20 @@ fn run_solve_on_mesh(
             prob.foundations = foundations;
             prob.loads = struct_loads;
             SimulationOutcome::Plastic(Box::new(solve_plastic(mesh, &prob)?))
+        }
+        SolveSpec::Creep { config, .. } => {
+            let mut prob = CreepProblem::new(material.clone(), config.clone());
+            prob.constraints = constraints;
+            prob.reaction_groups = reaction_groups;
+            prob.foundations = foundations;
+            prob.loads = struct_loads;
+            if !thermal_bcs.is_empty() {
+                let mut th_prob = ThermalProblem::new(material.clone());
+                th_prob.bcs = thermal_bcs;
+                let th = solve_thermal_steady(mesh, &th_prob)?;
+                prob.nodal_temp_c = Some(th.temperatures_c);
+            }
+            SimulationOutcome::Creep(Box::new(solve_creep(mesh, &prob)?))
         }
         SolveSpec::Thermal => {
             let mut prob = ThermalProblem::new(material.clone());
@@ -2344,6 +2376,7 @@ fn parse_solve_expr(val: &str, line_no: usize) -> Result<SolveSpec> {
                     target_fos: fos,
                 })
             }
+            "creep" | "norton_creep" => parse_creep_spec(&map, line_no),
             "thermal" => Ok(SolveSpec::Thermal),
             "thermo_elastic" | "coupled" => {
                 let ref_t = map
@@ -2915,6 +2948,7 @@ pub fn inspect_dsl(dsl_text: &str, _base_dir: Option<&Path>) -> Result<DslDiagno
         SolveSpec::Static { .. } => "static",
         SolveSpec::NonlinearStatic { .. } => "nonlinear_static",
         SolveSpec::Plastic { .. } => "plastic",
+        SolveSpec::Creep { .. } => "creep",
         SolveSpec::Thermal => "thermal",
         SolveSpec::ThermoElastic { .. } => "thermo_elastic",
         SolveSpec::Modal { .. } => "modal",
@@ -3434,6 +3468,90 @@ fn parse_transient_dynamic_spec(
         rayleigh_alpha_m,
         rayleigh_beta_k,
         target_fos: fos,
+    })
+}
+
+fn parse_creep_spec(
+    map: &std::collections::HashMap<String, String>,
+    line_no: usize,
+) -> Result<SolveSpec> {
+    let duration_hours = map
+        .get("duration_h")
+        .or_else(|| map.get("duration"))
+        .or_else(|| map.get("hours"))
+        .map(|s| {
+            let clean = s
+                .trim()
+                .strip_suffix("h")
+                .or_else(|| s.trim().strip_suffix("hr"))
+                .unwrap_or(s.trim());
+            parse_value_with_unit(clean, line_no)
+        })
+        .transpose()?
+        .unwrap_or(1000.0)
+        .max(1e-6);
+    let temp_c = map
+        .get("temp")
+        .or_else(|| map.get("temperature"))
+        .or_else(|| map.get("t"))
+        .map(|s| parse_value_with_unit(s, line_no))
+        .transpose()?
+        .unwrap_or(650.0);
+    let num_steps = map
+        .get("steps")
+        .map(|s| parse_value_with_unit(s, line_no))
+        .transpose()?
+        .unwrap_or(20.0) as usize;
+    let max_strain_pct = map
+        .get("max_strain_pct")
+        .or_else(|| map.get("strain_limit"))
+        .map(|s| parse_value_with_unit(s, line_no))
+        .transpose()?
+        .unwrap_or(1.0);
+    let a_override = map
+        .get("a")
+        .or_else(|| map.get("norton_a"))
+        .map(|s| parse_value_with_unit(s, line_no))
+        .transpose()?;
+    let n_override = map
+        .get("n")
+        .or_else(|| map.get("norton_n"))
+        .map(|s| parse_value_with_unit(s, line_no))
+        .transpose()?;
+    let q_j_mol_override = if let Some(s) = map.get("q_kj").or_else(|| map.get("q_kj_mol")) {
+        Some(parse_value_with_unit(s, line_no)? * 1000.0)
+    } else if let Some(s) = map.get("q").or_else(|| map.get("q_j")) {
+        let v = parse_value_with_unit(s, line_no)?;
+        // Bare values <= 1000 are in kJ/mol; > 1000 are in J/mol
+        Some(if v <= 1000.0 { v * 1000.0 } else { v })
+    } else {
+        None
+    };
+    let larson_miller_c_override = map
+        .get("c_lm")
+        .or_else(|| map.get("lm_c"))
+        .map(|s| parse_value_with_unit(s, line_no))
+        .transpose()?;
+    let target_fos = map
+        .get("safety_factor")
+        .or_else(|| map.get("fos"))
+        .map(|s| parse_value_with_unit(s, line_no))
+        .transpose()?
+        .unwrap_or(1.5);
+
+    Ok(SolveSpec::Creep {
+        config: CreepConfig {
+            duration_hours,
+            temp_c,
+            num_steps: num_steps.max(1),
+            max_strain_pct: max_strain_pct.max(0.01),
+            a_override,
+            n_override,
+            q_j_mol_override,
+            larson_miller_c_override,
+            ..Default::default()
+        },
+        target_fos,
     })
 }
 

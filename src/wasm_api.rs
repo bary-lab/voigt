@@ -11,7 +11,7 @@ use crate::dsl::{ExecutedSimulation, SimulationOutcome, execute_spec, inspect_ds
 use crate::error::Result;
 use crate::export::{
     attach_adaptive_history_json, attach_fatigue_json, attach_fracture_json, attach_laminate_json,
-    attach_scl_json, attach_submodel_json, format_html_for_executed,
+    attach_scl_json, attach_submodel_json, creep_result_to_json, format_html_for_executed,
     harmonic_result_to_json, loadcase_envelope_result_to_json, modal_result_to_json,
     nonlinear_static_result_to_json, plastic_result_to_json, prestressed_modal_result_to_json,
     random_vib_result_to_json, response_spectrum_result_to_json, static_result_to_json,
@@ -48,6 +48,9 @@ fn executed_to_report_json(exec: &ExecutedSimulation) -> JsonValue {
         }
         SimulationOutcome::Plastic(pl) => {
             plastic_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, pl)
+        }
+        SimulationOutcome::Creep(cr) => {
+            creep_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, cr)
         }
         SimulationOutcome::Thermal(th) => {
             thermal_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, th, None)

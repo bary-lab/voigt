@@ -8,11 +8,12 @@ use crate::element::audit_mesh_quality;
 use crate::error::{Result, VoigtError};
 use crate::export::{
     attach_adaptive_history_json, attach_fatigue_json, attach_fracture_json, attach_laminate_json,
-    attach_scl_json, attach_submodel_json, harmonic_result_to_json,
+    attach_scl_json, attach_submodel_json, creep_result_to_json, harmonic_result_to_json,
     loadcase_envelope_result_to_json, modal_result_to_json, nonlinear_static_result_to_json,
     plastic_result_to_json, prestressed_modal_result_to_json, random_vib_result_to_json,
     response_spectrum_result_to_json, static_result_to_json, thermal_result_to_json,
-    topopt_result_to_json, transient_dynamic_result_to_json, vtu_fields_from_dynamic,
+    topopt_result_to_json, transient_dynamic_result_to_json, vtu_fields_from_creep,
+    vtu_fields_from_dynamic,
     vtu_fields_from_envelope, vtu_fields_from_harmonic, vtu_fields_from_modal,
     vtu_fields_from_plastic, vtu_fields_from_random_vib, vtu_fields_from_spectrum,
     vtu_fields_from_static, vtu_fields_from_thermal, write_html_for_executed, write_vtu,
@@ -447,6 +448,9 @@ fn tool_solve(args: &JsonValue) -> Result<JsonValue> {
             SimulationOutcome::Plastic(pl) => {
                 write_vtu(Path::new(vtu_path), &exec.mesh, &vtu_fields_from_plastic(pl))?;
             }
+            SimulationOutcome::Creep(cr) => {
+                write_vtu(Path::new(vtu_path), &exec.mesh, &vtu_fields_from_creep(cr))?;
+            }
             SimulationOutcome::Thermal(th) => {
                 write_vtu(
                     Path::new(vtu_path),
@@ -534,6 +538,9 @@ fn tool_solve(args: &JsonValue) -> Result<JsonValue> {
         SimulationOutcome::Plastic(pl) => {
             plastic_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, pl)
         }
+        SimulationOutcome::Creep(cr) => {
+            creep_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, cr)
+        }
         SimulationOutcome::Thermal(th) => {
             thermal_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, th, None)
         }
@@ -572,6 +579,7 @@ fn tool_solve(args: &JsonValue) -> Result<JsonValue> {
             SimulationOutcome::Static(r) => Some(r.max_von_mises),
             SimulationOutcome::NonlinearStatic(nl) => Some(nl.static_result.max_von_mises),
             SimulationOutcome::Plastic(pl) => Some(pl.static_result.max_von_mises),
+            SimulationOutcome::Creep(cr) => Some(cr.static_result.max_von_mises),
             SimulationOutcome::ThermoElastic(_, st) => Some(st.max_von_mises),
             SimulationOutcome::TopOpt(tp) => Some(tp.optimized_static.max_von_mises),
             _ => None,
@@ -662,6 +670,22 @@ fn tool_render(args: &JsonValue) -> Result<JsonValue> {
                 pl,
                 view,
                 cm,
+            )?;
+        }
+        SimulationOutcome::Creep(cr) => {
+            render_static_report_png(
+                path,
+                &format!(
+                    "{} (NORTON CREEP {:.0}h)",
+                    exec.spec.name.to_uppercase(),
+                    cr.duration_hours
+                ),
+                &exec.mesh,
+                &exec.material,
+                &cr.static_result,
+                view,
+                cm,
+                None,
             )?;
         }
         SimulationOutcome::ThermoElastic(th, st) => {

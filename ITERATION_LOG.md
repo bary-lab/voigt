@@ -418,3 +418,18 @@
     - 无阻尼自由振动 4 周期机械能守恒：$E_0 = 20.000000\,\text{J}$，动能峰值 `19.999879 J`，4 周期总机械能漂移 **`0.000000%`**；
     - 同步验证斜坡缓冲加载衰减效应、半正弦冲击 `.vgt` DSL `transient_structural(...)`、WASM API 与 MCP 端到端贯通。
   - 全量验收：`#![forbid(unsafe_code)]`、`PRODUCTION_UNWRAP_EXPECT_COUNT=0`、唯一依赖 `flate2`、`cargo clippy --all-targets -- -D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings` 零警告、`wasm32-unknown-unknown` 零警告、`cargo test` **70/70 全绿**、`release-lite` **1,076 KB**（`1,101,600 bytes` / `1.05 MiB`，仅 `+16 bytes`，严格 `<= 1.15 MB`）、`release` **1.66 MiB**（`1,742,144 bytes`）。
+
+
+## v3.6.12 — 高温 3D Arrhenius-Norton 幂律蠕变与应力松弛求解器 + Larson-Miller 持久断裂寿命审计（`creep()`）
+- **高温合金库与 3D 隐式中点 Norton 蠕变/应力松弛内核（`src/material.rs`, `src/structural.rs`, `src/plastic.rs`）**：
+  - 材料库升级至 **15 种内置工程材料**，新增镍基高温合金 `Inconel_718`（及 `inconel718`/`in718`/`ss316l`/`steel4340` 别名），并为 `Inconel_718`、`Ti_6Al_4V`、`Steel_304`/`SS316L`、`Steel_4140`/`4340`、`Al6061_T6`、`Copper_C110` 等标定 Arrhenius-Norton 常数 $(A, n, Q, C_{\text{LM}})$，支持 `.vgt` DSL 显式覆写。
+  - 在 `src/structural.rs` 复用一次预分解线性求解器 `PreparedLinearSolver`；在 `src/plastic.rs` 实现 `solve_creep`（兼容 `TET4`/`TET10`/`HEX8` $\bar{B}$、非零强制位移 `disp()` 与空间分布温度场 $T(\mathbf{x})$ 热-蠕变耦合）：通过自适应子步隐式中点（Crank-Nicolson）积分偏应力蠕变率 $\dot{\varepsilon}_c = A\sigma_{\text{vm}}^n e^{-Q/(RT)}$ 与等效节点蠕变载荷 $\mathbf{F}_c = \int \mathbf{B}^T\mathbf{D}\boldsymbol{\varepsilon}_c\,dV$，同步精确捕捉恒载蠕变累积与位移约束结构的应力松弛与重分布。
+- **Larson-Miller 持久断裂寿命审计与全栈贯通（`src/dsl.rs`, `src/export.rs`, `src/audit.rs`, `src/main.rs`, `src/mcp.rs`, `src/wasm_api.rs`）**：
+  - 在 `.vgt` DSL 新增声明式 `creep(duration_h=1000, temp=650, steps=20, max_strain_pct=1.0, a=..., n=..., q_kj=...)` 与 `solve: creep(...)`（存在热边界时自动先求稳态温度场并注入热-蠕变耦合），计算全模型最大等效蠕变应变、应力松弛比例、Larson-Miller 参数 $P_{\text{LM}}=T_K(C_{\text{LM}}+\log_{10} t_r)$、预计持久断裂时间 $t_{\text{rupture}}$ 与设计寿命安全系数，并在超限时自动触发 `CREEP_STRAIN_EXCEEDED` / `CREEP_RUPTURE_RISK` 改型建议。
+  - 完整贯通 JSON（`creep_audit`）、VTU（`EquivalentCreepStrain`）、零 CDN HTML5 查看器（内联蠕变应变+应力松弛双曲线 SVG）、CLI、MCP 与 `wasm_api`。
+- **第 32 项黄金解析基准与全红线验收**：
+  - 新增 `golden_norton_creep_and_stress_relaxation`：
+    - 恒载单轴 3D `HEX8`（`Inconel_718`, `650 C`, `200 MPa`, `1000 h`）：等效蠕变应变 `0.360000%`（误差 **0.00000%**）、端部总伸长 `0.920000 mm`（误差 **0.00000%**）；
+    - 恒位移单轴应力松弛（非零 `disp()` 初始 `500 MPa` 保持 `1000 h` 松弛至 `90.30 MPa`）：`t = 250 / 500 / 750 / 1000 h` 全程匹配闭式解析解 $\sigma(t) = [\sigma_0^{1-n} + (n-1)EA_{\text{eff}}t]^{1/(1-n)}$，最大误差仅 **`0.0057%`**（`t=1000h` 误差 **`0.0053%`**）；
+    - 同步验证 `760 C` 严苛工况 `.vgt` DSL `creep(...)` + `wasm_api` + 零 CDN HTML5 + MCP `voigt_eval` 全链路贯通及 `CREEP_STRAIN_EXCEEDED` / `CREEP_RUPTURE_RISK` 审计触发。
+  - 全量验收：`#![forbid(unsafe_code)]`、`PRODUCTION_UNWRAP_EXPECT_COUNT=0`、唯一依赖 `flate2`、`cargo clippy --all-targets -- -D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings` 零警告、`wasm32-unknown-unknown` 零警告、`cargo test` **71/71 全绿**、`release-lite` **1,092 KB**（`1,118,208 bytes` / `1.07 MiB`，严格 `<= 1.15 MB`）、`release` **1.71 MiB**（`1,791,744 bytes`）。
