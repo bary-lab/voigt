@@ -278,3 +278,16 @@
     - 15,000 RPM 高速旋转细长杆（HEX8/TET4/TET10）：端部伸长误差 **0.003% / 0.012% / 0.007%**，根部轴向应力误差 **0.08% / 0.10% / 0.11%**，总离心力误差 **0.0000%**，静力平衡残差 **`5.06e-14`**；
     - 悬臂梁 6-DOF 锚点支反力审计：`"left"` 精确输出 `Fy = +1000.00 N`、`Mx = -20.00 N·m`、`Mz = +400.00 N·m`，力/力矩平衡残差 **`2.24e-9 N` / `6.85e-10 N·m`**，并打通双锚点 `spin()` + MCP `voigt_solve`/`voigt_eval` 闭环。
   - 全量验收：`#![forbid(unsafe_code)]`、`PRODUCTION_UNWRAP_EXPECT_COUNT=0`、唯一依赖 `flate2`、`cargo clippy --all-targets -- -D warnings` 零警告、`wasm32-unknown-unknown` 零警告、`cargo test` **59/59 全绿**、`release-lite` **946 KB**（`968,640 bytes`，严格 `<= 995 KB`）、`release` **1.38 MB**（`1,444,720 bytes`）。
+
+
+## v3.6.2 — 多工况包络分析（共享刚度/预条件器复用）与线性静水压力载荷（`hydrostatic()`）
+- **共享刚度/预条件器多工况包络求解器（`src/structural.rs`, `src/dsl.rs`, `src/export.rs`, `src/audit.rs`, `src/main.rs`, `src/mcp.rs`）**：
+  - 在 `src/structural.rs` 新增可复用求解器 `PreparedLinearSolver`、`LoadcaseSpec`、`LoadcaseEnvelopeResult` 与 `solve_static_loadcases`：全局刚度矩阵 $\mathbf{K}$ 组装、Dirichlet 消去及 AMG / IC(0) / RCM Skyline $LDL^T$ 预条件器/分解**仅执行一次**，随后极速遍历求解全部 $M$ 个工况并聚合逐节点最不利 Von Mises 包络场、最小安全系数与主导工况（`governing_loadcase`）。
+  - 在 `.vgt` DSL 新增声明式多工况块语法 `loadcase "<name>" { ... }`（支持单行与多行块，自动继承顶层共享重力/约束），全链路接入 JSON（`envelope_max_vm_mpa`、`envelope_min_fos`、`governing_loadcase`、`loadcases` 逐工况明细）、VTU、零 CDN HTML5 3D 查看器（内嵌工况柱状对比 SVG 图）、`eval` 审计与 MCP 工具。
+- **线性变化静水压力载荷（`StructuralLoad::Hydrostatic`, DSL `hydrostatic(...)`）**：
+  - 实现精确表面高斯积分 `apply_hydrostatic_face`（HEX8 四边形面 2×2 高斯、TET4 三角面 3 点 Hammer、TET10 六节点二阶三角面 4 点三阶对称求积），在浸润面精确施加随深度线性变化压力 $p(\mathbf{x}) = \rho g \max(0, h_0 - \mathbf{x}\cdot\hat{\mathbf{u}})$，同步支持 SIMP 拓扑优化。
+- **黄金解析基准与全红线验收**：
+  - 新增 `golden_hydrostatic_pressure_and_multi_loadcase_envelope`：
+    - 垂直水墙静水压力（HEX8 / TET4 / TET10 全覆盖）：总推力 `353.160 N`（误差 **0.0000%**）、压力中心高度 $y_{\text{cp}} = H/3 = 0.20000\,\text{m}$（误差 **0.0000%**）、底端倾覆反力矩 `70.632 N·m`（误差 **0.0000%**）；
+    - 三工况（`cruise` / `gust` / `landing`）共享 $\mathbf{K}$ 包络分析与独立单工况求解最大相对偏差 **`0.00e0`**（比特级一致），准确锁定主导工况 `gust`，并完整打通多工况 + `hydrostatic()` DSL → MCP `voigt_solve` + HTML5 + `voigt_eval` 闭环。
+  - 全量验收：`#![forbid(unsafe_code)]`、`PRODUCTION_UNWRAP_EXPECT_COUNT=0`、唯一依赖 `flate2`、`cargo clippy --all-targets -- -D warnings` 零警告、`wasm32-unknown-unknown` 零警告、`cargo test` **60/60 全绿**、`release-lite` **962 KB**（`985,280 bytes`，严格 `<= 1.02 MB`）、`release` **1.41 MB**（`1,477,776 bytes`）。

@@ -199,6 +199,7 @@ pub fn run_topology_optimization(
                 StructuralLoad::SurfaceTraction { face_indices, .. }
                 | StructuralLoad::TotalFaceForce { face_indices, .. }
                 | StructuralLoad::SurfacePressure { face_indices, .. }
+                | StructuralLoad::Hydrostatic { face_indices, .. }
                 | StructuralLoad::BearingLoad { face_indices, .. }
                 | StructuralLoad::BoltPreload { face_indices, .. } => {
                     for &fi in face_indices {
@@ -610,6 +611,24 @@ pub fn run_topology_optimization(
                     opt_prob.loads.push(StructuralLoad::SurfacePressure {
                         face_indices: mapped,
                         pressure: *pressure,
+                    });
+                }
+            }
+            StructuralLoad::Hydrostatic {
+                face_indices,
+                fluid_density,
+                gravity,
+                surface_level,
+                up_axis,
+            } => {
+                let mapped = map_surface_faces(mesh, &opt_mesh, face_indices, &old_to_new_node);
+                if !mapped.is_empty() {
+                    opt_prob.loads.push(StructuralLoad::Hydrostatic {
+                        face_indices: mapped,
+                        fluid_density: *fluid_density,
+                        gravity: *gravity,
+                        surface_level: *surface_level,
+                        up_axis: *up_axis,
                     });
                 }
             }

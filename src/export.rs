@@ -17,7 +17,7 @@ use crate::nonlinear::NonlinearStaticResult;
 use crate::plastic::PlasticResult;
 use crate::random_vib::RandomVibResult;
 use crate::report_gfx::auto_deform_scale;
-use crate::structural::StaticResult;
+use crate::structural::{LoadcaseEnvelopeResult, StaticResult};
 use crate::thermal::ThermalResult;
 use crate::topopt::TopOptResult;
 
@@ -233,6 +233,33 @@ pub fn vtu_fields_from_dynamic(td: &TransientDynamicResult) -> VtuFields {
             ("PeakDisplacement_mm".into(), mag_mm),
         ],
         point_vectors: vec![("PeakDisplacement_m".into(), td.peak_displacements.clone())],
+        cell_scalars: Vec::new(),
+    }
+}
+
+/// Build VTU field bundle from a multi-loadcase static envelope solve.
+pub fn vtu_fields_from_envelope(env: &LoadcaseEnvelopeResult) -> VtuFields {
+    let vm_mpa: Vec<f64> = env
+        .envelope_nodal_von_mises
+        .iter()
+        .map(|&v| v * 1e-6)
+        .collect();
+    let gov_idx: Vec<f64> = env
+        .envelope_governing_case_idx
+        .iter()
+        .map(|&i| i as f64)
+        .collect();
+    let disp = env
+        .cases
+        .get(env.governing_loadcase_idx)
+        .map(|c| c.result.displacements.clone())
+        .unwrap_or_default();
+    VtuFields {
+        point_scalars: vec![
+            ("Envelope_VonMises_MPa".into(), vm_mpa),
+            ("Governing_Loadcase_Idx".into(), gov_idx),
+        ],
+        point_vectors: vec![("Governing_Displacement_m".into(), disp)],
         cell_scalars: Vec::new(),
     }
 }
@@ -474,6 +501,80 @@ pub fn static_result_to_json(
         "solve_time_ms".into(),
         JsonValue::Number(round4(res.solve_time_ms)),
     );
+    JsonValue::Object(m)
+}
+
+/// Serialize a multi-loadcase envelope result to structured JSON with per-loadcase breakdown.
+pub fn loadcase_envelope_result_to_json(
+    model_name: &str,
+    mesh: &VolumeMesh,
+    mat: &Material,
+    env: &LoadcaseEnvelopeResult,
+) -> JsonValue {
+    let mut m = BTreeMap::new();
+    m.insert("schema".into(), JsonValue::String("voigt.report.v1".into()));
+    m.insert(
+        "analysis".into(),
+        JsonValue::String("static_loadcase_envelope".into()),
+    );
+    m.insert("model".into(), JsonValue::String(model_name.into()));
+    m.insert("material".into(), JsonValue::String(mat.id.clone()));
+    m.insert("nodes".into(), JsonValue::Number(mesh.num_nodes() as f64));
+    m.insert(
+        "elements".into(),
+        JsonValue::Number(mesh.num_elements() as f64),
+    );
+    m.insert(
+        "num_loadcases".into(),
+        JsonValue::Number(env.cases.len() as f64),
+    );
+    m.insert(
+        "governing_loadcase".into(),
+        JsonValue::String(env.governing_loadcase.clone()),
+    );
+    m.insert(
+        "envelope_max_vm_mpa".into(),
+        JsonValue::Number(round4(env.envelope_max_von_mises * 1e-6)),
+    );
+    m.insert(
+        "envelope_min_fos".into(),
+        JsonValue::Number(round4(env.envelope_min_safety_factor)),
+    );
+    m.insert(
+        "envelope_max_displacement_mm".into(),
+        JsonValue::Number(round6(env.envelope_max_displacement * 1e3)),
+    );
+    m.insert(
+        "hotspot_mm".into(),
+        JsonValue::Array(vec![
+            JsonValue::Number(round4(env.envelope_max_von_mises_pos.x * 1e3)),
+            JsonValue::Number(round4(env.envelope_max_von_mises_pos.y * 1e3)),
+            JsonValue::Number(round4(env.envelope_max_von_mises_pos.z * 1e3)),
+        ]),
+    );
+    m.insert("solver".into(), JsonValue::String(env.solver_name.clone()));
+    m.insert(
+        "shared_setup_time_ms".into(),
+        JsonValue::Number(round4(env.shared_setup_time_ms)),
+    );
+    m.insert(
+        "total_time_ms".into(),
+        JsonValue::Number(round4(env.total_time_ms)),
+    );
+
+    let cases_arr: Vec<JsonValue> = env
+        .cases
+        .iter()
+        .map(|entry| {
+            let mut cm = match static_result_to_json(&entry.name, mesh, mat, &entry.result) {
+                JsonValue::Object(map) => map,
+                _ => BTreeMap::new(),
+            };
+            cm.insert("loadcase".into(), JsonValue::String(entry.name.clone()));
+            JsonValue::Object(cm)
+        })
+        .collect();
+    m.insert("loadcases".into(), JsonValue::Array(cases_arr));
     JsonValue::Object(m)
 }
 
@@ -1245,6 +1346,50 @@ pub fn write_html_for_executed(path: &Path, exec: &ExecutedSimulation) -> Result
             };
             write_html_viewer(path, &exec.mesh, &vm, Some(&r.displacements), &meta)
         }
+        SimulationOutcome::LoadcaseEnvelope(env) => {
+            let vm: Vec<f64> = env
+                .envelope_nodal_von_mises
+                .iter()
+                .map(|&v| v * 1e-6)
+                .collect();
+            let gov_disp = env
+                .cases
+                .get(env.governing_loadcase_idx)
+                .map(|c| c.result.displacements.as_slice());
+            let env_svg = build_loadcase_bar_svg(env);
+            let meta = HtmlViewerMeta {
+                title,
+                analysis: format!(
+                    "Multi-Loadcase Envelope ({} cases, Gov: {})",
+                    env.cases.len(),
+                    env.governing_loadcase
+                ),
+                material: mat_id,
+                field_name: "Envelope Von Mises".into(),
+                unit: "MPa".into(),
+                min_val: 0.0,
+                max_val: (env.envelope_max_von_mises * 1e-6).max(1e-4),
+                fos: Some(env.envelope_min_safety_factor),
+                zz_error_pct: env
+                    .cases
+                    .get(env.governing_loadcase_idx)
+                    .map(|c| c.result.zz_error_pct),
+                max_disp_mm: env.envelope_max_displacement * 1e3,
+                hotspot_mm: [
+                    env.envelope_max_von_mises_pos.x * 1e3,
+                    env.envelope_max_von_mises_pos.y * 1e3,
+                    env.envelope_max_von_mises_pos.z * 1e3,
+                ],
+                default_deform_scale: auto_deform_scale(&exec.mesh, env.envelope_max_displacement),
+                solver: format!("{} (Shared K)", env.solver_name),
+                extra_kpi: Some((
+                    "Governing Case".into(),
+                    env.governing_loadcase.clone(),
+                )),
+                extra_svg: Some(env_svg),
+            };
+            write_html_viewer(path, &exec.mesh, &vm, gov_disp, &meta)
+        }
         SimulationOutcome::NonlinearStatic(nl) => {
             let r = &nl.static_result;
             let vm: Vec<f64> = r.nodal_von_mises.iter().map(|&v| v * 1e-6).collect();
@@ -1539,6 +1684,39 @@ fn build_frf_svg(hm: &HarmonicResult) -> String {
         <text x='8' y='14' fill='#94a3b8' font-size='9'>Peak {:.1}Hz (Q={:.1}x)</text>\
         </svg></div>",
         f_min, f_max, hm.peak_freq_hz, hm.peak_amplification_q
+    )
+}
+
+fn build_loadcase_bar_svg(env: &LoadcaseEnvelopeResult) -> String {
+    if env.cases.is_empty() {
+        return String::new();
+    }
+    let peak = env.envelope_max_von_mises.max(1e-6);
+    let h_svg = (env.cases.len() * 20 + 18).max(48);
+    let mut bars = String::new();
+    for (i, c) in env.cases.iter().enumerate() {
+        let y = 14 + i * 20;
+        let vm = c.result.max_von_mises;
+        let w = ((vm / peak).clamp(0.0, 1.0) * 150.0).max(2.0);
+        let fill = if i == env.governing_loadcase_idx {
+            "#ef4444"
+        } else {
+            "#38bdf8"
+        };
+        let label = c.name.chars().take(12).collect::<String>();
+        let _ = write!(
+            bars,
+            "<text x='6' y='{yt}' fill='#cbd5e1' font-size='9'>{label}</text>\
+             <rect x='74' y='{y}' width='{w:.1}' height='12' rx='2' fill='{fill}'/>\
+             <text x='228' y='{yt}' fill='#94a3b8' font-size='9'>{vm_mpa:.1}</text>",
+            yt = y + 9,
+            vm_mpa = vm * 1e-6
+        );
+    }
+    format!(
+        "<div class='ctl'><div style='font-weight:600;color:#e2e8f0'>Loadcase Envelope (MPa)</div>\
+        <svg viewBox='0 0 260 {h_svg}' style='width:100%;height:{h_svg}px;background:#0b1120;border:1px solid #243452;border-radius:4px'>\
+        {bars}</svg></div>"
     )
 }
 

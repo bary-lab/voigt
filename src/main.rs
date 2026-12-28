@@ -11,12 +11,12 @@ use voigt::element::audit_mesh_quality;
 use voigt::error::Result;
 use voigt::export::{
     attach_adaptive_history_json, attach_fatigue_json, harmonic_result_to_json,
-    modal_result_to_json, nonlinear_static_result_to_json, plastic_result_to_json,
-    random_vib_result_to_json, static_result_to_json, thermal_result_to_json,
-    topopt_result_to_json, transient_dynamic_result_to_json, vtu_fields_from_dynamic,
-    vtu_fields_from_harmonic, vtu_fields_from_modal, vtu_fields_from_plastic,
-    vtu_fields_from_random_vib, vtu_fields_from_static, vtu_fields_from_thermal,
-    write_html_for_executed, write_vtu,
+    loadcase_envelope_result_to_json, modal_result_to_json, nonlinear_static_result_to_json,
+    plastic_result_to_json, random_vib_result_to_json, static_result_to_json,
+    thermal_result_to_json, topopt_result_to_json, transient_dynamic_result_to_json,
+    vtu_fields_from_dynamic, vtu_fields_from_envelope, vtu_fields_from_harmonic,
+    vtu_fields_from_modal, vtu_fields_from_plastic, vtu_fields_from_random_vib,
+    vtu_fields_from_static, vtu_fields_from_thermal, write_html_for_executed, write_vtu,
 };
 use voigt::geometry::{TriMesh, builtin_part};
 use voigt::harmonic::evaluate_fatigue;
@@ -211,6 +211,39 @@ fn run_cli() -> Result<()> {
                         write_vtu(Path::new(p), &exec.mesh, &vtu_fields_from_static(r))?;
                     }
                     static_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, r)
+                }
+                SimulationOutcome::LoadcaseEnvelope(env) => {
+                    println!(
+                        "  [Loadcase Envelope] {} cases | gov='{}' | env_VM={:.2} MPa | min_FoS={:.2}x | max_disp={:.3} mm | shared_K={:.1} ms total={:.1} ms",
+                        env.cases.len(),
+                        env.governing_loadcase,
+                        env.envelope_max_von_mises * 1e-6,
+                        env.envelope_min_safety_factor,
+                        env.envelope_max_displacement * 1e3,
+                        env.shared_setup_time_ms,
+                        env.total_time_ms
+                    );
+                    if let Some(ref p) = out_png {
+                        let gov = &env.cases[env.governing_loadcase_idx];
+                        render_static_report_png(
+                            Path::new(p),
+                            &format!(
+                                "{} (ENVELOPE GOV: {})",
+                                exec.spec.name.to_uppercase(),
+                                env.governing_loadcase.to_uppercase()
+                            ),
+                            &exec.mesh,
+                            &exec.material,
+                            &gov.result,
+                            view,
+                            cm,
+                            None,
+                        )?;
+                    }
+                    if let Some(ref p) = out_vtu {
+                        write_vtu(Path::new(p), &exec.mesh, &vtu_fields_from_envelope(env))?;
+                    }
+                    loadcase_envelope_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, env)
                 }
                 SimulationOutcome::NonlinearStatic(nl) => {
                     let r = &nl.static_result;

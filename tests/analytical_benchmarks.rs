@@ -2159,3 +2159,197 @@ fn golden_centrifugal_rotating_bar_and_6dof_anchor_reactions() {
     assert!(resp_eval.contains("equilibrium_force_residual_n"));
     assert!(resp_eval.contains("equilibrium_moment_residual_nm"));
 }
+
+#[test]
+fn golden_hydrostatic_pressure_and_multi_loadcase_envelope() {
+    use voigt::dsl::{SimulationOutcome, execute_spec, parse_dsl};
+    use voigt::mcp::handle_mcp_message;
+    use voigt::structural::{LoadcaseSpec, solve_static_loadcases};
+
+    // 1. Exact Hydrostatic Linearly-Varying Fluid Pressure Benchmark across HEX8, TET4 & TET10:
+    //    Vertical wall: x in [0, 0.05], y in [0, H=0.60], z in [0, W=0.20], fixed at bottom (y=0).
+    //    Water (rho=1000, g=9.81, surface y=H=0.60) acts on wetted face x=0 (normal -X -> load +X).
+    //    Exact resultant force: F_x = 0.5 * rho * g * H^2 * W = 353.16 N
+    //    Exact center of pressure: y_cp = H / 3 = 0.2000 m
+    //    Exact base reaction wrench: Rx = -353.16 N, Mz = +y_cp * F_x = +70.632 N*m!
+    let (t, h, w) = (0.05_f64, 0.60_f64, 0.20_f64);
+    let rho = 1000.0_f64;
+    let g = 9.81_f64;
+    let fx_exact = 0.5 * rho * g * h * h * w;
+    let ycp_exact = h / 3.0;
+    let mz_exact = ycp_exact * fx_exact;
+    let mat = lookup_material("Steel_304").unwrap();
+
+    let sz = Vec3::new(t, h, w);
+    let hex_mesh = VolumeMesh::structured_hex8_box(Vec3::ZERO, sz, 1, 6, 2);
+    let tet4_mesh = VolumeMesh::structured_tet4_box(Vec3::ZERO, sz, 1, 6, 2);
+    let tet10_mesh = VolumeMesh::structured_tet10_box(Vec3::ZERO, sz, 1, 4, 2);
+
+    for (label, mesh) in [
+        ("HEX8", &hex_mesh),
+        ("TET4", &tet4_mesh),
+        ("TET10", &tet10_mesh),
+    ] {
+        let mut prob = StaticProblem::new(mat.clone());
+        let bot_nodes = mesh.select_nodes(|_, p| p.y.abs() < 1e-9);
+        prob.fix_named_nodes("bottom", &bot_nodes);
+        let left_faces = mesh.select_faces(|f| f.centroid.x.abs() < 1e-6 && f.normal.x < -0.5);
+        prob.loads.push(StructuralLoad::Hydrostatic {
+            face_indices: left_faces,
+            fluid_density: rho,
+            gravity: g,
+            surface_level: h,
+            up_axis: Vec3::new(0.0, 1.0, 0.0),
+        });
+        let res = solve_static(mesh, &prob).unwrap();
+
+        let rx = &res.anchor_reactions[0];
+        let fx_num = -rx.force_n.x;
+        let mz_num = rx.moment_nm.z;
+        let ycp_num = mz_num / fx_num;
+        let err_fx = (fx_num - fx_exact).abs() / fx_exact;
+        let err_ycp = (ycp_num - ycp_exact).abs() / ycp_exact;
+        let err_mz = (mz_num - mz_exact).abs() / mz_exact;
+        println!(
+            "[Hydrostatic {label}] Fx={fx_num:.3}N (exact {fx_exact:.3}N, err={:.4}%) | y_cp={ycp_num:.5}m (exact {ycp_exact:.5}m, err={:.4}%) | Mz={mz_num:.3}Nm (err={:.4}%)",
+            err_fx * 100.0,
+            err_ycp * 100.0,
+            err_mz * 100.0
+        );
+        assert!(err_fx < 0.005, "{label} hydrostatic Fx err {:.4}% >= 0.5%", err_fx * 100.0);
+        assert!(err_ycp < 0.005, "{label} hydrostatic y_cp err {:.4}% >= 0.5%", err_ycp * 100.0);
+        assert!(err_mz < 0.005, "{label} hydrostatic Mz err {:.4}% >= 0.5%", err_mz * 100.0);
+    }
+
+    // 2. Multi-Loadcase Envelope with Shared Stiffness/Preconditioner vs Independent Single-Case Solves:
+    let beam = VolumeMesh::structured_hex8_box(Vec3::ZERO, Vec3::new(0.30, 0.04, 0.04), 8, 2, 2);
+    let al = lookup_material("Al6061_T6").unwrap();
+    let left_nodes = beam.select_nodes(|_, p| p.x.abs() < 1e-9);
+    let right_faces = beam.select_faces(|f| (f.centroid.x - 0.30).abs() < 1e-6 && f.normal.x > 0.5);
+
+    let mut base = StaticProblem::new(al.clone());
+    base.fix_named_nodes("left", &left_nodes);
+
+    let lc_defs = vec![
+        LoadcaseSpec {
+            name: "cruise".into(),
+            loads: vec![StructuralLoad::TotalFaceForce {
+                face_indices: right_faces.clone(),
+                total_force: Vec3::new(0.0, -400.0, 0.0),
+            }],
+        },
+        LoadcaseSpec {
+            name: "gust".into(),
+            loads: vec![StructuralLoad::TotalFaceForce {
+                face_indices: right_faces.clone(),
+                total_force: Vec3::new(0.0, -1500.0, 0.0),
+            }],
+        },
+        LoadcaseSpec {
+            name: "landing".into(),
+            loads: vec![StructuralLoad::TotalFaceForce {
+                face_indices: right_faces.clone(),
+                total_force: Vec3::new(0.0, -800.0, 350.0),
+            }],
+        },
+    ];
+
+    let env = solve_static_loadcases(&beam, &base, &lc_defs).unwrap();
+    assert_eq!(env.cases.len(), 3);
+    assert_eq!(env.governing_loadcase, "gust");
+    assert_eq!(env.governing_loadcase_idx, 1);
+
+    // Confirm bit-for-bit (< 1e-9) agreement with independent single-case solve_static calls!
+    let mut max_rel_diff = 0.0_f64;
+    for (ci, lc) in lc_defs.iter().enumerate() {
+        let mut single_prob = base.clone();
+        single_prob.loads = lc.loads.clone();
+        let ref_res = solve_static(&beam, &single_prob).unwrap();
+        let env_res = &env.cases[ci].result;
+
+        let diff_d = (env_res.max_displacement - ref_res.max_displacement).abs()
+            / ref_res.max_displacement.max(1e-12);
+        let diff_vm =
+            (env_res.max_von_mises - ref_res.max_von_mises).abs() / ref_res.max_von_mises.max(1e-6);
+        max_rel_diff = max_rel_diff.max(diff_d).max(diff_vm);
+    }
+    println!(
+        "[Loadcase Envelope] 3 cases | gov='{}' | env_VM={:.2}MPa | min_FoS={:.2}x | max_rel_diff_vs_single={:.2e} | shared_K={:.2}ms total={:.2}ms",
+        env.governing_loadcase,
+        env.envelope_max_von_mises * 1e-6,
+        env.envelope_min_safety_factor,
+        max_rel_diff,
+        env.shared_setup_time_ms,
+        env.total_time_ms
+    );
+    assert!(
+        max_rel_diff < 1e-9,
+        "Envelope vs single-case discrepancy {max_rel_diff:.3e} >= 1e-9"
+    );
+
+    // Verify per-node envelope max matches exact max across all 3 cases
+    for ni in 0..beam.num_nodes() {
+        let manual_max = env
+            .cases
+            .iter()
+            .map(|c| c.result.nodal_von_mises[ni])
+            .fold(0.0_f64, f64::max);
+        assert!((env.envelope_nodal_von_mises[ni] - manual_max).abs() < 1e-6);
+    }
+
+    // 3. End-to-end DSL (loadcase blocks + hydrostatic) + MCP voigt_solve + HTML5 + voigt_eval
+    let tmp_html = std::env::temp_dir().join("voigt_v362_envelope.html");
+    let tmp_html_str = tmp_html.to_string_lossy().replace('\\', "\\\\");
+    let dsl_env = r#"model "marine_tank_envelope" {
+  geometry: box(50mm, 600mm, 200mm)
+  mesh: hex8(size=50mm)
+  material: Al6061_T6
+  fix(face="bottom")
+  loadcase "normal_fill" {
+    hydrostatic(face="left", density=1000, surface=0.4m)
+  }
+  loadcase "full_surge" {
+    hydrostatic(face="left", density=1025, surface=0.6m)
+    gravity: [0, -9.81, 0]
+  }
+  loadcase "spin_slosh" {
+    hydrostatic(face="left", density=1000, surface=0.5m)
+    load(face="top", force=[120N, 0, 0])
+  }
+  solve: static(safety_factor=2.0)
+}"#;
+    let exec_dsl = execute_spec(parse_dsl(dsl_env).unwrap(), None).unwrap();
+    match &exec_dsl.outcome {
+        SimulationOutcome::LoadcaseEnvelope(e) => {
+            assert_eq!(e.cases.len(), 3);
+            assert_eq!(e.governing_loadcase, "spin_slosh");
+        }
+        _ => panic!("Expected LoadcaseEnvelope outcome"),
+    }
+
+    let escaped = dsl_env
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n");
+    let req_solve = format!(
+        r#"{{"jsonrpc":"2.0","id":40,"method":"tools/call","params":{{"name":"voigt_solve","arguments":{{"dsl":"{escaped}","out_html":"{tmp_html_str}"}}}}}}"#
+    );
+    let resp_solve = handle_mcp_message(&req_solve).unwrap().to_json_string();
+    assert!(!resp_solve.contains("\"isError\":true"), "MCP solve error: {resp_solve}");
+    assert!(resp_solve.contains("static_loadcase_envelope"));
+    assert!(resp_solve.contains("governing_loadcase"));
+    assert!(resp_solve.contains("normal_fill") && resp_solve.contains("full_surge") && resp_solve.contains("spin_slosh"));
+
+    let html = std::fs::read_to_string(&tmp_html).unwrap();
+    assert!(html.contains("Loadcase Envelope") && html.contains("<rect"));
+    assert!(!html.contains("https://") && !html.contains("http://"));
+    let _ = std::fs::remove_file(&tmp_html);
+
+    let req_eval = format!(
+        r#"{{"jsonrpc":"2.0","id":41,"method":"tools/call","params":{{"name":"voigt_eval","arguments":{{"dsl":"{escaped}"}}}}}}"#
+    );
+    let resp_eval = handle_mcp_message(&req_eval).unwrap().to_json_string();
+    assert!(!resp_eval.contains("\"isError\":true"), "MCP eval error: {resp_eval}");
+    assert!(resp_eval.contains("static_loadcase_envelope"));
+    assert!(resp_eval.contains("governing_loadcase"));
+}

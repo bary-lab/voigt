@@ -10,7 +10,7 @@ use crate::mesh::VolumeMesh;
 use crate::modal::ModalResult;
 use crate::plastic::PlasticResult;
 use crate::random_vib::RandomVibResult;
-use crate::structural::{AnchorReaction, StaticResult};
+use crate::structural::{AnchorReaction, LoadcaseEnvelopeResult, StaticResult};
 use crate::thermal::ThermalResult;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,6 +82,7 @@ pub struct EngineeringAudit {
     pub reactions: Vec<AnchorReaction>,
     pub equilibrium_force_residual_n: Option<f64>,
     pub equilibrium_moment_residual_nm: Option<f64>,
+    pub governing_loadcase: Option<String>,
     pub hotspots: Vec<HotspotInfo>,
     pub recommendations: Vec<RedesignAction>,
     pub material_alternatives: Vec<MaterialAlternative>,
@@ -219,6 +220,9 @@ impl EngineeringAudit {
                 JsonValue::Number(r4(v)),
             );
         }
+        if let Some(ref gov) = self.governing_loadcase {
+            m.insert("governing_loadcase".into(), JsonValue::String(gov.clone()));
+        }
 
         let hs: Vec<JsonValue> = self
             .hotspots
@@ -290,6 +294,13 @@ pub fn audit_executed_simulation(exec: &ExecutedSimulation) -> EngineeringAudit 
                 _ => 2.0,
             };
             audit_static(&exec.spec.name, &exec.mesh, &exec.material, res, target)
+        }
+        SimulationOutcome::LoadcaseEnvelope(env) => {
+            let target = match exec.spec.solve {
+                SolveSpec::Static { target_fos } => target_fos,
+                _ => 2.0,
+            };
+            audit_loadcase_envelope(&exec.spec.name, &exec.mesh, &exec.material, env, target)
         }
         SimulationOutcome::NonlinearStatic(nl) => {
             let target = match exec.spec.solve {
@@ -655,6 +666,7 @@ pub fn audit_static(
         equilibrium_moment_residual_nm: Some(
             (res.applied_moment_sum + res.reaction_moment_sum).norm(),
         ),
+        governing_loadcase: None,
         hotspots,
         recommendations: recs,
         material_alternatives: alts,
@@ -827,6 +839,7 @@ pub fn audit_thermal(
             .map(|s| (s.applied_force_sum + s.reaction_force_sum).norm()),
         equilibrium_moment_residual_nm: coupled_static
             .map(|s| (s.applied_moment_sum + s.reaction_moment_sum).norm()),
+        governing_loadcase: None,
         hotspots,
         recommendations: recs,
         material_alternatives: Vec::new(),
@@ -931,6 +944,7 @@ pub fn audit_modal(
         reactions: Vec::new(),
         equilibrium_force_residual_n: None,
         equilibrium_moment_residual_nm: None,
+        governing_loadcase: None,
         hotspots: Vec::new(),
         recommendations: recs,
         material_alternatives: Vec::new(),
@@ -996,6 +1010,7 @@ pub fn audit_harmonic(model_name: &str, hm: &HarmonicResult) -> EngineeringAudit
         reactions: Vec::new(),
         equilibrium_force_residual_n: None,
         equilibrium_moment_residual_nm: None,
+        governing_loadcase: None,
         hotspots: Vec::new(),
         recommendations: recs,
         material_alternatives: Vec::new(),
@@ -1069,6 +1084,7 @@ pub fn audit_transient_dynamic(
         reactions: Vec::new(),
         equilibrium_force_residual_n: None,
         equilibrium_moment_residual_nm: None,
+        governing_loadcase: None,
         hotspots: vec![HotspotInfo {
             rank: 1,
             value: td.peak_von_mises_pa * 1e-6,
@@ -1159,6 +1175,7 @@ pub fn audit_random_vibration(
         reactions: Vec::new(),
         equilibrium_force_residual_n: None,
         equilibrium_moment_residual_nm: None,
+        governing_loadcase: None,
         hotspots: vec![HotspotInfo {
             rank: 1,
             value: rv.max_vm_3sigma_pa * 1e-6,
@@ -1172,6 +1189,24 @@ pub fn audit_random_vibration(
         recommendations: recs,
         material_alternatives: Vec::new(),
     }
+}
+
+/// Deterministic Multi-Loadcase Envelope Engineering Audit (evaluates governing loadcase).
+pub fn audit_loadcase_envelope(
+    model_name: &str,
+    mesh: &VolumeMesh,
+    mat: &Material,
+    env: &LoadcaseEnvelopeResult,
+    target_fos: f64,
+) -> EngineeringAudit {
+    let gov = &env.cases[env.governing_loadcase_idx];
+    let mut a = audit_static(model_name, mesh, mat, &gov.result, target_fos);
+    a.analysis = "static_loadcase_envelope".into();
+    a.max_von_mises_mpa = Some(env.envelope_max_von_mises * 1e-6);
+    a.min_safety_factor = Some(env.envelope_min_safety_factor);
+    a.max_displacement_mm = Some(env.envelope_max_displacement * 1e3);
+    a.governing_loadcase = Some(env.governing_loadcase.clone());
+    a
 }
 
 fn extract_top_hotspots(

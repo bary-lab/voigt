@@ -20,8 +20,8 @@ use crate::random_vib::{
 };
 use crate::step_io::import_step_file;
 use crate::structural::{
-    CompressionSupport, NodeConstraint, ReactionGroup, StaticProblem, StaticResult, StructuralLoad,
-    solve_static,
+    CompressionSupport, LoadcaseEnvelopeResult, LoadcaseSpec, NodeConstraint, ReactionGroup,
+    StaticProblem, StaticResult, StructuralLoad, solve_static, solve_static_loadcases,
 };
 use crate::thermal::{
     ThermalBC, ThermalProblem, ThermalResult, solve_thermal_steady, solve_thermo_elastic,
@@ -135,6 +135,13 @@ pub enum DslStatement {
         anchor: String,
         pressure_pa: f64,
     },
+    HydrostaticLoad {
+        anchor: String,
+        fluid_density: f64,
+        gravity: f64,
+        surface_level: f64,
+        up_axis: Vec3,
+    },
     Gravity(Vec3),
     Centrifugal {
         omega_rad_s: f64,
@@ -173,6 +180,13 @@ pub struct MaterialRegionSpec {
     pub orientation_deg: [f64; 3],
 }
 
+/// Declarative multi-loadcase block (`loadcase "<name>" { ... }`) sharing assembled K & BCs.
+#[derive(Debug, Clone)]
+pub struct DslLoadcase {
+    pub name: String,
+    pub statements: Vec<DslStatement>,
+}
+
 #[derive(Debug, Clone)]
 pub struct SimulationSpec {
     pub name: String,
@@ -186,6 +200,7 @@ pub struct SimulationSpec {
     pub adaptive: Option<AdaptiveConfig>,
     pub fatigue: Option<FatigueSpec>,
     pub statements: Vec<DslStatement>,
+    pub loadcases: Vec<DslLoadcase>,
     pub solve: SolveSpec,
 }
 
@@ -193,6 +208,7 @@ pub struct SimulationSpec {
 #[derive(Debug, Clone)]
 pub enum SimulationOutcome {
     Static(StaticResult),
+    LoadcaseEnvelope(Box<LoadcaseEnvelopeResult>),
     NonlinearStatic(Box<NonlinearStaticResult>),
     Plastic(Box<PlasticResult>),
     Thermal(ThermalResult),
@@ -226,13 +242,71 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
     let mut adaptive: Option<AdaptiveConfig> = None;
     let mut fatigue: Option<FatigueSpec> = None;
     let mut statements = Vec::new();
+    let mut loadcases: Vec<DslLoadcase> = Vec::new();
+    let mut active_loadcase: Option<(String, Vec<DslStatement>)> = None;
     let mut solve = SolveSpec::Static { target_fos: 2.0 };
 
+    // Expand single-line `loadcase "name" { stmt1; stmt2 }` or multi-line blocks cleanly
+    let mut expanded_lines: Vec<(usize, String)> = Vec::new();
     for (line_no, raw_line) in input.lines().enumerate() {
-        // Strip // or # comments (outside quotes)
-        let line = strip_comment(raw_line).trim();
-        if line.is_empty() || line == "{" || line == "}" {
+        let stripped = strip_comment(raw_line).trim();
+        if stripped.is_empty() {
             continue;
+        }
+        if let Some(rest) = stripped.strip_prefix("loadcase") {
+            let trimmed_rest = rest.trim();
+            if let (Some(open), Some(close)) = (trimmed_rest.find('{'), trimmed_rest.rfind('}')) {
+                if close > open {
+                    let header = format!("loadcase {} {{", trimmed_rest[..open].trim());
+                    expanded_lines.push((line_no, header));
+                    for part in trimmed_rest[open + 1..close].split(';') {
+                        let p = part.trim();
+                        if !p.is_empty() {
+                            expanded_lines.push((line_no, p.to_string()));
+                        }
+                    }
+                    expanded_lines.push((line_no, "}".to_string()));
+                    continue;
+                }
+            }
+        }
+        expanded_lines.push((line_no, stripped.to_string()));
+    }
+
+    for (line_no, line_owned) in expanded_lines {
+        let line = line_owned.as_str();
+        if line.is_empty() || line == "{" {
+            continue;
+        }
+        if line == "}" {
+            if let Some((lc_name, lc_stmts)) = active_loadcase.take() {
+                loadcases.push(DslLoadcase {
+                    name: lc_name,
+                    statements: lc_stmts,
+                });
+            }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("loadcase") {
+            let after = rest.trim();
+            if rest.starts_with(char::is_whitespace) || after.starts_with('"') {
+                if active_loadcase.is_some() {
+                    return Err(VoigtError::Parse(format!(
+                        "Line {}: nested loadcase blocks are not supported",
+                        line_no + 1
+                    )));
+                }
+                let raw_name = after.trim_end_matches('{').trim();
+                let lc_name = unquote(raw_name).unwrap_or_else(|| raw_name.to_string());
+                if lc_name.is_empty() {
+                    return Err(VoigtError::Parse(format!(
+                        "Line {}: loadcase block requires a name",
+                        line_no + 1
+                    )));
+                }
+                active_loadcase = Some((lc_name, Vec::new()));
+                continue;
+            }
         }
         if let Some(rest) = line.strip_prefix("model") {
             let rest = rest.trim().trim_end_matches('{').trim();
@@ -284,7 +358,12 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
                 }
                 "gravity" => {
                     let v = parse_vec3_expr(val, line_no + 1)?;
-                    statements.push(DslStatement::Gravity(v));
+                    let target = if let Some((_, ref mut lc_stmts)) = active_loadcase {
+                        lc_stmts
+                    } else {
+                        &mut statements
+                    };
+                    target.push(DslStatement::Gravity(v));
                 }
                 "solve" => {
                     solve = parse_solve_expr(val, line_no + 1)?;
@@ -365,12 +444,17 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
                 }
                 "load" => {
                     let anchor = get_anchor(&args, line_no + 1)?;
+                    let target = if let Some((_, ref mut lc_stmts)) = active_loadcase {
+                        lc_stmts
+                    } else {
+                        &mut statements
+                    };
                     if let Some(f_expr) = args.get("force") {
                         let force = parse_vec3_expr(f_expr, line_no + 1)?;
-                        statements.push(DslStatement::ForceLoad { anchor, force });
+                        target.push(DslStatement::ForceLoad { anchor, force });
                     } else if let Some(p_expr) = args.get("pressure") {
                         let p = parse_value_with_unit(p_expr, line_no + 1)?;
-                        statements.push(DslStatement::PressureLoad {
+                        target.push(DslStatement::PressureLoad {
                             anchor,
                             pressure_pa: p,
                         });
@@ -390,7 +474,12 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
                         ))
                     })?;
                     let force = parse_vec3_expr(f_expr, line_no + 1)?;
-                    statements.push(DslStatement::BearingLoad { anchor, force });
+                    let target = if let Some((_, ref mut lc_stmts)) = active_loadcase {
+                        lc_stmts
+                    } else {
+                        &mut statements
+                    };
+                    target.push(DslStatement::BearingLoad { anchor, force });
                 }
                 "bolt_preload" | "preload" => {
                     let anchor = get_anchor(&args, line_no + 1)?;
@@ -405,7 +494,12 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
                             ))
                         })?;
                     let preload_n = parse_value_with_unit(f_str, line_no + 1)?;
-                    statements.push(DslStatement::BoltPreload { anchor, preload_n });
+                    let target = if let Some((_, ref mut lc_stmts)) = active_loadcase {
+                        lc_stmts
+                    } else {
+                        &mut statements
+                    };
+                    target.push(DslStatement::BoltPreload { anchor, preload_n });
                 }
                 "adaptive" => {
                     let target_error_pct = args
@@ -506,10 +600,59 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
                     } else {
                         Vec3::ZERO
                     };
-                    statements.push(DslStatement::Centrifugal {
+                    let target = if let Some((_, ref mut lc_stmts)) = active_loadcase {
+                        lc_stmts
+                    } else {
+                        &mut statements
+                    };
+                    target.push(DslStatement::Centrifugal {
                         omega_rad_s,
                         axis,
                         origin,
+                    });
+                }
+                "hydrostatic" => {
+                    let anchor = get_anchor(&args, line_no + 1)?;
+                    let density = args
+                        .get("density")
+                        .or_else(|| args.get("fluid_density"))
+                        .or_else(|| args.get("rho"))
+                        .map(|s| parse_value_with_unit(s, line_no + 1))
+                        .transpose()?
+                        .unwrap_or(1000.0);
+                    let gravity = args
+                        .get("gravity")
+                        .or_else(|| args.get("g"))
+                        .map(|s| parse_value_with_unit(s, line_no + 1))
+                        .transpose()?
+                        .unwrap_or(9.81);
+                    let surface_str = args
+                        .get("surface")
+                        .or_else(|| args.get("surface_level"))
+                        .or_else(|| args.get("level"))
+                        .ok_or_else(|| {
+                            VoigtError::Parse(format!(
+                                "Line {}: hydrostatic() requires surface=... (fluid surface height)",
+                                line_no + 1
+                            ))
+                        })?;
+                    let surface_level = parse_value_with_unit(surface_str, line_no + 1)?;
+                    let up_axis = if let Some(ax_str) = args.get("axis").or_else(|| args.get("up")) {
+                        parse_vec3_expr(ax_str, line_no + 1)?
+                    } else {
+                        Vec3::new(0.0, 1.0, 0.0)
+                    };
+                    let target = if let Some((_, ref mut lc_stmts)) = active_loadcase {
+                        lc_stmts
+                    } else {
+                        &mut statements
+                    };
+                    target.push(DslStatement::HydrostaticLoad {
+                        anchor,
+                        fluid_density: density,
+                        gravity,
+                        surface_level,
+                        up_axis,
                     });
                 }
                 "pressure" => {
@@ -518,7 +661,12 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
                         || VoigtError::Parse(format!("Line {}: pressure() missing value", line_no + 1)),
                     )?;
                     let p = parse_value_with_unit(p_str, line_no + 1)?;
-                    statements.push(DslStatement::PressureLoad {
+                    let target = if let Some((_, ref mut lc_stmts)) = active_loadcase {
+                        lc_stmts
+                    } else {
+                        &mut statements
+                    };
+                    target.push(DslStatement::PressureLoad {
                         anchor,
                         pressure_pa: p,
                     });
@@ -603,6 +751,7 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
         adaptive,
         fatigue,
         statements,
+        loadcases,
         solve,
     })
 }
@@ -866,6 +1015,22 @@ fn run_solve_on_mesh(
                     pressure: *pressure_pa,
                 });
             }
+            DslStatement::HydrostaticLoad {
+                anchor,
+                fluid_density,
+                gravity,
+                surface_level,
+                up_axis,
+            } => {
+                let faces = resolve_anchor_faces(mesh, holes, anchor)?;
+                struct_loads.push(StructuralLoad::Hydrostatic {
+                    face_indices: faces,
+                    fluid_density: *fluid_density,
+                    gravity: *gravity,
+                    surface_level: *surface_level,
+                    up_axis: *up_axis,
+                });
+            }
             DslStatement::Gravity(g) => {
                 struct_loads.push(StructuralLoad::Gravity(*g));
             }
@@ -930,7 +1095,98 @@ fn run_solve_on_mesh(
             prob.reaction_groups = reaction_groups;
             prob.compression_supports = compression_supports;
             prob.loads = struct_loads;
-            SimulationOutcome::Static(solve_static(mesh, &prob)?)
+            if spec.loadcases.is_empty() {
+                SimulationOutcome::Static(solve_static(mesh, &prob)?)
+            } else {
+                let mut lc_specs = Vec::with_capacity(spec.loadcases.len());
+                for lc in &spec.loadcases {
+                    let mut lc_loads = Vec::new();
+                    for stmt in &lc.statements {
+                        match stmt {
+                            DslStatement::ForceLoad { anchor, force } => {
+                                let faces = resolve_anchor_faces(mesh, holes, anchor)?;
+                                if !faces.is_empty() {
+                                    lc_loads.push(StructuralLoad::TotalFaceForce {
+                                        face_indices: faces,
+                                        total_force: *force,
+                                    });
+                                } else {
+                                    let nodes = resolve_anchor_nodes(mesh, holes, anchor)?;
+                                    let per = *force * (1.0 / nodes.len().max(1) as f64);
+                                    for node in nodes {
+                                        lc_loads.push(StructuralLoad::PointForce {
+                                            node,
+                                            force: per,
+                                        });
+                                    }
+                                }
+                            }
+                            DslStatement::BearingLoad { anchor, force } => {
+                                let faces = resolve_anchor_faces(mesh, holes, anchor)?;
+                                lc_loads.push(StructuralLoad::BearingLoad {
+                                    face_indices: faces,
+                                    total_force: *force,
+                                });
+                            }
+                            DslStatement::BoltPreload { anchor, preload_n } => {
+                                let faces = resolve_anchor_faces(mesh, holes, anchor)?;
+                                lc_loads.push(StructuralLoad::BoltPreload {
+                                    face_indices: faces,
+                                    preload_n: *preload_n,
+                                });
+                            }
+                            DslStatement::PressureLoad {
+                                anchor,
+                                pressure_pa,
+                            } => {
+                                let faces = resolve_anchor_faces(mesh, holes, anchor)?;
+                                lc_loads.push(StructuralLoad::SurfacePressure {
+                                    face_indices: faces,
+                                    pressure: *pressure_pa,
+                                });
+                            }
+                            DslStatement::HydrostaticLoad {
+                                anchor,
+                                fluid_density,
+                                gravity,
+                                surface_level,
+                                up_axis,
+                            } => {
+                                let faces = resolve_anchor_faces(mesh, holes, anchor)?;
+                                lc_loads.push(StructuralLoad::Hydrostatic {
+                                    face_indices: faces,
+                                    fluid_density: *fluid_density,
+                                    gravity: *gravity,
+                                    surface_level: *surface_level,
+                                    up_axis: *up_axis,
+                                });
+                            }
+                            DslStatement::Gravity(g) => {
+                                lc_loads.push(StructuralLoad::Gravity(*g));
+                            }
+                            DslStatement::Centrifugal {
+                                omega_rad_s,
+                                axis,
+                                origin,
+                            } => {
+                                lc_loads.push(StructuralLoad::Centrifugal {
+                                    omega_rad_s: *omega_rad_s,
+                                    axis: *axis,
+                                    origin: *origin,
+                                });
+                            }
+                            _ => {}
+                        }
+                    }
+                    lc_specs.push(LoadcaseSpec {
+                        name: lc.name.clone(),
+                        loads: lc_loads,
+                    });
+                }
+                SimulationOutcome::LoadcaseEnvelope(Box::new(solve_static_loadcases(
+                    mesh, &prob, &lc_specs,
+                )?))
+            }
         }
         SolveSpec::NonlinearStatic { steps, .. } => {
             let cfg = NonlinearStaticConfig {
@@ -1857,7 +2113,7 @@ pub fn parse_value_with_unit(raw: &str, line_no: usize) -> Result<f64> {
     let unit = s[num_end..].trim();
     let mult = match unit {
         "" | "m" | "s" | "N" | "Pa" | "W" | "C" | "degC" | "K" | "kg" | "Hz" | "W/m2" | "W/m2K"
-        | "deg" | "%" => 1.0,
+        | "deg" | "%" | "kg/m3" | "m/s2" | "rpm" | "rad/s" => 1.0,
         "mm" | "ms" | "mN" | "g" => 1e-3,
         "cm" => 1e-2,
         "kN" | "kPa" | "kW" => 1e3,

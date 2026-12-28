@@ -7,7 +7,7 @@ use crate::element::{
 };
 use crate::error::{Result, VoigtError};
 use crate::material::Material;
-use crate::math::{StressTensor, Vec3};
+use crate::math::{GAUSS_2_PTS, StressTensor, Vec3};
 use crate::mesh::{Element, VolumeMesh};
 use crate::parallel::parallel_range_map;
 use crate::sparse::{
@@ -77,6 +77,15 @@ pub enum StructuralLoad {
     SurfacePressure {
         face_indices: Vec<usize>,
         pressure: f64,
+    },
+    /// Linearly varying hydrostatic fluid pressure `p(x) = rho * g * max(0, surface_level - x . up_hat)`
+    /// applied inward along `-face.normal` on wetted faces via exact surface Gauss quadrature.
+    Hydrostatic {
+        face_indices: Vec<usize>,
+        fluid_density: f64,
+        gravity: f64,
+        surface_level: f64,
+        up_axis: Vec3,
     },
     /// Cosine-distributed cylindrical pin/bearing load [N]: applies radial compressive pressure
     /// p(theta) = p_0 * cos(theta) strictly on the loaded compression semicircle (-normal . dir > 0).
@@ -467,6 +476,27 @@ pub fn assemble_structural_rhs(
                     distribute_single_face_traction(mesh, face, traction, &mut rhs);
                 }
             }
+            StructuralLoad::Hydrostatic {
+                face_indices,
+                fluid_density,
+                gravity,
+                surface_level,
+                up_axis,
+            } => {
+                let up_hat = up_axis.normalized();
+                if up_hat.norm() < 0.5 {
+                    return Err(VoigtError::InvalidInput(
+                        "Hydrostatic up_axis must be non-zero".into(),
+                    ));
+                }
+                let rho_g = fluid_density * gravity;
+                for &fi in face_indices {
+                    let face = mesh.surface_faces.get(fi).ok_or_else(|| {
+                        VoigtError::InvalidInput(format!("Surface face index {fi} out of range"))
+                    })?;
+                    apply_hydrostatic_face(mesh, face, rho_g, *surface_level, up_hat, &mut rhs);
+                }
+            }
             StructuralLoad::BearingLoad {
                 face_indices,
                 total_force,
@@ -761,6 +791,303 @@ fn distribute_single_face_traction(
         rhs[3 * ni + 1] += f_node.y;
         rhs[3 * ni + 2] += f_node.z;
     }
+}
+
+/// Exact surface Gauss quadrature for linearly varying hydrostatic pressure
+/// `p(x) = rho * g * max(0, surface_level - x . up_hat)` along `-face.normal`.
+fn apply_hydrostatic_face(
+    mesh: &VolumeMesh,
+    face: &crate::mesh::SurfaceFace,
+    rho_g: f64,
+    surface_level: f64,
+    up_hat: Vec3,
+    rhs: &mut [f64],
+) {
+    let dir = -face.normal;
+    let eval_p = |x: Vec3| -> f64 { rho_g * (surface_level - x.dot(up_hat)).max(0.0) };
+
+    if face.nodes.len() == 4 {
+        let n = [face.nodes[0], face.nodes[1], face.nodes[2], face.nodes[3]];
+        let p = [
+            mesh.nodes[n[0]],
+            mesh.nodes[n[1]],
+            mesh.nodes[n[2]],
+            mesh.nodes[n[3]],
+        ];
+        const QUAD_CORNERS: [[f64; 2]; 4] = [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]];
+        for &xi in &GAUSS_2_PTS {
+            for &eta in &GAUSS_2_PTS {
+                let mut sf = [0.0; 4];
+                let mut x = Vec3::ZERO;
+                let mut dx_dxi = Vec3::ZERO;
+                let mut dx_deta = Vec3::ZERO;
+                for (a, &[si, ei]) in QUAD_CORNERS.iter().enumerate() {
+                    let s = 0.25 * (1.0 + si * xi) * (1.0 + ei * eta);
+                    let ds_dxi = 0.25 * si * (1.0 + ei * eta);
+                    let ds_deta = 0.25 * (1.0 + si * xi) * ei;
+                    sf[a] = s;
+                    x += p[a] * s;
+                    dx_dxi += p[a] * ds_dxi;
+                    dx_deta += p[a] * ds_deta;
+                }
+                let da = dx_dxi.cross(dx_deta).norm();
+                let press = eval_p(x);
+                if press <= 0.0 || da <= 1e-24 {
+                    continue;
+                }
+                let t_da = dir * (press * da);
+                for (a, &ni) in n.iter().enumerate() {
+                    let w = sf[a];
+                    rhs[3 * ni] += t_da.x * w;
+                    rhs[3 * ni + 1] += t_da.y * w;
+                    rhs[3 * ni + 2] += t_da.z * w;
+                }
+            }
+        }
+        return;
+    }
+
+    if face.nodes.len() == 3 {
+        let c0 = face.nodes[0];
+        let c1 = face.nodes[1];
+        let c2 = face.nodes[2];
+        let p0 = mesh.nodes[c0];
+        let p1 = mesh.nodes[c1];
+        let p2 = mesh.nodes[c2];
+        let area = face.area;
+
+        if let Element::Tet10(en) = mesh.elements[face.element_idx] {
+            let edges = [
+                (0usize, 1usize, 4usize),
+                (1, 2, 5),
+                (2, 0, 6),
+                (0, 3, 7),
+                (1, 3, 8),
+                (2, 3, 9),
+            ];
+            let find_mid = |u: usize, v: usize| -> Option<usize> {
+                for (ea, eb, ms) in edges {
+                    let na = en[ea];
+                    let nb = en[eb];
+                    if (na == u && nb == v) || (na == v && nb == u) {
+                        return Some(en[ms]);
+                    }
+                }
+                None
+            };
+            if let (Some(m01), Some(m12), Some(m20)) = (
+                find_mid(c0, c1),
+                find_mid(c1, c2),
+                find_mid(c2, c0),
+            ) {
+                let n6 = [c0, c1, c2, m01, m12, m20];
+                let p6 = [
+                    p0,
+                    p1,
+                    p2,
+                    mesh.nodes[m01],
+                    mesh.nodes[m12],
+                    mesh.nodes[m20],
+                ];
+                const TRI_4: [([f64; 3], f64); 4] = [
+                    ([1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0], -27.0 / 48.0),
+                    ([0.6, 0.2, 0.2], 25.0 / 48.0),
+                    ([0.2, 0.6, 0.2], 25.0 / 48.0),
+                    ([0.2, 0.2, 0.6], 25.0 / 48.0),
+                ];
+                for ([l0, l1, l2], w) in TRI_4 {
+                    let sf6 = [
+                        l0 * (2.0 * l0 - 1.0),
+                        l1 * (2.0 * l1 - 1.0),
+                        l2 * (2.0 * l2 - 1.0),
+                        4.0 * l0 * l1,
+                        4.0 * l1 * l2,
+                        4.0 * l2 * l0,
+                    ];
+                    let mut x = Vec3::ZERO;
+                    for (&s, &pi) in sf6.iter().zip(p6.iter()) {
+                        x += pi * s;
+                    }
+                    let press = eval_p(x);
+                    if press <= 0.0 {
+                        continue;
+                    }
+                    let t_wt = dir * (press * area * w);
+                    for (&ni, &s) in n6.iter().zip(sf6.iter()) {
+                        rhs[3 * ni] += t_wt.x * s;
+                        rhs[3 * ni + 1] += t_wt.y * s;
+                        rhs[3 * ni + 2] += t_wt.z * s;
+                    }
+                }
+                return;
+            }
+        }
+
+        const TRI_3: [[f64; 3]; 3] = [
+            [2.0 / 3.0, 1.0 / 6.0, 1.0 / 6.0],
+            [1.0 / 6.0, 2.0 / 3.0, 1.0 / 6.0],
+            [1.0 / 6.0, 1.0 / 6.0, 2.0 / 3.0],
+        ];
+        let tri_nodes = [c0, c1, c2];
+        for [l0, l1, l2] in TRI_3 {
+            let x = p0 * l0 + p1 * l1 + p2 * l2;
+            let press = eval_p(x);
+            if press <= 0.0 {
+                continue;
+            }
+            let t_wt = dir * (press * area / 3.0);
+            for (&ni, &s) in tri_nodes.iter().zip([l0, l1, l2].iter()) {
+                rhs[3 * ni] += t_wt.x * s;
+                rhs[3 * ni + 1] += t_wt.y * s;
+                rhs[3 * ni + 2] += t_wt.z * s;
+            }
+        }
+    }
+}
+
+/// Pre-factored / pre-built sparse linear solver reusable across multiple right-hand sides (loadcases).
+enum PreparedLinearSolver {
+    DirectLdlt(SkylineLdlt),
+    PcgIc0(Ic0Preconditioner),
+    PcgBlockJacobi(BlockJacobi3Preconditioner, &'static str),
+    PcgAmg(AmgPreconditioner, usize),
+}
+
+impl PreparedLinearSolver {
+    fn build(k: &CsrMatrix, solver: LinearSolverChoice) -> Result<Self> {
+        let n_dof = k.nrows;
+        let chosen = match solver {
+            LinearSolverChoice::Auto => {
+                if n_dof <= 1800 {
+                    LinearSolverChoice::DirectLdlt
+                } else if n_dof <= 8000 {
+                    LinearSolverChoice::PcgIc0
+                } else {
+                    LinearSolverChoice::PcgAmg
+                }
+            }
+            other => other,
+        };
+        match chosen {
+            LinearSolverChoice::DirectLdlt => Ok(Self::DirectLdlt(SkylineLdlt::factorize(k)?)),
+            LinearSolverChoice::PcgIc0 => {
+                if let Some(ic0) = Ic0Preconditioner::build(k) {
+                    Ok(Self::PcgIc0(ic0))
+                } else {
+                    Ok(Self::PcgBlockJacobi(
+                        BlockJacobi3Preconditioner::build(k),
+                        "PCG + Block-Jacobi(3x3) fallback",
+                    ))
+                }
+            }
+            LinearSolverChoice::PcgBlockJacobi => Ok(Self::PcgBlockJacobi(
+                BlockJacobi3Preconditioner::build(k),
+                "PCG + Block-Jacobi(3x3)",
+            )),
+            LinearSolverChoice::PcgAmg => {
+                let amg = AmgPreconditioner::build(k, 3);
+                let lvls = amg.num_levels();
+                Ok(Self::PcgAmg(amg, lvls))
+            }
+            LinearSolverChoice::Auto => unreachable!(),
+        }
+    }
+
+    fn name(&self) -> String {
+        match self {
+            Self::DirectLdlt(_) => "Direct RCM Skyline LDLT".to_string(),
+            Self::PcgIc0(_) => "PCG + IC(0)".to_string(),
+            Self::PcgBlockJacobi(_, label) => (*label).to_string(),
+            Self::PcgAmg(_, n_lvls) => format!("PCG + AMG({n_lvls}-level Block-GS)"),
+        }
+    }
+
+    fn solve(
+        &self,
+        k: &CsrMatrix,
+        rhs: &[f64],
+        u: &mut Vec<f64>,
+        pcg_tol: f64,
+        pcg_max_iters: usize,
+    ) -> Result<(usize, f64, String)> {
+        let n_dof = k.nrows;
+        let name = self.name();
+        match self {
+            Self::DirectLdlt(factor) => {
+                *u = factor.solve(rhs);
+                let res_vec = k.mul_vec(u);
+                let mut r_sq = 0.0;
+                let mut b_sq = 0.0;
+                for i in 0..n_dof {
+                    let diff = rhs[i] - res_vec[i];
+                    r_sq += diff * diff;
+                    b_sq += rhs[i] * rhs[i];
+                }
+                let rel = if b_sq > 1e-30 {
+                    (r_sq / b_sq).sqrt()
+                } else {
+                    0.0
+                };
+                Ok((1, rel, name))
+            }
+            Self::PcgIc0(ic0) => {
+                let cfg = PcgConfig {
+                    tol: pcg_tol,
+                    max_iters: pcg_max_iters,
+                };
+                let stats = pcg_solve(k, rhs, u, ic0, cfg)?;
+                Ok((stats.iterations, stats.relative_residual, name))
+            }
+            Self::PcgBlockJacobi(bj, _) => {
+                let cfg = PcgConfig {
+                    tol: pcg_tol,
+                    max_iters: pcg_max_iters,
+                };
+                let stats = pcg_solve(k, rhs, u, bj, cfg)?;
+                Ok((stats.iterations, stats.relative_residual, name))
+            }
+            Self::PcgAmg(amg, _) => {
+                let cfg = PcgConfig {
+                    tol: pcg_tol,
+                    max_iters: pcg_max_iters,
+                };
+                let stats = pcg_solve(k, rhs, u, amg, cfg)?;
+                Ok((stats.iterations, stats.relative_residual, name))
+            }
+        }
+    }
+}
+
+/// Named loadcase for multi-loadcase envelope analysis (shares assembled K & preconditioner!).
+#[derive(Debug, Clone)]
+pub struct LoadcaseSpec {
+    pub name: String,
+    pub loads: Vec<StructuralLoad>,
+}
+
+/// Individual solved loadcase entry inside a multi-loadcase envelope result.
+#[derive(Debug, Clone)]
+pub struct LoadcaseEntry {
+    pub name: String,
+    pub result: StaticResult,
+}
+
+/// Combined worst-case envelope across M static loadcases solved with shared K & preconditioner.
+#[derive(Debug, Clone)]
+pub struct LoadcaseEnvelopeResult {
+    pub cases: Vec<LoadcaseEntry>,
+    pub envelope_nodal_von_mises: Vec<f64>,
+    pub envelope_governing_case_idx: Vec<usize>,
+    pub envelope_max_von_mises: f64,
+    pub envelope_max_von_mises_node: usize,
+    pub envelope_max_von_mises_pos: Vec3,
+    pub envelope_min_safety_factor: f64,
+    pub envelope_max_displacement: f64,
+    pub governing_loadcase: String,
+    pub governing_loadcase_idx: usize,
+    pub shared_setup_time_ms: f64,
+    pub total_time_ms: f64,
+    pub solver_name: String,
 }
 
 /// Solve a symmetric positive-definite linear system `K * u = rhs` using the selected Voigt backend.
@@ -1084,7 +1411,256 @@ pub fn solve_static(mesh: &VolumeMesh, problem: &StaticProblem) -> Result<Static
     let contact_active_nodes = active_contact.iter().filter(|&&a| a).count();
     let contact_detached_nodes = active_contact.len() - contact_active_nodes;
 
-    // Post-process displacements, reactions, compliance, stresses, Tsai-Wu, and ZZ error
+    let mut is_active_contact_node = vec![false; n_nodes];
+    for (cn, &is_act) in contact_nodes.iter().zip(active_contact.iter()) {
+        if is_act {
+            is_active_contact_node[cn.node] = true;
+        }
+    }
+
+    postprocess_static_solution(
+        mesh,
+        problem,
+        &k_orig,
+        &f_orig,
+        nodal_dt.as_deref(),
+        &fixed_map,
+        &is_active_contact_node,
+        contact_active_nodes,
+        contact_detached_nodes,
+        contact_iterations,
+        u,
+        total_volume,
+        assembly_time_ms,
+        solve_time_ms,
+        total_iters,
+        relative_residual,
+        solver_name,
+    )
+}
+
+/// Solve multiple static loadcases on the same mesh and boundary conditions while assembling
+/// the global stiffness matrix `K` and building the AMG / IC(0) / Skyline LDL^T preconditioner
+/// **EXACTLY ONCE**, returning both per-loadcase results and the worst-case structural envelope!
+pub fn solve_static_loadcases(
+    mesh: &VolumeMesh,
+    base_problem: &StaticProblem,
+    loadcases: &[LoadcaseSpec],
+) -> Result<LoadcaseEnvelopeResult> {
+    if loadcases.is_empty() {
+        return Err(VoigtError::InvalidInput(
+            "solve_static_loadcases requires at least 1 loadcase".into(),
+        ));
+    }
+    mesh.validate_materials(&base_problem.material)?;
+    let n_nodes = mesh.num_nodes();
+    let n_dof = 3 * n_nodes;
+
+    let t_total = Timer::now();
+    let t_setup = Timer::now();
+
+    let mut cases = Vec::with_capacity(loadcases.len());
+    let shared_setup_time_ms;
+    let solver_name;
+
+    if !base_problem.compression_supports.is_empty() {
+        shared_setup_time_ms = t_setup.elapsed_ms();
+        for lc in loadcases {
+            let mut prob = base_problem.clone();
+            prob.loads.extend(lc.loads.iter().cloned());
+            let res = solve_static(mesh, &prob)?;
+            cases.push(LoadcaseEntry {
+                name: lc.name.clone(),
+                result: res,
+            });
+        }
+        solver_name = cases[0].result.solver_name.clone();
+    } else {
+        let (k_orig, total_volume) = assemble_structural_stiffness(
+            mesh,
+            &base_problem.material,
+            base_problem.incompatible_modes,
+            base_problem.element_stiffness_scale.as_deref(),
+        )?;
+
+        let mut fixed_map = vec![None::<f64>; n_dof];
+        for c in &base_problem.constraints {
+            if c.node >= n_nodes {
+                return Err(VoigtError::InvalidInput(format!(
+                    "Constraint node {} out of range (num_nodes={n_nodes})",
+                    c.node
+                )));
+            }
+            for axis in 0..3 {
+                if c.mask[axis] {
+                    fixed_map[3 * c.node + axis] = Some(c.values[axis]);
+                }
+            }
+        }
+        let mut fixed_pairs = Vec::new();
+        let mut fixed_dofs = Vec::new();
+        for (dof, val) in fixed_map.iter().enumerate() {
+            if let Some(v) = *val {
+                fixed_pairs.push((dof, v));
+                fixed_dofs.push(dof);
+            }
+        }
+
+        k_orig.check_constraint_sufficiency(3, &fixed_dofs)?;
+
+        // Apply Dirichlet elimination to K ONCE and pre-build the reusable solver/preconditioner!
+        let mut k_bc = k_orig.clone();
+        let mut dummy_rhs = vec![0.0; n_dof];
+        k_bc.apply_dirichlet(&mut dummy_rhs, &fixed_pairs);
+        let prepared = PreparedLinearSolver::build(&k_bc, base_problem.solver)?;
+        solver_name = prepared.name();
+        shared_setup_time_ms = t_setup.elapsed_ms();
+
+        let has_nonzero_bc = fixed_pairs.iter().any(|&(_, v)| v != 0.0);
+        let nonzero_bc_shift = if has_nonzero_bc {
+            let mut u_bc = vec![0.0; n_dof];
+            for &(dof, v) in &fixed_pairs {
+                u_bc[dof] = v;
+            }
+            k_orig.mul_vec(&u_bc)
+        } else {
+            Vec::new()
+        };
+
+        let no_contact = vec![false; n_nodes];
+        for lc in loadcases {
+            let t_case = Timer::now();
+            let mut combined_loads = base_problem.loads.clone();
+            combined_loads.extend(lc.loads.iter().cloned());
+            let (f_orig, nodal_dt) = assemble_structural_rhs(
+                mesh,
+                &base_problem.material,
+                &combined_loads,
+                base_problem.element_stiffness_scale.as_deref(),
+            )?;
+
+            let mut rhs = f_orig.clone();
+            if has_nonzero_bc {
+                for (r, &s) in rhs.iter_mut().zip(nonzero_bc_shift.iter()) {
+                    *r -= s;
+                }
+            }
+            for &(dof, v) in &fixed_pairs {
+                rhs[dof] = v;
+            }
+
+            let mut u = vec![0.0; n_dof];
+            for &(dof, v) in &fixed_pairs {
+                u[dof] = v;
+            }
+            let (iters, rel, s_name) = prepared.solve(
+                &k_bc,
+                &rhs,
+                &mut u,
+                base_problem.pcg_tol,
+                base_problem.pcg_max_iters,
+            )?;
+            let case_solve_ms = t_case.elapsed_ms();
+
+            let res = postprocess_static_solution(
+                mesh,
+                base_problem,
+                &k_orig,
+                &f_orig,
+                nodal_dt.as_deref(),
+                &fixed_map,
+                &no_contact,
+                0,
+                0,
+                0,
+                u,
+                total_volume,
+                0.0,
+                case_solve_ms,
+                iters,
+                rel,
+                s_name,
+            )?;
+            cases.push(LoadcaseEntry {
+                name: lc.name.clone(),
+                result: res,
+            });
+        }
+    }
+
+    let mut env_vm = vec![0.0_f64; n_nodes];
+    let mut env_gov = vec![0usize; n_nodes];
+    let mut env_max_vm = 0.0_f64;
+    let mut env_max_vm_node = 0usize;
+    let mut env_min_fos = f64::INFINITY;
+    let mut env_max_disp = 0.0_f64;
+    let mut gov_idx = 0usize;
+
+    for (ci, entry) in cases.iter().enumerate() {
+        let r = &entry.result;
+        if r.min_safety_factor < env_min_fos {
+            env_min_fos = r.min_safety_factor;
+            gov_idx = ci;
+        }
+        if r.max_displacement > env_max_disp {
+            env_max_disp = r.max_displacement;
+        }
+        for (ni, &vm) in r.nodal_von_mises.iter().enumerate() {
+            if vm > env_vm[ni] {
+                env_vm[ni] = vm;
+                env_gov[ni] = ci;
+            }
+            if vm > env_max_vm {
+                env_max_vm = vm;
+                env_max_vm_node = ni;
+            }
+        }
+    }
+    if !env_min_fos.is_finite() {
+        env_min_fos = 999.0;
+    }
+
+    let governing_loadcase = cases[gov_idx].name.clone();
+
+    Ok(LoadcaseEnvelopeResult {
+        cases,
+        envelope_nodal_von_mises: env_vm,
+        envelope_governing_case_idx: env_gov,
+        envelope_max_von_mises: env_max_vm,
+        envelope_max_von_mises_node: env_max_vm_node,
+        envelope_max_von_mises_pos: mesh.nodes[env_max_vm_node],
+        envelope_min_safety_factor: env_min_fos,
+        envelope_max_displacement: env_max_disp,
+        governing_loadcase,
+        governing_loadcase_idx: gov_idx,
+        shared_setup_time_ms,
+        total_time_ms: t_total.elapsed_ms(),
+        solver_name,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn postprocess_static_solution(
+    mesh: &VolumeMesh,
+    problem: &StaticProblem,
+    k_orig: &CsrMatrix,
+    f_orig: &[f64],
+    nodal_dt: Option<&[f64]>,
+    fixed_map: &[Option<f64>],
+    is_active_contact_node: &[bool],
+    contact_active_nodes: usize,
+    contact_detached_nodes: usize,
+    contact_iterations: usize,
+    u: Vec<f64>,
+    total_volume: f64,
+    assembly_time_ms: f64,
+    solve_time_ms: f64,
+    total_iters: usize,
+    relative_residual: f64,
+    solver_name: String,
+) -> Result<StaticResult> {
+    let n_nodes = mesh.num_nodes();
+
     let mut displacements = Vec::with_capacity(n_nodes);
     let mut max_disp = 0.0;
     let mut max_disp_node = 0usize;
@@ -1098,13 +1674,6 @@ pub fn solve_static(mesh: &VolumeMesh, problem: &StaticProblem) -> Result<Static
         displacements.push(d);
     }
 
-    // Equilibrium & reaction forces R = K_orig * u - F_orig at fixed DOFs and active contact nodes
-    let mut is_active_contact_node = vec![false; n_nodes];
-    for (cn, &is_act) in contact_nodes.iter().zip(active_contact.iter()) {
-        if is_act {
-            is_active_contact_node[cn.node] = true;
-        }
-    }
     let ku = k_orig.mul_vec(&u);
     let mut applied_sum = Vec3::ZERO;
     let mut applied_moment_sum = Vec3::ZERO;
@@ -1143,7 +1712,7 @@ pub fn solve_static(mesh: &VolumeMesh, problem: &StaticProblem) -> Result<Static
         &mesh.nodes,
         &nodal_reactions,
         &is_reaction_node,
-        &is_active_contact_node,
+        is_active_contact_node,
         &problem.reaction_groups,
     );
 
@@ -1184,7 +1753,7 @@ pub fn solve_static(mesh: &VolumeMesh, problem: &StaticProblem) -> Result<Static
             mat_e,
             d_e,
             &u,
-            nodal_dt.as_deref(),
+            nodal_dt,
             problem.incompatible_modes,
         )?;
         exact_mass_kg += vol * mat_e.density * scale;
@@ -1259,7 +1828,7 @@ pub fn solve_static(mesh: &VolumeMesh, problem: &StaticProblem) -> Result<Static
         &d_mat,
         &u,
         &nodal_stresses,
-        nodal_dt.as_deref(),
+        nodal_dt,
         problem.incompatible_modes,
         problem.element_stiffness_scale.as_deref(),
     )?;

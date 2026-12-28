@@ -8,12 +8,12 @@ use crate::element::audit_mesh_quality;
 use crate::error::{Result, VoigtError};
 use crate::export::{
     attach_adaptive_history_json, attach_fatigue_json, harmonic_result_to_json,
-    modal_result_to_json, nonlinear_static_result_to_json, plastic_result_to_json,
-    random_vib_result_to_json, static_result_to_json, thermal_result_to_json,
-    topopt_result_to_json, transient_dynamic_result_to_json, vtu_fields_from_dynamic,
-    vtu_fields_from_harmonic, vtu_fields_from_modal, vtu_fields_from_plastic,
-    vtu_fields_from_random_vib, vtu_fields_from_static, vtu_fields_from_thermal,
-    write_html_for_executed, write_vtu,
+    loadcase_envelope_result_to_json, modal_result_to_json, nonlinear_static_result_to_json,
+    plastic_result_to_json, random_vib_result_to_json, static_result_to_json,
+    thermal_result_to_json, topopt_result_to_json, transient_dynamic_result_to_json,
+    vtu_fields_from_dynamic, vtu_fields_from_envelope, vtu_fields_from_harmonic,
+    vtu_fields_from_modal, vtu_fields_from_plastic, vtu_fields_from_random_vib,
+    vtu_fields_from_static, vtu_fields_from_thermal, write_html_for_executed, write_vtu,
 };
 use crate::geometry::{TriMesh, builtin_part};
 use crate::harmonic::evaluate_fatigue;
@@ -427,6 +427,13 @@ fn tool_solve(args: &JsonValue) -> Result<JsonValue> {
             SimulationOutcome::Static(r) => {
                 write_vtu(Path::new(vtu_path), &exec.mesh, &vtu_fields_from_static(r))?;
             }
+            SimulationOutcome::LoadcaseEnvelope(env) => {
+                write_vtu(
+                    Path::new(vtu_path),
+                    &exec.mesh,
+                    &vtu_fields_from_envelope(env),
+                )?;
+            }
             SimulationOutcome::NonlinearStatic(nl) => {
                 write_vtu(
                     Path::new(vtu_path),
@@ -500,6 +507,9 @@ fn tool_solve(args: &JsonValue) -> Result<JsonValue> {
     let mut report = match &exec.outcome {
         SimulationOutcome::Static(r) => {
             static_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, r)
+        }
+        SimulationOutcome::LoadcaseEnvelope(env) => {
+            loadcase_envelope_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, env)
         }
         SimulationOutcome::NonlinearStatic(nl) => {
             nonlinear_static_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, nl)
@@ -582,6 +592,23 @@ fn tool_render(args: &JsonValue) -> Result<JsonValue> {
                 &exec.mesh,
                 &exec.material,
                 r,
+                view,
+                cm,
+                None,
+            )?;
+        }
+        SimulationOutcome::LoadcaseEnvelope(env) => {
+            let gov = &env.cases[env.governing_loadcase_idx];
+            render_static_report_png(
+                path,
+                &format!(
+                    "{} (ENVELOPE GOV: {})",
+                    exec.spec.name.to_uppercase(),
+                    env.governing_loadcase.to_uppercase()
+                ),
+                &exec.mesh,
+                &exec.material,
+                &gov.result,
                 view,
                 cm,
                 None,
