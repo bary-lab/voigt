@@ -15,7 +15,7 @@ use crate::mesh::{Element, VolumeMesh};
 use crate::modal::{AcousticResult, ModalResult, PrestressedModalResult};
 use crate::nonlinear::NonlinearStaticResult;
 use crate::plastic::{CreepResult, PlasticResult};
-use crate::random_vib::{RandomVibResult, ResponseSpectrumResult};
+use crate::random_vib::{PsdFatigueResult, RandomVibResult, ResponseSpectrumResult};
 use crate::report_gfx::auto_deform_scale;
 use crate::structural::{
     LoadcaseEnvelopeResult, PortStiffnessResult, StaticResult, StressLinearizationResult,
@@ -148,25 +148,19 @@ pub fn format_vtu(mesh: &VolumeMesh, fields: &VtuFields) -> String {
 }
 
 pub fn write_vtu(path: &Path, mesh: &VolumeMesh, fields: &VtuFields) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
-    }
-    fs::write(path, format_vtu(mesh, fields))?;
-    Ok(())
+    write_bytes_ensuring_dir(path, format_vtu(mesh, fields).as_bytes())
 }
 
 /// Build VTU field bundle from a linear/orthotropic/contact static structural result.
 pub fn vtu_fields_from_static(res: &StaticResult) -> VtuFields {
-    let vm_mpa: Vec<f64> = res.nodal_von_mises.iter().map(|&v| v * 1e-6).collect();
+    let vm_mpa = scale_slice(&res.nodal_von_mises, 1e-6);
     let p1_mpa: Vec<f64> = res
         .nodal_stresses
         .iter()
         .map(|s| s.principal_stresses()[0] * 1e-6)
         .collect();
-    let elem_vm_mpa: Vec<f64> = res.element_von_mises.iter().map(|&v| v * 1e-6).collect();
-    let disp_mag_mm: Vec<f64> = res.displacements.iter().map(|d| d.norm() * 1e3).collect();
+    let elem_vm_mpa = scale_slice(&res.element_von_mises, 1e-6);
+    let disp_mag_mm = norm_scale_slice(&res.displacements, 1e3);
     let mut point_scalars = vec![
         ("VonMises_MPa".into(), vm_mpa),
         ("PrincipalStress1_MPa".into(), p1_mpa),
@@ -243,18 +237,22 @@ pub fn vtu_fields_from_electro_thermal(et: &ElectroThermalResult) -> VtuFields {
     f
 }
 
+#[inline(never)]
+fn scale_slice(xs: &[f64], factor: f64) -> Vec<f64> {
+    xs.iter().map(|&v| v * factor).collect()
+}
+
+#[inline(never)]
+fn norm_scale_slice(vs: &[Vec3], factor: f64) -> Vec<f64> {
+    vs.iter().map(|d| d.norm() * factor).collect()
+}
+
 /// Build VTU field bundle from Newmark-beta transient dynamics peak instant.
 pub fn vtu_fields_from_dynamic(td: &TransientDynamicResult) -> VtuFields {
-    let vm_mpa: Vec<f64> = td.peak_nodal_von_mises.iter().map(|&v| v * 1e-6).collect();
-    let mag_mm: Vec<f64> = td
-        .peak_displacements
-        .iter()
-        .map(|d| d.norm() * 1e3)
-        .collect();
     VtuFields {
         point_scalars: vec![
-            ("PeakVonMises_MPa".into(), vm_mpa),
-            ("PeakDisplacement_mm".into(), mag_mm),
+            ("PeakVonMises_MPa".into(), scale_slice(&td.peak_nodal_von_mises, 1e-6)),
+            ("PeakDisplacement_mm".into(), norm_scale_slice(&td.peak_displacements, 1e3)),
         ],
         point_vectors: vec![("PeakDisplacement_m".into(), td.peak_displacements.clone())],
         cell_scalars: Vec::new(),
@@ -263,11 +261,6 @@ pub fn vtu_fields_from_dynamic(td: &TransientDynamicResult) -> VtuFields {
 
 /// Build VTU field bundle from a multi-loadcase static envelope solve.
 pub fn vtu_fields_from_envelope(env: &LoadcaseEnvelopeResult) -> VtuFields {
-    let vm_mpa: Vec<f64> = env
-        .envelope_nodal_von_mises
-        .iter()
-        .map(|&v| v * 1e-6)
-        .collect();
     let gov_idx: Vec<f64> = env
         .envelope_governing_case_idx
         .iter()
@@ -280,7 +273,7 @@ pub fn vtu_fields_from_envelope(env: &LoadcaseEnvelopeResult) -> VtuFields {
         .unwrap_or_default();
     VtuFields {
         point_scalars: vec![
-            ("Envelope_VonMises_MPa".into(), vm_mpa),
+            ("Envelope_VonMises_MPa".into(), scale_slice(&env.envelope_nodal_von_mises, 1e-6)),
             ("Governing_Loadcase_Idx".into(), gov_idx),
         ],
         point_vectors: vec![("Governing_Displacement_m".into(), disp)],
@@ -290,15 +283,12 @@ pub fn vtu_fields_from_envelope(env: &LoadcaseEnvelopeResult) -> VtuFields {
 
 /// Build VTU field bundle from Random Vibration PSD (1σ/3σ Von Mises, Grms & displacement).
 pub fn vtu_fields_from_random_vib(rv: &RandomVibResult) -> VtuFields {
-    let vm_1s: Vec<f64> = rv.nodal_vm_1sigma_pa.iter().map(|&v| v * 1e-6).collect();
-    let vm_3s: Vec<f64> = rv.nodal_vm_3sigma_pa.iter().map(|&v| v * 1e-6).collect();
-    let d_1s_mm: Vec<f64> = rv.nodal_disp_1sigma_m.iter().map(|&v| v * 1e3).collect();
     VtuFields {
         point_scalars: vec![
-            ("VonMises_3Sigma_MPa".into(), vm_3s),
-            ("VonMises_1Sigma_MPa".into(), vm_1s),
+            ("VonMises_3Sigma_MPa".into(), scale_slice(&rv.nodal_vm_3sigma_pa, 1e-6)),
+            ("VonMises_1Sigma_MPa".into(), scale_slice(&rv.nodal_vm_1sigma_pa, 1e-6)),
             ("Accel_Grms".into(), rv.nodal_accel_1sigma_g.clone()),
-            ("Disp_1Sigma_mm".into(), d_1s_mm),
+            ("Disp_1Sigma_mm".into(), scale_slice(&rv.nodal_disp_1sigma_m, 1e3)),
         ],
         point_vectors: vec![("Disp_3Sigma_m".into(), rv.nodal_disp_3sigma_vec.clone())],
         cell_scalars: Vec::new(),
@@ -307,15 +297,10 @@ pub fn vtu_fields_from_random_vib(rv: &RandomVibResult) -> VtuFields {
 
 /// Build VTU field bundle from harmonic FRF peak resonance results.
 pub fn vtu_fields_from_harmonic(hm: &HarmonicResult) -> VtuFields {
-    let mag_mm: Vec<f64> = hm
-        .peak_displacements
-        .iter()
-        .map(|d| d.norm() * 1e3)
-        .collect();
     VtuFields {
         point_scalars: vec![(
             format!("HarmonicPeak_{:.1}Hz_mm", hm.peak_freq_hz),
-            mag_mm,
+            norm_scale_slice(&hm.peak_displacements, 1e3),
         )],
         point_vectors: vec![("PeakDisplacement_m".into(), hm.peak_displacements.clone())],
         cell_scalars: Vec::new(),
@@ -326,10 +311,9 @@ pub fn vtu_fields_from_harmonic(hm: &HarmonicResult) -> VtuFields {
 pub fn vtu_fields_from_modal(modal: &ModalResult) -> VtuFields {
     let mut f = VtuFields::default();
     for m in &modal.modes {
-        let mag: Vec<f64> = m.displacements.iter().map(|d| d.norm()).collect();
         f.point_scalars.push((
             format!("Mode{}_{:.1}Hz_Mag", m.mode_index, m.frequency_hz),
-            mag,
+            norm_scale_slice(&m.displacements, 1.0),
         ));
         f.point_vectors.push((
             format!("Mode{}_{:.1}Hz_Vec", m.mode_index, m.frequency_hz),
@@ -378,6 +362,41 @@ pub fn vtu_fields_from_port_stiffness(ps: &PortStiffnessResult) -> VtuFields {
 }
 
 /// Serialize a static simulation summary to a structured JSON report.
+#[inline(never)]
+fn j_slice_r4(m: &mut BTreeMap<String, JsonValue>, k: &str, xs: &[f64]) {
+    j_val(
+        m,
+        k,
+        JsonValue::Array(xs.iter().map(|&v| JsonValue::Number(round4(v))).collect()),
+    );
+}
+
+#[inline(never)]
+fn j_vec3_r4(m: &mut BTreeMap<String, JsonValue>, k: &str, v: Vec3, scale: f64) {
+    j_slice_r4(m, k, &[v.x * scale, v.y * scale, v.z * scale]);
+}
+
+#[inline(never)]
+fn report_header(
+    analysis: &str,
+    model_name: &str,
+    mat: Option<&Material>,
+    mesh: Option<&VolumeMesh>,
+) -> BTreeMap<String, JsonValue> {
+    let mut m = BTreeMap::new();
+    j_str(&mut m, "schema", "voigt.report.v1");
+    j_str(&mut m, "analysis", analysis);
+    j_str(&mut m, "model", model_name);
+    if let Some(mat) = mat {
+        j_str(&mut m, "material", &mat.id);
+    }
+    if let Some(mesh) = mesh {
+        j_num(&mut m, "nodes", mesh.num_nodes() as f64);
+        j_num(&mut m, "elements", mesh.num_elements() as f64);
+    }
+    m
+}
+
 pub fn static_result_to_json(
     model_name: &str,
     mesh: &VolumeMesh,
@@ -385,13 +404,7 @@ pub fn static_result_to_json(
     res: &StaticResult,
 ) -> JsonValue {
     let q = audit_mesh_quality(mesh);
-    let mut m = BTreeMap::new();
-    j_str(&mut m, "schema", "voigt.report.v1");
-    j_str(&mut m, "analysis", "linear_static");
-    j_val(&mut m, "model", JsonValue::String(model_name.into()));
-    j_str(&mut m, "material", &mat.id);
-    j_num(&mut m, "nodes", q.num_nodes as f64);
-    j_num(&mut m, "elements", q.num_elements as f64);
+    let mut m = report_header("linear_static", model_name, Some(mat), Some(mesh));
     j_num(&mut m, "dofs", q.structural_dofs as f64);
     j_r4(&mut m, "min_scaled_jacobian", q.min_scaled_jacobian);
     j_r6(&mut m, "mass_kg", res.total_mass_kg);
@@ -402,20 +415,11 @@ pub fn static_result_to_json(
     j_r6(&mut m, "max_displacement_mm", res.max_displacement * 1e3);
     j_r4(&mut m, "max_principal_mpa", res.max_principal_stress * 1e-6);
     j_r4(&mut m, "min_principal_mpa", res.min_principal_stress * 1e-6);
-    j_val(&mut m, "hotspot_mm", JsonValue::Array(vec![
-            JsonValue::Number(round4(res.max_von_mises_pos.x * 1e3)),
-            JsonValue::Number(round4(res.max_von_mises_pos.y * 1e3)),
-            JsonValue::Number(round4(res.max_von_mises_pos.z * 1e3)),
-        ]));
+    j_vec3_r4(&mut m, "hotspot_mm", res.max_von_mises_pos, 1e3);
     j_r4(&mut m, "zz_error_pct", res.zz_error_pct);
     if mat.is_orthotropic() {
         j_bool(&mut m, "orthotropic", true);
-        j_val(&mut m, "orientation_deg", JsonValue::Array(
-                mat.orientation_deg
-                    .iter()
-                    .map(|&a| JsonValue::Number(round4(a)))
-                    .collect(),
-            ));
+        j_slice_r4(&mut m, "orientation_deg", &mat.orientation_deg);
     }
     if let Some(fi) = res.max_tsai_wu_index {
         j_r4(&mut m, "max_tsai_wu_index", fi);
@@ -436,45 +440,20 @@ pub fn static_result_to_json(
                 let mut rm = BTreeMap::new();
                 j_str(&mut rm, "anchor", &r.anchor);
                 j_num(&mut rm, "nodes", r.node_count as f64);
-                j_val(&mut rm, "force_n", JsonValue::Array(vec![
-                        JsonValue::Number(round4(r.force_n.x)),
-                        JsonValue::Number(round4(r.force_n.y)),
-                        JsonValue::Number(round4(r.force_n.z)),
-                    ]));
-                j_val(&mut rm, "moment_nm", JsonValue::Array(vec![
-                        JsonValue::Number(round4(r.moment_nm.x)),
-                        JsonValue::Number(round4(r.moment_nm.y)),
-                        JsonValue::Number(round4(r.moment_nm.z)),
-                    ]));
-                let w = r.wrench_6dof();
-                j_val(&mut rm, "wrench_6dof", JsonValue::Array(w.iter().map(|&v| JsonValue::Number(round4(v))).collect()));
+                j_vec3_r4(&mut rm, "force_n", r.force_n, 1.0);
+                j_vec3_r4(&mut rm, "moment_nm", r.moment_nm, 1.0);
+                j_slice_r4(&mut rm, "wrench_6dof", &r.wrench_6dof());
                 JsonValue::Object(rm)
             })
             .collect();
         j_val(&mut m, "reactions", JsonValue::Array(rx_arr));
 
         let mut eq = BTreeMap::new();
-        j_val(&mut eq, "applied_force_n", JsonValue::Array(vec![
-                JsonValue::Number(round4(res.applied_force_sum.x)),
-                JsonValue::Number(round4(res.applied_force_sum.y)),
-                JsonValue::Number(round4(res.applied_force_sum.z)),
-            ]));
-        j_val(&mut eq, "reaction_force_n", JsonValue::Array(vec![
-                JsonValue::Number(round4(res.reaction_force_sum.x)),
-                JsonValue::Number(round4(res.reaction_force_sum.y)),
-                JsonValue::Number(round4(res.reaction_force_sum.z)),
-            ]));
+        j_vec3_r4(&mut eq, "applied_force_n", res.applied_force_sum, 1.0);
+        j_vec3_r4(&mut eq, "reaction_force_n", res.reaction_force_sum, 1.0);
         j_r6(&mut eq, "force_residual_n", (res.applied_force_sum + res.reaction_force_sum).norm());
-        j_val(&mut eq, "applied_moment_nm", JsonValue::Array(vec![
-                JsonValue::Number(round4(res.applied_moment_sum.x)),
-                JsonValue::Number(round4(res.applied_moment_sum.y)),
-                JsonValue::Number(round4(res.applied_moment_sum.z)),
-            ]));
-        j_val(&mut eq, "reaction_moment_nm", JsonValue::Array(vec![
-                JsonValue::Number(round4(res.reaction_moment_sum.x)),
-                JsonValue::Number(round4(res.reaction_moment_sum.y)),
-                JsonValue::Number(round4(res.reaction_moment_sum.z)),
-            ]));
+        j_vec3_r4(&mut eq, "applied_moment_nm", res.applied_moment_sum, 1.0);
+        j_vec3_r4(&mut eq, "reaction_moment_nm", res.reaction_moment_sum, 1.0);
         j_r6(&mut eq, "moment_residual_nm", (res.applied_moment_sum + res.reaction_moment_sum).norm());
         j_val(&mut m, "equilibrium", JsonValue::Object(eq));
     }
@@ -492,23 +471,13 @@ pub fn loadcase_envelope_result_to_json(
     mat: &Material,
     env: &LoadcaseEnvelopeResult,
 ) -> JsonValue {
-    let mut m = BTreeMap::new();
-    j_str(&mut m, "schema", "voigt.report.v1");
-    j_str(&mut m, "analysis", "static_loadcase_envelope");
-    j_val(&mut m, "model", JsonValue::String(model_name.into()));
-    j_str(&mut m, "material", &mat.id);
-    j_num(&mut m, "nodes", mesh.num_nodes() as f64);
-    j_num(&mut m, "elements", mesh.num_elements() as f64);
+    let mut m = report_header("static_loadcase_envelope", model_name, Some(mat), Some(mesh));
     j_num(&mut m, "num_loadcases", env.cases.len() as f64);
     j_str(&mut m, "governing_loadcase", &env.governing_loadcase);
     j_r4(&mut m, "envelope_max_vm_mpa", env.envelope_max_von_mises * 1e-6);
     j_r4(&mut m, "envelope_min_fos", env.envelope_min_safety_factor);
     j_r6(&mut m, "envelope_max_displacement_mm", env.envelope_max_displacement * 1e3);
-    j_val(&mut m, "hotspot_mm", JsonValue::Array(vec![
-            JsonValue::Number(round4(env.envelope_max_von_mises_pos.x * 1e3)),
-            JsonValue::Number(round4(env.envelope_max_von_mises_pos.y * 1e3)),
-            JsonValue::Number(round4(env.envelope_max_von_mises_pos.z * 1e3)),
-        ]));
+    j_vec3_r4(&mut m, "hotspot_mm", env.envelope_max_von_mises_pos, 1e3);
     j_str(&mut m, "solver", &env.solver_name);
     j_r4(&mut m, "shared_setup_time_ms", env.shared_setup_time_ms);
     j_r4(&mut m, "total_time_ms", env.total_time_ms);
@@ -686,13 +655,7 @@ pub fn transient_dynamic_result_to_json(
     mat: &Material,
     td: &TransientDynamicResult,
 ) -> JsonValue {
-    let mut m = BTreeMap::new();
-    j_str(&mut m, "schema", "voigt.report.v1");
-    j_str(&mut m, "analysis", "transient_dynamic_newmark");
-    j_val(&mut m, "model", JsonValue::String(model_name.into()));
-    j_str(&mut m, "material", &mat.id);
-    j_num(&mut m, "nodes", mesh.num_nodes() as f64);
-    j_num(&mut m, "elements", mesh.num_elements() as f64);
+    let mut m = report_header("transient_dynamic_newmark", model_name, Some(mat), Some(mesh));
     j_r6(&mut m, "duration_s", td.duration_s);
     j_r6(&mut m, "dt_s", td.dt_s);
     j_r6(&mut m, "damping_ratio", td.damping_ratio);
@@ -741,13 +704,7 @@ pub fn harmonic_result_to_json(
     mat: &Material,
     hm: &HarmonicResult,
 ) -> JsonValue {
-    let mut m = BTreeMap::new();
-    j_str(&mut m, "schema", "voigt.report.v1");
-    j_str(&mut m, "analysis", "harmonic_frf");
-    j_val(&mut m, "model", JsonValue::String(model_name.into()));
-    j_str(&mut m, "material", &mat.id);
-    j_num(&mut m, "nodes", mesh.num_nodes() as f64);
-    j_num(&mut m, "elements", mesh.num_elements() as f64);
+    let mut m = report_header("harmonic_frf", model_name, Some(mat), Some(mesh));
     j_r6(&mut m, "damping_ratio", hm.damping_ratio);
     j_r4(&mut m, "peak_freq_hz", hm.peak_freq_hz);
     j_r6(&mut m, "peak_amplitude_mm", hm.peak_amplitude_m * 1e3);
@@ -777,19 +734,39 @@ pub fn harmonic_result_to_json(
 }
 
 /// Export Modal-Superposition Random Vibration PSD & Steinberg Fatigue results as structured JSON.
+/// Compact structured JSON summary for MIL-STD-810H Spectral Random Vibration Fatigue
+/// (Steinberg 3-Band, Narrow-Band Rayleigh, and Dirlik 1985 wideband rainflow methods).
+#[inline(never)]
+pub fn psd_fatigue_summary_json(pf: &PsdFatigueResult) -> JsonValue {
+    let mut m = BTreeMap::new();
+    j_r4(&mut m, "duration_h", pf.duration_h);
+    j_num(&mut m, "m0", pf.m0_mpa2);
+    j_num(&mut m, "m1", pf.m1_mpa2_hz);
+    j_num(&mut m, "m2", pf.m2_mpa2_hz2);
+    j_num(&mut m, "m4", pf.m4_mpa2_hz4);
+    j_r4(&mut m, "sigma_rms_mpa", pf.sigma_rms_mpa);
+    j_r4(&mut m, "zero_crossing_hz", pf.zero_crossing_hz);
+    j_r4(&mut m, "peak_freq_hz", pf.peak_freq_hz);
+    j_r4(&mut m, "irregularity_gamma", pf.irregularity_gamma);
+    j_r4(&mut m, "sn_slope_b", pf.sn_slope_b);
+    j_r6(&mut m, "steinberg_damage", pf.steinberg_damage);
+    j_r4(&mut m, "steinberg_life_h", pf.steinberg_life_h);
+    j_r6(&mut m, "rayleigh_damage", pf.rayleigh_damage);
+    j_r4(&mut m, "rayleigh_life_h", pf.rayleigh_life_h);
+    j_r6(&mut m, "dirlik_damage", pf.dirlik_damage);
+    j_r4(&mut m, "dirlik_life_h", pf.dirlik_life_h);
+    j_r6(&mut m, "damage_ratio", pf.damage_ratio);
+    j_bool(&mut m, "passes", pf.passes);
+    JsonValue::Object(m)
+}
+
 pub fn random_vib_result_to_json(
     model_name: &str,
     mesh: &VolumeMesh,
     mat: &Material,
     rv: &RandomVibResult,
 ) -> JsonValue {
-    let mut m = BTreeMap::new();
-    j_str(&mut m, "schema", "voigt.report.v1");
-    j_str(&mut m, "analysis", "random_vibration_psd");
-    j_val(&mut m, "model", JsonValue::String(model_name.into()));
-    j_str(&mut m, "material", &mat.id);
-    j_num(&mut m, "nodes", mesh.num_nodes() as f64);
-    j_num(&mut m, "elements", mesh.num_elements() as f64);
+    let mut m = report_header("random_vibration_psd", model_name, Some(mat), Some(mesh));
     j_r4(&mut m, "damping_ratio", rv.damping_ratio);
     j_r4(&mut m, "input_grms", rv.input_grms);
     j_r6(&mut m, "max_disp_1sigma_mm", rv.max_disp_1sigma_m * 1e3);
@@ -811,6 +788,7 @@ pub fn random_vib_result_to_json(
     j_bool(&mut st, "passes", rv.steinberg.passes);
     j_r4(&mut st, "fos_3sigma", rv.steinberg.fos_3sigma);
     j_val(&mut m, "steinberg_fatigue", JsonValue::Object(st));
+    j_val(&mut m, "psd_fatigue", psd_fatigue_summary_json(&rv.psd_fatigue));
 
     let mp_arr: Vec<JsonValue> = rv
         .modal_participation
@@ -847,47 +825,38 @@ pub fn random_vib_result_to_json(
 
 /// Build VTU visualization fields from a 3D Response Spectrum Analysis result.
 pub fn vtu_fields_from_spectrum(rs: &ResponseSpectrumResult) -> VtuFields {
-    let mut fs = VtuFields::default();
-    fs.point_scalars.push((
-        format!("spectral_von_mises_{}_mpa", rs.method.as_str().to_ascii_lowercase()),
-        rs.nodal_von_mises_pa.iter().map(|&v| v * 1e-6).collect(),
-    ));
-    fs.point_scalars.push((
-        "spectral_displacement_mm".into(),
-        rs.nodal_disp_mag_m.iter().map(|&v| v * 1e3).collect(),
-    ));
-    fs.point_vectors
-        .push(("spectral_displacement_m".into(), rs.nodal_disp_vec.clone()));
-    fs.cell_scalars.push((
-        "element_spectral_von_mises_mpa".into(),
-        rs.element_von_mises_pa.iter().map(|&v| v * 1e-6).collect(),
-    ));
-    fs
+    VtuFields {
+        point_scalars: vec![
+            (
+                format!("spectral_von_mises_{}_mpa", rs.method.as_str().to_ascii_lowercase()),
+                scale_slice(&rs.nodal_von_mises_pa, 1e-6),
+            ),
+            (
+                "spectral_displacement_mm".into(),
+                scale_slice(&rs.nodal_disp_mag_m, 1e3),
+            ),
+        ],
+        point_vectors: vec![("spectral_displacement_m".into(), rs.nodal_disp_vec.clone())],
+        cell_scalars: vec![(
+            "element_spectral_von_mises_mpa".into(),
+            scale_slice(&rs.element_von_mises_pa, 1e-6),
+        )],
+    }
 }
 
 /// Serialize a 3D Response Spectrum Analysis (`SRSS` / `CQC`) summary payload into JSON.
 pub fn response_spectrum_summary_json(rs: &ResponseSpectrumResult) -> JsonValue {
     let mut m = BTreeMap::new();
-    j_val(&mut m, "method", JsonValue::String(rs.method.as_str().into()));
+    j_str(&mut m, "method", rs.method.as_str());
     j_r4(&mut m, "damping_ratio", rs.damping_ratio);
-    j_val(&mut m, "excitation_dir", JsonValue::Array(vec![
-            JsonValue::Number(round4(rs.excitation_dir.x)),
-            JsonValue::Number(round4(rs.excitation_dir.y)),
-            JsonValue::Number(round4(rs.excitation_dir.z)),
-        ]));
+    j_vec3_r4(&mut m, "excitation_dir", rs.excitation_dir, 1.0);
     j_r4(&mut m, "base_shear_n", rs.base_shear_n);
     j_r6(&mut m, "max_displacement_mm", rs.max_disp_m * 1e3);
     j_r4(&mut m, "max_von_mises_mpa", rs.max_von_mises_pa * 1e-6);
     j_r4(&mut m, "min_safety_factor", rs.min_safety_factor);
     j_r4(&mut m, "cumulative_dir_mass_ratio", rs.cumulative_dir_mass_ratio);
     j_bool(&mut m, "modal_mass_90pct_pass", rs.modal_mass_90pct_pass);
-    j_val(&mut m, "cumulative_mass_ratios_xyz", JsonValue::Array(
-            rs.modal_result
-                .cumulative_mass_ratios
-                .iter()
-                .map(|&v| JsonValue::Number(round4(v)))
-                .collect(),
-        ));
+    j_slice_r4(&mut m, "cumulative_mass_ratios_xyz", &rs.modal_result.cumulative_mass_ratios);
     let modes_arr: Vec<JsonValue> = rs
         .mode_responses
         .iter()
@@ -915,13 +884,7 @@ pub fn response_spectrum_result_to_json(
     mat: &Material,
     rs: &ResponseSpectrumResult,
 ) -> JsonValue {
-    let mut m = BTreeMap::new();
-    j_str(&mut m, "schema", "voigt.report.v1");
-    j_str(&mut m, "analysis", "response_spectrum");
-    j_val(&mut m, "model", JsonValue::String(model_name.into()));
-    j_str(&mut m, "material", &mat.id);
-    j_num(&mut m, "nodes", mesh.num_nodes() as f64);
-    j_num(&mut m, "elements", mesh.num_elements() as f64);
+    let mut m = report_header("response_spectrum", model_name, Some(mat), Some(mesh));
     j_r6(&mut m, "total_mass_kg", rs.modal_result.total_mass_kg);
     j_val(&mut m, "response_spectrum", response_spectrum_summary_json(rs));
     j_r4(&mut m, "solve_time_ms", rs.total_time_ms);
@@ -1182,33 +1145,32 @@ pub fn prestressed_modal_result_to_json(
     JsonValue::Object(m)
 }
 
+#[inline(never)]
+pub fn fatigue_summary_json(f: &FatigueResult) -> JsonValue {
+    let mut fm = BTreeMap::new();
+    j_num(&mut fm, "target_cycles", f.target_cycles);
+    j_r4(&mut fm, "stress_ratio_r", f.stress_ratio_r);
+    j_r4(&mut fm, "endurance_limit_mpa", f.endurance_limit_mpa);
+    j_r4(&mut fm, "alternating_stress_mpa", f.alternating_stress_mpa);
+    j_r4(&mut fm, "mean_stress_mpa", f.mean_stress_mpa);
+    j_r4(&mut fm, "goodman_fos", f.goodman_fos);
+    j_r4(&mut fm, "soderberg_fos", f.soderberg_fos);
+    j_num(&mut fm, "predicted_cycles", f.predicted_cycles.round());
+    j_bool(&mut fm, "infinite_life", f.infinite_life);
+    JsonValue::Object(fm)
+}
+
 /// Attach high-cycle fatigue (Basquin S-N + Goodman/Soderberg) metrics to a JSON report.
 pub fn attach_fatigue_json(report: &mut JsonValue, fatigue: Option<&FatigueResult>) {
-    let Some(f) = fatigue else {
-        return;
-    };
-    if let JsonValue::Object(map) = report {
-        let mut fm = BTreeMap::new();
-        j_num(&mut fm, "target_cycles", f.target_cycles);
-        j_r4(&mut fm, "stress_ratio_r", f.stress_ratio_r);
-        j_r4(&mut fm, "endurance_limit_mpa", f.endurance_limit_mpa);
-        j_r4(&mut fm, "alternating_stress_mpa", f.alternating_stress_mpa);
-        j_r4(&mut fm, "mean_stress_mpa", f.mean_stress_mpa);
-        j_r4(&mut fm, "goodman_fos", f.goodman_fos);
-        j_r4(&mut fm, "soderberg_fos", f.soderberg_fos);
-        j_num(&mut fm, "predicted_cycles", f.predicted_cycles.round());
-        j_bool(&mut fm, "infinite_life", f.infinite_life);
-        j_val(map, "fatigue", JsonValue::Object(fm));
+    if let (Some(f), JsonValue::Object(map)) = (fatigue, report) {
+        j_val(map, "fatigue", fatigue_summary_json(f));
     }
 }
 
-/// Attach ZZ-driven adaptive mesh refinement convergence history to any JSON report object.
-pub fn attach_adaptive_history_json(report: &mut JsonValue, history: &[AdaptiveStep]) {
-    if history.is_empty() {
-        return;
-    }
-    if let JsonValue::Object(map) = report {
-        let arr: Vec<JsonValue> = history
+#[inline(never)]
+pub fn adaptive_history_json(history: &[AdaptiveStep]) -> JsonValue {
+    JsonValue::Array(
+        history
             .iter()
             .map(|s| {
                 let mut sm = BTreeMap::new();
@@ -1222,8 +1184,16 @@ pub fn attach_adaptive_history_json(report: &mut JsonValue, history: &[AdaptiveS
                 j_r4(&mut sm, "zz_error_pct", s.zz_error_pct);
                 JsonValue::Object(sm)
             })
-            .collect();
-        j_val(map, "adaptive_history", JsonValue::Array(arr));
+            .collect(),
+    )
+}
+
+/// Attach ZZ-driven adaptive mesh refinement convergence history to any JSON report object.
+pub fn attach_adaptive_history_json(report: &mut JsonValue, history: &[AdaptiveStep]) {
+    if !history.is_empty() {
+        if let JsonValue::Object(map) = report {
+            j_val(map, "adaptive_history", adaptive_history_json(history));
+        }
     }
 }
 
@@ -1251,6 +1221,7 @@ pub struct HtmlViewerMeta {
 /// Generate a completely self-contained, zero-CDN interactive HTML5 Canvas 3D FEA result viewer
 /// with mouse orbit/zoom, colormap switcher (Turbo/Viridis/Inferno/Jet), deformation slider,
 /// wireframe toggle, 3D hotspot marker, and FoS/ZZ-error HUD panel.
+#[inline(never)]
 pub fn format_html_viewer(
     mesh: &VolumeMesh,
     nodal_scalars: &[f64],
@@ -1353,112 +1324,7 @@ pub fn format_html_viewer(
     let svg_block = meta.extra_svg.as_deref().unwrap_or("");
 
     format!(
-        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Voigt FEA — {title}</title><style>
-*{{box-sizing:border-box;margin:0;padding:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif}}
-body{{background:#0a0f1c;color:#f1f5f9;display:flex;height:100vh;overflow:hidden}}
-#vp{{flex:1;position:relative;background:radial-gradient(circle at 48% 45%,#1d2b48 0%,#0b1120 75%);cursor:grab}}
-#vp:active{{cursor:grabbing}}
-canvas{{display:block;width:100%;height:100%}}
-#hud{{width:310px;background:#101828;border-left:1px solid #2a3b5c;padding:16px;display:flex;flex-direction:column;gap:12px;overflow-y:auto}}
-.hdr{{display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid #243452;padding-bottom:10px}}
-.tag{{background:#0e7490;color:#fff;font-weight:700;font-size:12px;padding:3px 8px;border-radius:4px;letter-spacing:.06em}}
-.b{{font-size:12px;font-weight:700;padding:3px 8px;border-radius:4px;color:#0a0f1c}}
-.ok{{background:#10b981}}.wn{{background:#f59e0b}}.fl{{background:#ef4444}}
-h1{{font-size:16px;font-weight:700;color:#f8fafc;word-break:break-word}}
-.sub{{font-size:12px;color:#94a3b8}}
-.k{{background:#182338;border:1px solid #2b3d5e;border-radius:6px;padding:8px 10px;display:flex;justify-content:space-between;align-items:center;font-size:12px}}
-.k span{{color:#94a3b8}}.k b{{color:#38bdf8;font-size:13px}}
-.ctl{{background:#141e33;border:1px solid #243452;border-radius:6px;padding:10px;display:flex;flex-direction:column;gap:8px;font-size:12px}}
-label{{display:flex;justify-content:space-between;align-items:center;color:#cbd5e1;gap:8px}}
-select,input[type=range]{{background:#0f172a;color:#f8fafc;border:1px solid #334155;border-radius:4px;padding:3px 6px}}
-#cb{{height:14px;border-radius:4px;border:1px solid #334155}}
-.cbl{{display:flex;justify-content:space-between;font-size:11px;color:#94a3b8;margin-top:3px}}
-.tip{{position:absolute;left:14px;bottom:12px;font-size:11px;color:#94a3b8;background:rgba(10,15,28,.75);padding:5px 9px;border-radius:4px;border:1px solid #243452;pointer-events:none}}
-</style></head><body>
-<div id="vp"><canvas id="c"></canvas><div class="tip">Drag: Orbit &middot; Wheel: Zoom &middot; Double-Click: Reset &middot; Pure-Rust Zero-CDN Voigt v{ver}</div></div>
-<aside id="hud">
-<div class="hdr"><span class="tag">VOIGT FEA</span>{fos_badge}</div>
-<div><h1>{title}</h1><div class="sub">{analysis} &middot; {material}</div></div>
-<div class="ctl">
-<div style="font-weight:600;color:#e2e8f0">{field_name} [{unit}]</div>
-<canvas id="cb" width="260" height="14"></canvas>
-<div class="cbl"><span>{min_val:.2}</span><span>{mid_val:.2}</span><span>{max_val:.2}</span></div>
-</div>
-<div class="ctl">
-<label>Colormap <select id="cm"><option value="turbo">Turbo</option><option value="viridis">Viridis</option><option value="inferno">Inferno</option><option value="jet">Jet</option></select></label>
-<label>Deform <span id="dv">{def_s:.1}x</span></label>
-<input id="ds" type="range" min="0" max="{def_max:.2}" step="{def_step:.3}" value="{def_s:.2}">
-<label><span>Mesh Wireframe</span><input id="wf" type="checkbox"></label>
-<label><span>Hotspot Marker</span><input id="hm" type="checkbox" checked></label>
-</div>
-<div class="k"><span>Peak {field_name}</span><b>{max_val:.2} {unit}</b></div>
-<div class="k"><span>Max Displacement</span><b>{max_disp:.3} mm</b></div>
-{zz_row}{extra_row}{svg_block}
-<div class="k"><span>Hotspot (mm)</span><b>({hx:.1}, {hy:.1}, {hz:.1})</b></div>
-<div class="k"><span>Surface Tris</span><b>{ntri}</b></div>
-<div class="sub">Solver: {solver}</div>
-</aside>
-<script>{data_js}
-const cv=document.getElementById('c'),ctx=cv.getContext('2d'),cb=document.getElementById('cb').getContext('2d');
-let az=.65,el=.42,zm=1,cm='turbo',ds=M.def,wf=false,hm=true,drag=false,lx=0,ly=0;
-const PAL={{
-turbo:[[48,18,59],[62,73,137],[33,145,140],[94,201,98],[253,231,37],[249,142,9],[180,4,38]],
-viridis:[[68,1,84],[59,82,139],[33,145,140],[94,201,98],[253,231,37]],
-inferno:[[26,18,56],[120,28,109],[212,72,66],[249,158,28],[252,255,164]],
-jet:[[0,0,140],[0,120,255],[0,235,200],[255,235,0],[255,60,0],[135,0,0]]
-}};
-function col(t){{const p=PAL[cm],x=Math.max(0,Math.min(1,t))*(p.length-1),i=Math.min(p.length-2,x|0),f=x-i,a=p[i],b=p[i+1];return[a[0]+(b[0]-a[0])*f,a[1]+(b[1]-a[1])*f,a[2]+(b[2]-a[2])*f];}}
-function drawCB(){{for(let x=0;x<260;x++){{const c=col(x/259);cb.fillStyle=`rgb(${{c[0]|0}},${{c[1]|0}},${{c[2]|0}})`;cb.fillRect(x,0,1,14);}}}}
-let bmin=[1e9,1e9,1e9],bmax=[-1e9,-1e9,-1e9];
-for(let i=0;i<M.v.length;i+=3){{for(let k=0;k<3;k++){{bmin[k]=Math.min(bmin[k],M.v[i+k]);bmax[k]=Math.max(bmax[k],M.v[i+k]);}}}}
-const ctr=[(bmin[0]+bmax[0])/2,(bmin[1]+bmax[1])/2,(bmin[2]+bmax[2])/2];
-const rad=Math.max(1e-3,Math.hypot(bmax[0]-bmin[0],bmax[1]-bmin[1],bmax[2]-bmin[2])*0.5);
-function render(){{
-const dpr=window.devicePixelRatio||1,w=cv.clientWidth,h=cv.clientHeight;
-if(cv.width!==w*dpr||cv.height!==h*dpr){{cv.width=w*dpr;cv.height=h*dpr;}}
-ctx.setTransform(dpr,0,0,dpr,0,0);ctx.clearRect(0,0,w,h);
-const ca=Math.cos(az),sa=Math.sin(az),ce=Math.cos(el),se=Math.sin(el);
-const sc=Math.min(w,h)*0.40*zm/rad,cx=w*0.5,cy=h*0.5;
-const nv=M.v.length/3,px=new Float32Array(nv),py=new Float32Array(nv),pz=new Float32Array(nv);
-for(let i=0;i<nv;i++){{
-const x=M.v[3*i]+M.d[3*i]*ds-ctr[0],y=M.v[3*i+1]+M.d[3*i+1]*ds-ctr[1],z=M.v[3*i+2]+M.d[3*i+2]*ds-ctr[2];
-const rx=ca*x-sa*z,rz=sa*x+ca*z,ry=ce*y-se*rz,rz2=se*y+ce*rz;
-px[i]=cx+rx*sc;py[i]=cy-ry*sc;pz[i]=rz2;
-}}
-const nt=M.t.length/3,ord=[];
-for(let i=0;i<nt;i++){{const a=M.t[3*i],b=M.t[3*i+1],c=M.t[3*i+2];ord.push([i,(pz[a]+pz[b]+pz[c])/3]);}}
-ord.sort((a,b)=>a[1]-b[1]);
-const rng=Math.max(1e-9,M.max-M.min);
-for(let q=0;q<nt;q++){{
-const i=ord[q][0],a=M.t[3*i],b=M.t[3*i+1],c=M.t[3*i+2];
-const ux=px[b]-px[a],uy=py[b]-py[a],uz=pz[b]-pz[a],vx=px[c]-px[a],vy=py[c]-py[a],vz=pz[c]-pz[a];
-const nx=uy*vz-uz*vy,ny=uz*vx-ux*vz,nz=ux*vy-uy*vx,nl=Math.hypot(nx,ny,nz)||1;
-const lit=0.34+0.66*Math.abs(nx*0.35/nl-ny*0.45/nl+nz*0.82/nl);
-const s=(M.s[a]+M.s[b]+M.s[c])/3,rgb=col((s-M.min)/rng);
-ctx.beginPath();ctx.moveTo(px[a],py[a]);ctx.lineTo(px[b],py[b]);ctx.lineTo(px[c],py[c]);ctx.closePath();
-ctx.fillStyle=`rgb(${{Math.min(255,(rgb[0]*lit)|0)}},${{Math.min(255,(rgb[1]*lit)|0)}},${{Math.min(255,(rgb[2]*lit)|0)}})`;
-ctx.fill();
-if(wf){{ctx.strokeStyle='rgba(15,23,42,0.38)';ctx.lineWidth=0.6;ctx.stroke();}}
-}}
-if(hm){{
-const x=M.hs[0]-ctr[0],y=M.hs[1]-ctr[1],z=M.hs[2]-ctr[2];
-const rx=ca*x-sa*z,rz=sa*x+ca*z,ry=ce*y-se*rz;
-const hx=cx+rx*sc,hy=cy-ry*sc;
-ctx.beginPath();ctx.arc(hx,hy,8,0,6.283);ctx.strokeStyle='#fff';ctx.lineWidth=2.5;ctx.stroke();
-ctx.beginPath();ctx.arc(hx,hy,4,0,6.283);ctx.fillStyle='#ef4444';ctx.fill();
-}}
-}}
-cv.onpointerdown=e=>{{drag=true;lx=e.clientX;ly=e.clientY;cv.setPointerCapture(e.pointerId);}};
-cv.onpointerup=()=>drag=false;
-cv.onpointermove=e=>{{if(!drag)return;az+=(e.clientX-lx)*0.008;el=Math.max(-1.45,Math.min(1.45,el+(e.clientY-ly)*0.008));lx=e.clientX;ly=e.clientY;render();}};
-cv.onwheel=e=>{{e.preventDefault();zm=Math.max(0.25,Math.min(6,zm*(e.deltaY>0?0.9:1.11)));render();}};
-cv.ondblclick=()=>{{az=.65;el=.42;zm=1;render();}};
-document.getElementById('cm').onchange=e=>{{cm=e.target.value;drawCB();render();}};
-document.getElementById('ds').oninput=e=>{{ds=+e.target.value;document.getElementById('dv').textContent=ds.toFixed(1)+'x';render();}};
-document.getElementById('wf').onchange=e=>{{wf=e.target.checked;render();}};
-document.getElementById('hm').onchange=e=>{{hm=e.target.checked;render();}};
-window.onresize=render;drawCB();render();
-</script></body></html>"#,
+        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Voigt FEA — {title}</title><style>*{{box-sizing:border-box;margin:0;padding:0;font-family:system-ui,sans-serif}}body{{background:#0a0f1c;color:#f1f5f9;display:flex;height:100vh;overflow:hidden}}#vp{{flex:1;position:relative;background:radial-gradient(circle at 48% 45%,#1d2b48,#0b1120 75%);cursor:grab}}#vp:active{{cursor:grabbing}}canvas{{display:block;width:100%;height:100%}}#hud{{width:310px;background:#101828;border-left:1px solid #2a3b5c;padding:16px;display:flex;flex-direction:column;gap:12px;overflow-y:auto}}.hdr{{display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid #243452;padding-bottom:10px}}.tag{{background:#0e7490;color:#fff;font:700 12px system-ui;padding:3px 8px;border-radius:4px;letter-spacing:.06em}}.b{{font:700 12px system-ui;padding:3px 8px;border-radius:4px;color:#0a0f1c}}.ok{{background:#10b981}}.wn{{background:#f59e0b}}.fl{{background:#ef4444}}h1{{font-size:16px;color:#f8fafc;word-break:break-word}}.sub{{font-size:12px;color:#94a3b8}}.k{{background:#182338;border:1px solid #2b3d5e;border-radius:6px;padding:8px 10px;display:flex;justify-content:space-between;align-items:center;font-size:12px}}.k span{{color:#94a3b8}}.k b{{color:#38bdf8;font-size:13px}}.ctl{{background:#141e33;border:1px solid #243452;border-radius:6px;padding:10px;display:flex;flex-direction:column;gap:8px;font-size:12px}}label{{display:flex;justify-content:space-between;align-items:center;color:#cbd5e1;gap:8px}}select,input[type=range]{{background:#0f172a;color:#f8fafc;border:1px solid #334155;border-radius:4px;padding:3px 6px}}#cb{{height:14px;border-radius:4px;border:1px solid #334155}}.cbl{{display:flex;justify-content:space-between;font-size:11px;color:#94a3b8;margin-top:3px}}.tip{{position:absolute;left:14px;bottom:12px;font-size:11px;color:#94a3b8;background:rgba(10,15,28,.75);padding:5px 9px;border-radius:4px;border:1px solid #243452;pointer-events:none}}</style></head><body><div id="vp"><canvas id="c"></canvas><div class="tip">Drag: Orbit &middot; Wheel: Zoom &middot; Double-Click: Reset &middot; Pure-Rust Zero-CDN Voigt v{ver}</div></div><aside id="hud"><div class="hdr"><span class="tag">VOIGT FEA</span>{fos_badge}</div><div><h1>{title}</h1><div class="sub">{analysis} &middot; {material}</div></div><div class="ctl"><div style="font-weight:600;color:#e2e8f0">{field_name} [{unit}]</div><canvas id="cb" width="260" height="14"></canvas><div class="cbl"><span>{min_val:.2}</span><span>{mid_val:.2}</span><span>{max_val:.2}</span></div></div><div class="ctl"><label>Colormap <select id="cm"><option value="turbo">Turbo</option><option value="viridis">Viridis</option><option value="inferno">Inferno</option><option value="jet">Jet</option></select></label><label>Deform <span id="dv">{def_s:.1}x</span></label><input id="ds" type="range" min="0" max="{def_max:.2}" step="{def_step:.3}" value="{def_s:.2}"><label><span>Mesh Wireframe</span><input id="wf" type="checkbox"></label><label><span>Hotspot Marker</span><input id="hm" type="checkbox" checked></label></div><div class="k"><span>Peak {field_name}</span><b>{max_val:.2} {unit}</b></div><div class="k"><span>Max Displacement</span><b>{max_disp:.3} mm</b></div>{zz_row}{extra_row}{svg_block}<div class="k"><span>Hotspot (mm)</span><b>({hx:.1}, {hy:.1}, {hz:.1})</b></div><div class="k"><span>Surface Tris</span><b>{ntri}</b></div><div class="sub">Solver: {solver}</div></aside><script>{data_js}const $=i=>document.getElementById(i),cv=$('c'),X=cv.getContext('2d'),B=$('cb').getContext('2d');let az=.65,el=.42,zm=1,cm='turbo',ds=M.def,wf=0,hm=1,dr=0,lx=0,ly=0;const P={{turbo:[[48,18,59],[62,73,137],[33,145,140],[94,201,98],[253,231,37],[249,142,9],[180,4,38]],viridis:[[68,1,84],[59,82,139],[33,145,140],[94,201,98],[253,231,37]],inferno:[[26,18,56],[120,28,109],[212,72,66],[249,158,28],[252,255,164]],jet:[[0,0,140],[0,120,255],[0,235,200],[255,235,0],[255,60,0],[135,0,0]]}};function C(t){{const p=P[cm],x=Math.max(0,Math.min(1,t))*(p.length-1),i=Math.min(p.length-2,x|0),f=x-i,a=p[i],b=p[i+1];return[a[0]+(b[0]-a[0])*f,a[1]+(b[1]-a[1])*f,a[2]+(b[2]-a[2])*f]}}function D(){{for(let x=0;x<260;x++){{const c=C(x/259);B.fillStyle=`rgb(${{c[0]|0}},${{c[1]|0}},${{c[2]|0}})`;B.fillRect(x,0,1,14)}}}}let mn=[1e9,1e9,1e9],mx=[-1e9,-1e9,-1e9];for(let i=0;i<M.v.length;i+=3)for(let k=0;k<3;k++){{mn[k]=Math.min(mn[k],M.v[i+k]);mx[k]=Math.max(mx[k],M.v[i+k])}}const ct=[(mn[0]+mx[0])/2,(mn[1]+mx[1])/2,(mn[2]+mx[2])/2],rd=Math.max(1e-3,Math.hypot(mx[0]-mn[0],mx[1]-mn[1],mx[2]-mn[2])/2);function R(){{const dp=devicePixelRatio||1,w=cv.clientWidth,h=cv.clientHeight;if(cv.width!=w*dp||cv.height!=h*dp){{cv.width=w*dp;cv.height=h*dp}}X.setTransform(dp,0,0,dp,0,0);X.clearRect(0,0,w,h);const ca=Math.cos(az),sa=Math.sin(az),ce=Math.cos(el),se=Math.sin(el),sc=Math.min(w,h)*.4*zm/rd,cx=w/2,cy=h/2,nv=M.v.length/3,px=new Float32Array(nv),py=new Float32Array(nv),pz=new Float32Array(nv);for(let i=0;i<nv;i++){{const x=M.v[3*i]+M.d[3*i]*ds-ct[0],y=M.v[3*i+1]+M.d[3*i+1]*ds-ct[1],z=M.v[3*i+2]+M.d[3*i+2]*ds-ct[2],rx=ca*x-sa*z,rz=sa*x+ca*z;px[i]=cx+rx*sc;py[i]=cy-(ce*y-se*rz)*sc;pz[i]=se*y+ce*rz}}const nt=M.t.length/3,o=[];for(let i=0;i<nt;i++){{const a=M.t[3*i],b=M.t[3*i+1],c=M.t[3*i+2];o.push([i,(pz[a]+pz[b]+pz[c])/3])}}o.sort((a,b)=>a[1]-b[1]);const rg=Math.max(1e-9,M.max-M.min);for(let q=0;q<nt;q++){{const i=o[q][0],a=M.t[3*i],b=M.t[3*i+1],c=M.t[3*i+2],ux=px[b]-px[a],uy=py[b]-py[a],uz=pz[b]-pz[a],vx=px[c]-px[a],vy=py[c]-py[a],vz=pz[c]-pz[a],nx=uy*vz-uz*vy,ny=uz*vx-ux*vz,nz=ux*vy-uy*vx,nl=Math.hypot(nx,ny,nz)||1,lt=.34+.66*Math.abs((nx*.35-ny*.45+nz*.82)/nl),g=C(((M.s[a]+M.s[b]+M.s[c])/3-M.min)/rg);X.beginPath();X.moveTo(px[a],py[a]);X.lineTo(px[b],py[b]);X.lineTo(px[c],py[c]);X.closePath();X.fillStyle=`rgb(${{Math.min(255,(g[0]*lt)|0)}},${{Math.min(255,(g[1]*lt)|0)}},${{Math.min(255,(g[2]*lt)|0)}})`;X.fill();if(wf){{X.strokeStyle='rgba(15,23,42,.38)';X.lineWidth=.6;X.stroke()}}}}if(hm){{const x=M.hs[0]-ct[0],y=M.hs[1]-ct[1],z=M.hs[2]-ct[2],hx=cx+(ca*x-sa*z)*sc,hy=cy-(ce*y-se*(sa*x+ca*z))*sc;X.beginPath();X.arc(hx,hy,8,0,6.283);X.strokeStyle='#fff';X.lineWidth=2.5;X.stroke();X.beginPath();X.arc(hx,hy,4,0,6.283);X.fillStyle='#ef4444';X.fill()}}}}cv.onpointerdown=e=>{{dr=1;lx=e.clientX;ly=e.clientY;cv.setPointerCapture(e.pointerId)}};cv.onpointerup=()=>dr=0;cv.onpointermove=e=>{{if(!dr)return;az+=(e.clientX-lx)*.008;el=Math.max(-1.45,Math.min(1.45,el+(e.clientY-ly)*.008));lx=e.clientX;ly=e.clientY;R()}};cv.onwheel=e=>{{e.preventDefault();zm=Math.max(.25,Math.min(6,zm*(e.deltaY>0?.9:1.11)));R()}};cv.ondblclick=()=>{{az=.65;el=.42;zm=1;R()}};$('cm').onchange=e=>{{cm=e.target.value;D();R()}};$('ds').oninput=e=>{{ds=+e.target.value;$('dv').textContent=ds.toFixed(1)+'x';R()}};$('wf').onchange=e=>{{wf=e.target.checked;R()}};$('hm').onchange=e=>{{hm=e.target.checked;R()}};onresize=R;D();R()</script></body></html>"#,
         title = esc(&meta.title),
         ver = crate::VERSION,
         fos_badge = fos_badge,
@@ -1485,6 +1351,17 @@ window.onresize=render;drawCB();render();
     )
 }
 
+#[inline(never)]
+pub fn write_bytes_ensuring_dir(path: &Path, bytes: &[u8]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    fs::write(path, bytes)?;
+    Ok(())
+}
+
 pub fn write_html_viewer(
     path: &Path,
     mesh: &VolumeMesh,
@@ -1492,13 +1369,10 @@ pub fn write_html_viewer(
     displacements: Option<&[Vec3]>,
     meta: &HtmlViewerMeta,
 ) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
-    }
-    fs::write(path, format_html_viewer(mesh, nodal_scalars, displacements, meta))?;
-    Ok(())
+    write_bytes_ensuring_dir(
+        path,
+        format_html_viewer(mesh, nodal_scalars, displacements, meta).as_bytes(),
+    )
 }
 
 #[inline(never)]
@@ -1584,7 +1458,7 @@ pub fn format_html_for_executed(exec: &ExecutedSimulation) -> String {
     let mat_id = exec.material.id.clone();
     match &exec.outcome {
         SimulationOutcome::Static(r) => {
-            let vm: Vec<f64> = r.nodal_von_mises.iter().map(|&v| v * 1e-6).collect();
+            let vm = scale_slice(&r.nodal_von_mises, 1e-6);
             let extra = r
                 .max_tsai_wu_index
                 .map(|fi| ("Tsai-Wu FI".into(), format!("{fi:.3}")))
@@ -1627,7 +1501,7 @@ pub fn format_html_for_executed(exec: &ExecutedSimulation) -> String {
             )
         }
         SimulationOutcome::LoadcaseEnvelope(env) => {
-            let vm: Vec<f64> = env.envelope_nodal_von_mises.iter().map(|&v| v * 1e-6).collect();
+            let vm = scale_slice(&env.envelope_nodal_von_mises, 1e-6);
             let gov_disp = env.cases.get(env.governing_loadcase_idx).map(|c| c.result.displacements.as_slice());
             let meta = html_meta(
                 title,
@@ -1650,7 +1524,7 @@ pub fn format_html_for_executed(exec: &ExecutedSimulation) -> String {
         }
         SimulationOutcome::NonlinearStatic(nl) => {
             let r = &nl.static_result;
-            let vm: Vec<f64> = r.nodal_von_mises.iter().map(|&v| v * 1e-6).collect();
+            let vm = scale_slice(&r.nodal_von_mises, 1e-6);
             let (analysis, extra_kpi) = if nl.is_hyperelastic {
                 (
                     "Neo-Hookean Hyperelastic".into(),
@@ -1679,7 +1553,7 @@ pub fn format_html_for_executed(exec: &ExecutedSimulation) -> String {
             )
         }
         SimulationOutcome::Plastic(pl) => {
-            let ep: Vec<f64> = pl.nodal_eq_plastic_strain.iter().map(|&v| v * 100.0).collect();
+            let ep = scale_slice(&pl.nodal_eq_plastic_strain, 100.0);
             render_static_html(
                 &exec.mesh,
                 title,
@@ -1697,7 +1571,7 @@ pub fn format_html_for_executed(exec: &ExecutedSimulation) -> String {
             )
         }
         SimulationOutcome::Creep(cr) => {
-            let ec_pct: Vec<f64> = cr.nodal_eq_creep_strain.iter().map(|&v| v * 100.0).collect();
+            let ec_pct = scale_slice(&cr.nodal_eq_creep_strain, 100.0);
             render_static_html(
                 &exec.mesh,
                 title,
@@ -1779,7 +1653,7 @@ pub fn format_html_for_executed(exec: &ExecutedSimulation) -> String {
         }
         SimulationOutcome::Modal(md) => {
             let m1 = &md.modes[0];
-            let mag: Vec<f64> = m1.displacements.iter().map(|d| d.norm()).collect();
+            let mag = norm_scale_slice(&m1.displacements, 1.0);
             let max_m = mag.iter().copied().fold(0.0_f64, f64::max).max(1e-6);
             let meta = html_meta(
                 title,
@@ -1826,7 +1700,7 @@ pub fn format_html_for_executed(exec: &ExecutedSimulation) -> String {
         }
         SimulationOutcome::PortStiffness(ps) => {
             let u_show = &ps.unit_displacements[2];
-            let mag_mm: Vec<f64> = u_show.iter().map(|d| d.norm() * 1e3).collect();
+            let mag_mm = norm_scale_slice(u_show, 1e3);
             let max_d = u_show.iter().map(|d| d.norm()).fold(0.0_f64, f64::max);
             let meta = html_meta(
                 title,
@@ -1848,7 +1722,7 @@ pub fn format_html_for_executed(exec: &ExecutedSimulation) -> String {
             format_html_viewer(&exec.mesh, &mag_mm, Some(u_show), &meta)
         }
         SimulationOutcome::Darcy(dr) => {
-            let p_kpa: Vec<f64> = dr.pressures_pa.iter().map(|&p| p * 1e-3).collect();
+            let p_kpa = scale_slice(&dr.pressures_pa, 1e-3);
             let meta = html_meta(
                 title,
                 format!("3D Darcy Seepage ({})", dr.medium),
@@ -1870,7 +1744,7 @@ pub fn format_html_for_executed(exec: &ExecutedSimulation) -> String {
         }
         SimulationOutcome::PrestressedModal(pm) => {
             let m1 = &pm.prestressed_modal.modes[0];
-            let mag: Vec<f64> = m1.displacements.iter().map(|d| d.norm()).collect();
+            let mag = norm_scale_slice(&m1.displacements, 1.0);
             let max_m = mag.iter().copied().fold(0.0_f64, f64::max).max(1e-6);
             let f_base = pm.base_frequencies_hz.first().copied().unwrap_or(0.0);
             let shift = pm.frequency_shift_pct.first().copied().unwrap_or(0.0);
@@ -1894,7 +1768,7 @@ pub fn format_html_for_executed(exec: &ExecutedSimulation) -> String {
             format_html_viewer(&exec.mesh, &mag, Some(&m1.displacements), &meta)
         }
         SimulationOutcome::Harmonic(hm) => {
-            let mag_mm: Vec<f64> = hm.peak_displacements.iter().map(|d| d.norm() * 1e3).collect();
+            let mag_mm = norm_scale_slice(&hm.peak_displacements, 1e3);
             let meta = html_meta(
                 title,
                 format!("Harmonic FRF (Peak {:.1} Hz)", hm.peak_freq_hz),
@@ -1915,7 +1789,7 @@ pub fn format_html_for_executed(exec: &ExecutedSimulation) -> String {
             format_html_viewer(&exec.mesh, &mag_mm, Some(&hm.peak_displacements), &meta)
         }
         SimulationOutcome::TransientDynamic(td) => {
-            let vm_mpa: Vec<f64> = td.peak_nodal_von_mises.iter().map(|&v| v * 1e-6).collect();
+            let vm_mpa = scale_slice(&td.peak_nodal_von_mises, 1e-6);
             let meta = html_meta(
                 title,
                 format!("Newmark-beta Dynamics ({}, peak {:.1}ms)", td.load_profile_name, td.peak_time_s * 1e3),
@@ -1936,7 +1810,7 @@ pub fn format_html_for_executed(exec: &ExecutedSimulation) -> String {
             format_html_viewer(&exec.mesh, &vm_mpa, Some(&td.peak_displacements), &meta)
         }
         SimulationOutcome::RandomVibration(rv) => {
-            let vm3_mpa: Vec<f64> = rv.nodal_vm_3sigma_pa.iter().map(|&v| v * 1e-6).collect();
+            let vm3_mpa = scale_slice(&rv.nodal_vm_3sigma_pa, 1e-6);
             let meta = html_meta(
                 title,
                 format!("Random Vibration PSD (In {:.1} / Out {:.1} Grms)", rv.input_grms, rv.max_accel_1sigma_g),
@@ -1951,13 +1825,21 @@ pub fn format_html_for_executed(exec: &ExecutedSimulation) -> String {
                 rv.peak_vm_pos,
                 auto_deform_scale(&exec.mesh, rv.max_disp_3sigma_m),
                 format!("Modal PSD (zeta={:.3})", rv.damping_ratio),
-                Some(("Steinberg Damage D".into(), format!("{:.4}", rv.steinberg.total_damage))),
+                Some((
+                    "Dirlik / Steinberg Life".into(),
+                    format!(
+                        "{:.1}h | {:.1}h (D={:.3})",
+                        rv.psd_fatigue.dirlik_life_h,
+                        rv.psd_fatigue.steinberg_life_h,
+                        rv.psd_fatigue.damage_ratio
+                    ),
+                )),
                 Some(build_psd_log_log_svg(rv)),
             );
             format_html_viewer(&exec.mesh, &vm3_mpa, Some(&rv.nodal_disp_3sigma_vec), &meta)
         }
         SimulationOutcome::ResponseSpectrum(rs) => {
-            let vm_mpa: Vec<f64> = rs.nodal_von_mises_pa.iter().map(|&v| v * 1e-6).collect();
+            let vm_mpa = scale_slice(&rs.nodal_von_mises_pa, 1e-6);
             let meta = html_meta(
                 title,
                 format!("Response Spectrum ({}, Base Shear {:.1} N)", rs.method.as_str(), rs.base_shear_n),
@@ -1979,7 +1861,7 @@ pub fn format_html_for_executed(exec: &ExecutedSimulation) -> String {
         }
         SimulationOutcome::TopOpt(tp) => {
             let r = &tp.optimized_static;
-            let vm: Vec<f64> = r.nodal_von_mises.iter().map(|&v| v * 1e-6).collect();
+            let vm = scale_slice(&r.nodal_von_mises, 1e-6);
             render_static_html(
                 &tp.optimized_mesh,
                 title,
@@ -1998,7 +1880,7 @@ pub fn format_html_for_executed(exec: &ExecutedSimulation) -> String {
         }
         SimulationOutcome::ParamOptimize(po) => {
             let r = &po.optimized_static;
-            let vm: Vec<f64> = r.nodal_von_mises.iter().map(|&v| v * 1e-6).collect();
+            let vm = scale_slice(&r.nodal_von_mises, 1e-6);
             let opt_svg = build_param_opt_svg(po);
             render_static_html(
                 &po.optimized_mesh,
@@ -2021,13 +1903,7 @@ pub fn format_html_for_executed(exec: &ExecutedSimulation) -> String {
 
 /// Export an interactive zero-CDN single-file HTML5 3D viewer directly from any executed simulation.
 pub fn write_html_for_executed(path: &Path, exec: &ExecutedSimulation) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
-    }
-    fs::write(path, format_html_for_executed(exec))?;
-    Ok(())
+    write_bytes_ensuring_dir(path, format_html_for_executed(exec).as_bytes())
 }
 
 #[inline(never)]
@@ -2038,6 +1914,18 @@ fn wrap_svg_card(title: &str, h: usize, inner: &str) -> String {
     )
 }
 
+#[inline(never)]
+fn svg_polyline_norm(pts: &[(f64, f64)], h_scale: f64) -> String {
+    let mut s = String::new();
+    for &(xn, yn) in pts {
+        let x = 8.0 + xn.clamp(0.0, 1.0) * 244.0;
+        let y = 78.0 - yn.clamp(0.0, 1.0) * h_scale;
+        let _ = write!(s, "{x:.1},{y:.1} ");
+    }
+    s
+}
+
+#[inline(never)]
 fn build_frf_svg(hm: &HarmonicResult) -> String {
     if hm.sweep.len() < 2 {
         return String::new();
@@ -2045,12 +1933,12 @@ fn build_frf_svg(hm: &HarmonicResult) -> String {
     let f_min = hm.sweep.first().map(|p| p.freq_hz).unwrap_or(0.0);
     let f_max = hm.sweep.last().map(|p| p.freq_hz).unwrap_or(1.0).max(f_min + 1e-6);
     let a_max = hm.peak_amplitude_m.max(1e-12);
-    let mut pts = String::new();
-    for p in &hm.sweep {
-        let x = 8.0 + ((p.freq_hz - f_min) / (f_max - f_min)) * 244.0;
-        let y = 78.0 - (p.max_amplitude_m / a_max).clamp(0.0, 1.0) * 66.0;
-        let _ = write!(pts, "{x:.1},{y:.1} ");
-    }
+    let norm: Vec<(f64, f64)> = hm
+        .sweep
+        .iter()
+        .map(|p| ((p.freq_hz - f_min) / (f_max - f_min), p.max_amplitude_m / a_max))
+        .collect();
+    let pts = svg_polyline_norm(&norm, 66.0);
     wrap_svg_card(
         &format!("FRF Sweep ({f_min:.0}..{f_max:.0} Hz)"),
         88,
@@ -2146,18 +2034,19 @@ fn build_psd_log_log_svg(rv: &RandomVibResult) -> String {
     )
 }
 
+#[inline(never)]
 fn build_time_history_svg(td: &TransientDynamicResult) -> String {
     if td.time_history.len() < 2 {
         return String::new();
     }
     let t_max = td.duration_s.max(1e-9);
     let d_max = td.peak_displacement_m.max(1e-12);
-    let mut pts = String::new();
-    for s in &td.time_history {
-        let x = 8.0 + (s.time_s / t_max) * 244.0;
-        let y = 78.0 - (s.max_displacement_m / d_max).clamp(0.0, 1.0) * 66.0;
-        let _ = write!(pts, "{x:.1},{y:.1} ");
-    }
+    let norm: Vec<(f64, f64)> = td
+        .time_history
+        .iter()
+        .map(|s| (s.time_s / t_max, s.max_displacement_m / d_max))
+        .collect();
+    let pts = svg_polyline_norm(&norm, 66.0);
     wrap_svg_card(
         &format!("Time History (0..{:.1} ms)", t_max * 1e3),
         88,
@@ -2170,6 +2059,7 @@ fn build_time_history_svg(td: &TransientDynamicResult) -> String {
     )
 }
 
+#[inline(never)]
 fn build_creep_svg(cr: &CreepResult) -> String {
     if cr.time_history.len() < 2 {
         return String::new();
@@ -2180,15 +2070,18 @@ fn build_creep_svg(cr: &CreepResult) -> String {
         .initial_max_von_mises_pa
         .max(cr.final_max_von_mises_pa)
         .max(1.0);
-    let mut pts_ec = String::new();
-    let mut pts_vm = String::new();
-    for s in &cr.time_history {
-        let x = 8.0 + (s.time_hours / t_max) * 244.0;
-        let y_ec = 78.0 - (s.max_eq_creep_strain / ec_max).clamp(0.0, 1.0) * 62.0;
-        let y_vm = 78.0 - (s.max_von_mises_pa / vm_max).clamp(0.0, 1.0) * 62.0;
-        let _ = write!(pts_ec, "{x:.1},{y_ec:.1} ");
-        let _ = write!(pts_vm, "{x:.1},{y_vm:.1} ");
-    }
+    let norm_ec: Vec<(f64, f64)> = cr
+        .time_history
+        .iter()
+        .map(|s| (s.time_hours / t_max, s.max_eq_creep_strain / ec_max))
+        .collect();
+    let norm_vm: Vec<(f64, f64)> = cr
+        .time_history
+        .iter()
+        .map(|s| (s.time_hours / t_max, s.max_von_mises_pa / vm_max))
+        .collect();
+    let pts_ec = svg_polyline_norm(&norm_ec, 62.0);
+    let pts_vm = svg_polyline_norm(&norm_vm, 62.0);
     wrap_svg_card(
         &format!("Creep Strain &amp; Stress Relaxation (0..{t_max:.0} h)"),
         88,
@@ -2216,12 +2109,13 @@ fn build_param_opt_svg(po: &ParamOptResult) -> String {
         .fold(po.initial_mass_kg, f64::max)
         .max(1e-9);
     let n = (po.history.len() - 1).max(1) as f64;
-    let mut pts = String::new();
-    for (i, s) in po.history.iter().enumerate() {
-        let x = 8.0 + (i as f64 / n) * 244.0;
-        let y = 78.0 - (s.mass_kg / m_max).clamp(0.0, 1.0) * 60.0;
-        let _ = write!(pts, "{x:.1},{y:.1} ");
-    }
+    let norm: Vec<(f64, f64)> = po
+        .history
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (i as f64 / n, s.mass_kg / m_max))
+        .collect();
+    let pts = svg_polyline_norm(&norm, 60.0);
     wrap_svg_card(
         &format!("Parametric Optimization ({} evals)", po.total_evals),
         88,
@@ -2293,20 +2187,16 @@ pub fn thermal_result_to_json(
     th: &ThermalResult,
     coupled: Option<&StaticResult>,
 ) -> JsonValue {
-    let mut m = BTreeMap::new();
-    j_str(&mut m, "schema", "voigt.report.v1");
-    j_val(&mut m, "analysis", JsonValue::String(
-            if coupled.is_some() {
-                "thermo_elastic"
-            } else {
-                "steady_thermal"
-            }
-            .into(),
-        ));
-    j_val(&mut m, "model", JsonValue::String(model_name.into()));
-    j_str(&mut m, "material", &mat.id);
-    j_num(&mut m, "nodes", mesh.num_nodes() as f64);
-    j_num(&mut m, "elements", mesh.num_elements() as f64);
+    let mut m = report_header(
+        if coupled.is_some() {
+            "thermo_elastic"
+        } else {
+            "steady_thermal"
+        },
+        model_name,
+        Some(mat),
+        Some(mesh),
+    );
     j_r4(&mut m, "min_temp_c", th.min_temp_c);
     j_r4(&mut m, "max_temp_c", th.max_temp_c);
     j_r4(&mut m, "avg_temp_c", th.avg_temp_c);
@@ -2360,12 +2250,7 @@ pub fn acoustic_result_to_json(
     mesh: &VolumeMesh,
     ac: &AcousticResult,
 ) -> JsonValue {
-    let mut m = BTreeMap::new();
-    j_str(&mut m, "schema", "voigt.report.v1");
-    j_str(&mut m, "analysis", "acoustic_helmholtz");
-    j_str(&mut m, "model", model_name);
-    j_num(&mut m, "nodes", mesh.num_nodes() as f64);
-    j_num(&mut m, "elements", mesh.num_elements() as f64);
+    let mut m = report_header("acoustic_helmholtz", model_name, None, Some(mesh));
     j_val(&mut m, "acoustic", acoustic_summary_json(ac));
     j_r4(&mut m, "assembly_time_ms", ac.assembly_time_ms);
     j_r4(&mut m, "solve_time_ms", ac.solve_time_ms);
@@ -2382,44 +2267,21 @@ pub fn port_stiffness_summary_json(ps: &PortStiffnessResult) -> JsonValue {
                 .collect(),
         )
     };
-    let arr3 = |v: [f64; 3]| -> JsonValue {
-        JsonValue::Array(v.iter().map(|&x| JsonValue::Number(round4(x))).collect())
-    };
     let mut m = BTreeMap::new();
     j_str(&mut m, "port", &ps.port_name);
-    j_val(
-        &mut m,
-        "port_centroid_mm",
-        arr3([
-            ps.port_centroid_m.x * 1e3,
-            ps.port_centroid_m.y * 1e3,
-            ps.port_centroid_m.z * 1e3,
-        ]),
-    );
+    j_vec3_r4(&mut m, "port_centroid_mm", ps.port_centroid_m, 1e3);
     j_r6(&mut m, "port_area_m2", ps.port_area_m2);
     j_num(&mut m, "port_nodes", ps.port_node_count as f64);
     j_val(&mut m, "compliance_6x6", mat6(&ps.compliance_6x6));
     j_val(&mut m, "stiffness_6x6", mat6(&ps.stiffness_6x6));
-    j_val(
-        &mut m,
-        "direct_stiffness_n_per_mm",
-        arr3(ps.direct_stiffness_n_per_mm),
-    );
-    j_val(
-        &mut m,
-        "rotational_stiffness_nm_per_deg",
-        arr3(ps.rotational_stiffness_nm_per_deg),
-    );
+    j_slice_r4(&mut m, "direct_stiffness_n_per_mm", &ps.direct_stiffness_n_per_mm);
+    j_slice_r4(&mut m, "rotational_stiffness_nm_per_deg", &ps.rotational_stiffness_nm_per_deg);
     j_r4(
         &mut m,
         "min_trans_stiffness_n_per_mm",
         ps.min_trans_stiffness_n_per_mm,
     );
-    j_val(
-        &mut m,
-        "min_trans_stiffness_dir",
-        arr3(ps.min_trans_stiffness_dir),
-    );
+    j_slice_r4(&mut m, "min_trans_stiffness_dir", &ps.min_trans_stiffness_dir);
     j_num(&mut m, "reciprocity_error", ps.reciprocity_rel_err);
     j_num(&mut m, "inversion_residual", ps.inversion_residual);
     JsonValue::Object(m)
@@ -2432,13 +2294,7 @@ pub fn port_stiffness_result_to_json(
     mat: &Material,
     ps: &PortStiffnessResult,
 ) -> JsonValue {
-    let mut m = BTreeMap::new();
-    j_str(&mut m, "schema", "voigt.report.v1");
-    j_str(&mut m, "analysis", "port_stiffness_6dof");
-    j_str(&mut m, "model", model_name);
-    j_str(&mut m, "material", &mat.id);
-    j_num(&mut m, "nodes", mesh.num_nodes() as f64);
-    j_num(&mut m, "elements", mesh.num_elements() as f64);
+    let mut m = report_header("port_stiffness_6dof", model_name, Some(mat), Some(mesh));
     j_r6(&mut m, "total_mass_kg", ps.total_mass_kg);
     j_val(&mut m, "port_stiffness", port_stiffness_summary_json(ps));
     j_str(&mut m, "solver", &ps.solver_name);
@@ -2472,12 +2328,7 @@ pub fn darcy_result_to_json(
     mesh: &VolumeMesh,
     dr: &DarcyResult,
 ) -> JsonValue {
-    let mut m = BTreeMap::new();
-    j_str(&mut m, "schema", "voigt.report.v1");
-    j_str(&mut m, "analysis", "darcy_seepage");
-    j_str(&mut m, "model", model_name);
-    j_num(&mut m, "nodes", mesh.num_nodes() as f64);
-    j_num(&mut m, "elements", mesh.num_elements() as f64);
+    let mut m = report_header("darcy_seepage", model_name, None, Some(mesh));
     j_val(&mut m, "darcy_seepage", darcy_summary_json(dr));
     j_r4(&mut m, "solve_time_ms", dr.solve_time_ms);
     JsonValue::Object(m)
@@ -2489,13 +2340,7 @@ pub fn modal_result_to_json(
     mat: &Material,
     modal: &ModalResult,
 ) -> JsonValue {
-    let mut m = BTreeMap::new();
-    j_str(&mut m, "schema", "voigt.report.v1");
-    j_str(&mut m, "analysis", "modal");
-    j_val(&mut m, "model", JsonValue::String(model_name.into()));
-    j_str(&mut m, "material", &mat.id);
-    j_num(&mut m, "nodes", mesh.num_nodes() as f64);
-    j_num(&mut m, "elements", mesh.num_elements() as f64);
+    let mut m = report_header("modal", model_name, Some(mat), Some(mesh));
     j_r6(&mut m, "total_mass_kg", modal.total_mass_kg);
     j_val(&mut m, "cumulative_effective_mass_xyz_kg", JsonValue::Array(
             modal
@@ -2545,11 +2390,7 @@ pub fn topopt_result_to_json(
     mat: &Material,
     res: &TopOptResult,
 ) -> JsonValue {
-    let mut m = BTreeMap::new();
-    j_str(&mut m, "schema", "voigt.report.v1");
-    j_str(&mut m, "analysis", "simp_topology_optimization");
-    j_val(&mut m, "model", JsonValue::String(model_name.into()));
-    j_str(&mut m, "material", &mat.id);
+    let mut m = report_header("simp_topology_optimization", model_name, Some(mat), None);
     j_r4(&mut m, "mass_reduction_pct", res.mass_reduction_pct);
     j_r6(&mut m, "baseline_mass_kg", res.baseline_static.total_mass_kg);
     j_r6(&mut m, "optimized_mass_kg", res.optimized_static.total_mass_kg);
@@ -2625,13 +2466,12 @@ pub fn param_optimize_result_to_json(
     mat: &Material,
     po: &ParamOptResult,
 ) -> JsonValue {
-    let mut m = BTreeMap::new();
-    j_str(&mut m, "schema", "voigt.report.v1");
-    j_str(&mut m, "analysis", "parametric_size_optimization");
-    j_str(&mut m, "model", model_name);
-    j_str(&mut m, "material", &mat.id);
-    j_num(&mut m, "nodes", po.optimized_mesh.num_nodes() as f64);
-    j_num(&mut m, "elements", po.optimized_mesh.num_elements() as f64);
+    let mut m = report_header(
+        "parametric_size_optimization",
+        model_name,
+        Some(mat),
+        Some(&po.optimized_mesh),
+    );
     j_val(&mut m, "param_optimize", param_optimize_summary_json(po));
     JsonValue::Object(m)
 }
@@ -2639,59 +2479,28 @@ pub fn param_optimize_result_to_json(
 /// Unified VTU exporter for any `ExecutedSimulation` (shared by CLI and MCP).
 #[inline(never)]
 pub fn write_vtu_for_executed(path: &Path, exec: &ExecutedSimulation) -> Result<()> {
-    match &exec.outcome {
-        SimulationOutcome::Static(r) => write_vtu(path, &exec.mesh, &vtu_fields_from_static(r)),
-        SimulationOutcome::LoadcaseEnvelope(env) => {
-            write_vtu(path, &exec.mesh, &vtu_fields_from_envelope(env))
-        }
-        SimulationOutcome::NonlinearStatic(nl) => {
-            write_vtu(path, &exec.mesh, &vtu_fields_from_static(&nl.static_result))
-        }
-        SimulationOutcome::Plastic(pl) => write_vtu(path, &exec.mesh, &vtu_fields_from_plastic(pl)),
-        SimulationOutcome::Creep(cr) => write_vtu(path, &exec.mesh, &vtu_fields_from_creep(cr)),
-        SimulationOutcome::Thermal(th) => {
-            write_vtu(path, &exec.mesh, &vtu_fields_from_thermal(th, None))
-        }
-        SimulationOutcome::ThermoElastic(th, st) => {
-            write_vtu(path, &exec.mesh, &vtu_fields_from_thermal(th, Some(st)))
-        }
-        SimulationOutcome::ElectroThermal(et) => {
-            write_vtu(path, &exec.mesh, &vtu_fields_from_electro_thermal(et))
-        }
-        SimulationOutcome::Modal(md) => write_vtu(path, &exec.mesh, &vtu_fields_from_modal(md)),
-        SimulationOutcome::PrestressedModal(pm) => {
-            write_vtu(path, &exec.mesh, &vtu_fields_from_modal(&pm.prestressed_modal))
-        }
-        SimulationOutcome::Acoustic(ac) => {
-            write_vtu(path, &exec.mesh, &vtu_fields_from_acoustic(ac))
-        }
-        SimulationOutcome::PortStiffness(ps) => {
-            write_vtu(path, &exec.mesh, &vtu_fields_from_port_stiffness(ps))
-        }
-        SimulationOutcome::Darcy(dr) => write_vtu(path, &exec.mesh, &vtu_fields_from_darcy(dr)),
-        SimulationOutcome::Harmonic(hm) => {
-            write_vtu(path, &exec.mesh, &vtu_fields_from_harmonic(hm))
-        }
-        SimulationOutcome::TransientDynamic(td) => {
-            write_vtu(path, &exec.mesh, &vtu_fields_from_dynamic(td))
-        }
-        SimulationOutcome::RandomVibration(rv) => {
-            write_vtu(path, &exec.mesh, &vtu_fields_from_random_vib(rv))
-        }
-        SimulationOutcome::ResponseSpectrum(rs) => {
-            write_vtu(path, &exec.mesh, &vtu_fields_from_spectrum(rs))
-        }
-        SimulationOutcome::TopOpt(tp) => write_vtu(
-            path,
-            &tp.optimized_mesh,
-            &vtu_fields_from_static(&tp.optimized_static),
-        ),
-        SimulationOutcome::ParamOptimize(po) => write_vtu(
-            path,
-            &po.optimized_mesh,
-            &vtu_fields_from_static(&po.optimized_static),
-        ),
-    }
+    let (mesh, fields) = match &exec.outcome {
+        SimulationOutcome::Static(r) => (&exec.mesh, vtu_fields_from_static(r)),
+        SimulationOutcome::LoadcaseEnvelope(env) => (&exec.mesh, vtu_fields_from_envelope(env)),
+        SimulationOutcome::NonlinearStatic(nl) => (&exec.mesh, vtu_fields_from_static(&nl.static_result)),
+        SimulationOutcome::Plastic(pl) => (&exec.mesh, vtu_fields_from_plastic(pl)),
+        SimulationOutcome::Creep(cr) => (&exec.mesh, vtu_fields_from_creep(cr)),
+        SimulationOutcome::Thermal(th) => (&exec.mesh, vtu_fields_from_thermal(th, None)),
+        SimulationOutcome::ThermoElastic(th, st) => (&exec.mesh, vtu_fields_from_thermal(th, Some(st))),
+        SimulationOutcome::ElectroThermal(et) => (&exec.mesh, vtu_fields_from_electro_thermal(et)),
+        SimulationOutcome::Modal(md) => (&exec.mesh, vtu_fields_from_modal(md)),
+        SimulationOutcome::PrestressedModal(pm) => (&exec.mesh, vtu_fields_from_modal(&pm.prestressed_modal)),
+        SimulationOutcome::Acoustic(ac) => (&exec.mesh, vtu_fields_from_acoustic(ac)),
+        SimulationOutcome::PortStiffness(ps) => (&exec.mesh, vtu_fields_from_port_stiffness(ps)),
+        SimulationOutcome::Darcy(dr) => (&exec.mesh, vtu_fields_from_darcy(dr)),
+        SimulationOutcome::Harmonic(hm) => (&exec.mesh, vtu_fields_from_harmonic(hm)),
+        SimulationOutcome::TransientDynamic(td) => (&exec.mesh, vtu_fields_from_dynamic(td)),
+        SimulationOutcome::RandomVibration(rv) => (&exec.mesh, vtu_fields_from_random_vib(rv)),
+        SimulationOutcome::ResponseSpectrum(rs) => (&exec.mesh, vtu_fields_from_spectrum(rs)),
+        SimulationOutcome::TopOpt(tp) => (&tp.optimized_mesh, vtu_fields_from_static(&tp.optimized_static)),
+        SimulationOutcome::ParamOptimize(po) => (&po.optimized_mesh, vtu_fields_from_static(&po.optimized_static)),
+    };
+    write_vtu(path, mesh, &fields)
 }
 
 /// Unified JSON report serializer for any `ExecutedSimulation` with all attachments
@@ -2761,18 +2570,8 @@ pub fn executed_simulation_to_json(exec: &ExecutedSimulation) -> JsonValue {
     attach_hertz_json(&mut report, exec.hertz_contact.as_ref());
     if let Some(f_spec) = exec.spec.fatigue {
         let peak_vm = match &exec.outcome {
-            SimulationOutcome::Static(r) => Some(r.max_von_mises),
             SimulationOutcome::LoadcaseEnvelope(env) => Some(env.envelope_max_von_mises),
-            SimulationOutcome::NonlinearStatic(nl) => Some(nl.static_result.max_von_mises),
-            SimulationOutcome::Plastic(pl) => Some(pl.static_result.max_von_mises),
-            SimulationOutcome::Creep(cr) => Some(cr.static_result.max_von_mises),
-            SimulationOutcome::ThermoElastic(_, st) => Some(st.max_von_mises),
-            SimulationOutcome::ElectroThermal(et) => {
-                et.static_result.as_ref().map(|st| st.max_von_mises)
-            }
-            SimulationOutcome::TopOpt(tp) => Some(tp.optimized_static.max_von_mises),
-            SimulationOutcome::ParamOptimize(po) => Some(po.optimized_static.max_von_mises),
-            _ => None,
+            _ => crate::dsl::primary_static_result(&exec.outcome).map(|r| r.max_von_mises),
         };
         if let Some(vm) = peak_vm {
             let fres = evaluate_fatigue(&exec.material, vm, f_spec);

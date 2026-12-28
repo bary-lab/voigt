@@ -235,7 +235,15 @@ impl StressTensor {
         let [sxx, syy, szz, txy, tyz, tzx] = self.voigt;
         let a = [[sxx, txy, tzx], [txy, syy, tyz], [tzx, tyz, szz]];
         let (mut evals, _) = symmetric_eigen_3x3(a);
-        evals.sort_by(|x, y| y.total_cmp(x));
+        if evals[0] < evals[1] {
+            evals.swap(0, 1);
+        }
+        if evals[1] < evals[2] {
+            evals.swap(1, 2);
+        }
+        if evals[0] < evals[1] {
+            evals.swap(0, 1);
+        }
         evals
     }
 
@@ -474,7 +482,7 @@ pub fn dense_symmetric_eigen(n: usize, mut a: Vec<f64>) -> (Vec<f64>, Vec<f64>) 
     }
 
     let mut idx: Vec<usize> = (0..n).collect();
-    idx.sort_by(|&i, &j| a[i * n + i].total_cmp(&a[j * n + j]));
+    compact_sort_by(&mut idx, |&i, &j| a[i * n + i].total_cmp(&a[j * n + j]));
     let evals: Vec<f64> = idx.iter().map(|&i| a[i * n + i]).collect();
     let mut evecs = vec![0.0; n * n];
     for (col_new, &col_old) in idx.iter().enumerate() {
@@ -483,6 +491,121 @@ pub fn dense_symmetric_eigen(n: usize, mut a: Vec<f64>) -> (Vec<f64>, Vec<f64>) 
         }
     }
     (evals, evecs)
+}
+
+/// Trait adapter enabling single-instantiation O(N log N) in-place heapsort across all slice types
+/// without pulling in Rust's multi-kilobyte `core::slice::sort` driftsort/ipnsort monomorphizations.
+#[allow(clippy::len_without_is_empty)]
+pub trait CompactSortable {
+    fn len(&self) -> usize;
+    fn is_less(&mut self, i: usize, j: usize) -> bool;
+    fn swap(&mut self, i: usize, j: usize);
+}
+
+#[inline(never)]
+pub fn compact_heapsort_dyn(s: &mut dyn CompactSortable) {
+    let n = s.len();
+    if n < 2 {
+        return;
+    }
+    let sift = |s: &mut dyn CompactSortable, mut root: usize, end: usize| loop {
+        let left = 2 * root + 1;
+        if left >= end {
+            break;
+        }
+        let mut max_c = left;
+        let right = left + 1;
+        if right < end && s.is_less(left, right) {
+            max_c = right;
+        }
+        if s.is_less(root, max_c) {
+            s.swap(root, max_c);
+            root = max_c;
+        } else {
+            break;
+        }
+    };
+    let mut start = n / 2;
+    while start > 0 {
+        start -= 1;
+        sift(s, start, n);
+    }
+    let mut end = n;
+    while end > 1 {
+        end -= 1;
+        s.swap(0, end);
+        sift(s, 0, end);
+    }
+}
+
+/// Zero-allocation, O(N log N) worst-case, compact-code-size in-place sort by comparator.
+pub fn compact_sort_by<T, F>(slice: &mut [T], cmp: F)
+where
+    F: FnMut(&T, &T) -> std::cmp::Ordering,
+{
+    struct Adapter<'a, T, F> {
+        slice: &'a mut [T],
+        cmp: F,
+    }
+    impl<T, F: FnMut(&T, &T) -> std::cmp::Ordering> CompactSortable for Adapter<'_, T, F> {
+        fn len(&self) -> usize {
+            self.slice.len()
+        }
+        fn is_less(&mut self, i: usize, j: usize) -> bool {
+            (self.cmp)(&self.slice[i], &self.slice[j]) == std::cmp::Ordering::Less
+        }
+        fn swap(&mut self, i: usize, j: usize) {
+            self.slice.swap(i, j);
+        }
+    }
+    let mut a = Adapter { slice, cmp };
+    compact_heapsort_dyn(&mut a);
+}
+
+/// Ascending sort for `usize` slices delegating to single-instantiation `compact_heapsort_dyn`.
+#[inline(never)]
+pub fn compact_sort_usize(slice: &mut [usize]) {
+    compact_sort_by(slice, |a, b| a.cmp(b));
+}
+
+/// Ascending `total_cmp` sort for `f64` slices delegating to single-instantiation `compact_heapsort_dyn`.
+#[inline(never)]
+pub fn compact_sort_f64(slice: &mut [f64]) {
+    compact_sort_by(slice, |a, b| a.total_cmp(b));
+}
+
+/// 3-element ascending sort network (avoids `slice::sort` monomorphization).
+#[inline]
+pub fn sort3_usize(a: &mut [usize; 3]) {
+    if a[0] > a[1] {
+        a.swap(0, 1);
+    }
+    if a[1] > a[2] {
+        a.swap(1, 2);
+    }
+    if a[0] > a[1] {
+        a.swap(0, 1);
+    }
+}
+
+/// 4-element ascending sort network (5 comparisons).
+#[inline]
+pub fn sort4_usize(a: &mut [usize; 4]) {
+    if a[0] > a[1] {
+        a.swap(0, 1);
+    }
+    if a[2] > a[3] {
+        a.swap(2, 3);
+    }
+    if a[0] > a[2] {
+        a.swap(0, 2);
+    }
+    if a[1] > a[3] {
+        a.swap(1, 3);
+    }
+    if a[1] > a[2] {
+        a.swap(1, 2);
+    }
 }
 
 #[cfg(test)]

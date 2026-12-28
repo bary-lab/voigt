@@ -18,6 +18,29 @@ pub enum VoigtError {
     MaterialNotFound(String),
 }
 
+impl VoigtError {
+    #[inline(never)]
+    pub fn inv(m: &str) -> Self {
+        Self::InvalidInput(m.to_string())
+    }
+    #[inline(never)]
+    pub fn parse(m: &str) -> Self {
+        Self::Parse(m.to_string())
+    }
+    #[inline(never)]
+    pub fn mesh(m: &str) -> Self {
+        Self::Mesh(m.to_string())
+    }
+    #[inline(never)]
+    pub fn geom(m: &str) -> Self {
+        Self::Geometry(m.to_string())
+    }
+    #[inline(never)]
+    pub fn sing(m: &str) -> Self {
+        Self::SingularMatrix(m.to_string())
+    }
+}
+
 impl fmt::Display for VoigtError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

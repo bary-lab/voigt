@@ -5,21 +5,22 @@ use crate::dsl::{
 };
 use crate::dynamics::TransientDynamicResult;
 use crate::export::{
-    acoustic_summary_json, creep_summary_json, darcy_summary_json, electro_thermal_summary_json,
-    fracture_result_to_json, hertz_result_to_json, hyperelastic_summary_json,
-    laminate_audit_to_json, param_optimize_summary_json, port_stiffness_summary_json,
+    acoustic_summary_json, adaptive_history_json, creep_summary_json, darcy_summary_json,
+    electro_thermal_summary_json, fatigue_summary_json, fracture_result_to_json,
+    hertz_result_to_json, hyperelastic_summary_json, laminate_audit_to_json,
+    param_optimize_summary_json, port_stiffness_summary_json, psd_fatigue_summary_json,
     response_spectrum_summary_json,
 };
 use crate::geometry::NamedHole;
 use crate::harmonic::{FatigueResult, FractureResult, HarmonicResult, HertzResult, evaluate_fatigue};
-use crate::json::{JsonValue, j_bool, j_num, j_r2, j_r4, j_str, j_val};
+use crate::json::{JsonValue, j_bool, j_num, j_opt_r2, j_opt_r4, j_r2, j_r4, j_str, j_val};
 use crate::material::{LaminateAudit, Material, builtin_materials};
-use crate::math::Vec3;
+use crate::math::{Vec3, compact_sort_by, compact_sort_f64};
 use crate::mesh::VolumeMesh;
 use crate::modal::{AcousticResult, ModalResult, PrestressedModalResult};
 use crate::nonlinear::NonlinearStaticResult;
 use crate::plastic::{CreepResult, PlasticResult};
-use crate::random_vib::{RandomVibResult, ResponseSpectrumResult};
+use crate::random_vib::{PsdFatigueResult, RandomVibResult, ResponseSpectrumResult};
 use crate::structural::{
     AnchorReaction, LoadcaseEnvelopeResult, PortStiffnessResult, StaticResult,
     StressLinearizationResult,
@@ -160,6 +161,7 @@ pub struct EngineeringAudit {
     pub port_stiffness: Option<Box<PortStiffnessResult>>,
     pub darcy_seepage: Option<Box<DarcyResult>>,
     pub param_optimize: Option<Box<ParamOptResult>>,
+    pub psd_fatigue: Option<Box<PsdFatigueResult>>,
     pub modal_mass_ratios_xyz: Option<[f64; 3]>,
     pub response_spectrum: Option<Box<ResponseSpectrumResult>>,
     pub hotspots: Vec<HotspotInfo>,
@@ -210,6 +212,7 @@ impl EngineeringAudit {
             port_stiffness: None,
             darcy_seepage: None,
             param_optimize: None,
+            psd_fatigue: None,
             modal_mass_ratios_xyz: None,
             response_spectrum: None,
             hotspots: Vec::new(),
@@ -223,87 +226,31 @@ impl EngineeringAudit {
         j_str(&mut m, "schema", "voigt.audit.v1");
         j_str(&mut m, "model", &self.model_name);
         j_str(&mut m, "analysis", &self.analysis);
-        j_val(&mut m, "verdict", JsonValue::String(self.verdict.as_str().into()));
+        j_str(&mut m, "verdict", self.verdict.as_str());
         j_num(&mut m, "score", self.score_0_100 as f64);
         j_num(&mut m, "target_safety_factor", self.target_safety_factor);
-        if let Some(v) = self.min_safety_factor {
-            j_r4(&mut m, "min_safety_factor", v);
-        }
-        if let Some(v) = self.yield_ratio {
-            j_r4(&mut m, "yield_ratio", v);
-        }
-        if let Some(v) = self.max_von_mises_mpa {
-            j_r4(&mut m, "max_von_mises_mpa", v);
-        }
-        if let Some(v) = self.max_displacement_mm {
-            j_r4(&mut m, "max_displacement_mm", v);
-        }
-        if let Some(v) = self.stress_concentration_est {
-            j_r4(&mut m, "stress_concentration_kt_est", v);
-        }
-        if let Some(v) = self.zz_error_pct {
-            j_r4(&mut m, "zz_error_pct", v);
-        }
-        if let Some(v) = self.max_tsai_wu_index {
-            j_r4(&mut m, "max_tsai_wu_index", v);
-        }
-        if let Some(v) = self.max_eq_plastic_strain {
-            j_r4(&mut m, "max_eq_plastic_strain", v);
-        }
-        if let Some(v) = self.plastic_zone_pct {
-            j_r2(&mut m, "plastic_zone_pct", v);
-        }
-        if let Some(v) = self.max_green_strain {
-            j_r4(&mut m, "max_green_strain", v);
-        }
-        if let Some(v) = self.harmonic_peak_freq_hz {
-            j_r2(&mut m, "harmonic_peak_freq_hz", v);
-        }
-        if let Some(v) = self.harmonic_peak_q {
-            j_r2(&mut m, "harmonic_peak_amplification_q", v);
-        }
-        if let Some(v) = self.dynamic_amplification_factor {
-            j_r4(&mut m, "daf", v);
-        }
+        j_opt_r4(&mut m, "min_safety_factor", self.min_safety_factor);
+        j_opt_r4(&mut m, "yield_ratio", self.yield_ratio);
+        j_opt_r4(&mut m, "max_von_mises_mpa", self.max_von_mises_mpa);
+        j_opt_r4(&mut m, "max_displacement_mm", self.max_displacement_mm);
+        j_opt_r4(&mut m, "stress_concentration_kt_est", self.stress_concentration_est);
+        j_opt_r4(&mut m, "zz_error_pct", self.zz_error_pct);
+        j_opt_r4(&mut m, "max_tsai_wu_index", self.max_tsai_wu_index);
+        j_opt_r4(&mut m, "max_eq_plastic_strain", self.max_eq_plastic_strain);
+        j_opt_r2(&mut m, "plastic_zone_pct", self.plastic_zone_pct);
+        j_opt_r4(&mut m, "max_green_strain", self.max_green_strain);
+        j_opt_r2(&mut m, "harmonic_peak_freq_hz", self.harmonic_peak_freq_hz);
+        j_opt_r2(&mut m, "harmonic_peak_amplification_q", self.harmonic_peak_q);
+        j_opt_r4(&mut m, "daf", self.dynamic_amplification_factor);
         if let Some(ref f) = self.fatigue {
-            let mut fm = BTreeMap::new();
-            j_num(&mut fm, "target_cycles", f.target_cycles);
-            j_r4(&mut fm, "stress_ratio_r", f.stress_ratio_r);
-            j_r2(&mut fm, "endurance_limit_mpa", f.endurance_limit_mpa);
-            j_r2(&mut fm, "alternating_stress_mpa", f.alternating_stress_mpa);
-            j_r2(&mut fm, "mean_stress_mpa", f.mean_stress_mpa);
-            j_r4(&mut fm, "goodman_fos", f.goodman_fos);
-            j_r4(&mut fm, "soderberg_fos", f.soderberg_fos);
-            j_num(&mut fm, "predicted_cycles", f.predicted_cycles.round());
-            j_bool(&mut fm, "infinite_life", f.infinite_life);
-            j_val(&mut m, "fatigue", JsonValue::Object(fm));
+            j_val(&mut m, "fatigue", fatigue_summary_json(f));
         }
         if !self.adaptive_history.is_empty() {
-            let arr: Vec<JsonValue> = self
-                .adaptive_history
-                .iter()
-                .map(|s| {
-                    let mut sm = BTreeMap::new();
-                    j_num(&mut sm, "iteration", s.iteration as f64);
-                    j_r2(&mut sm, "cell_size_mm", s.cell_size_mm);
-                    j_num(&mut sm, "elements", s.elements as f64);
-                    j_num(&mut sm, "dofs", s.dofs as f64);
-                    j_r2(&mut sm, "max_von_mises_mpa", s.max_von_mises_mpa);
-                    j_r2(&mut sm, "zz_error_pct", s.zz_error_pct);
-                    JsonValue::Object(sm)
-                })
-                .collect();
-            j_val(&mut m, "adaptive_history", JsonValue::Array(arr));
+            j_val(&mut m, "adaptive_history", adaptive_history_json(&self.adaptive_history));
         }
-        if let Some(v) = self.max_temp_c {
-            j_r4(&mut m, "max_temp_c", v);
-        }
-        if let Some(v) = self.thermal_margin_c {
-            j_r4(&mut m, "thermal_margin_c", v);
-        }
-        if let Some(v) = self.first_natural_freq_hz {
-            j_r4(&mut m, "first_natural_freq_hz", v);
-        }
+        j_opt_r4(&mut m, "max_temp_c", self.max_temp_c);
+        j_opt_r4(&mut m, "thermal_margin_c", self.thermal_margin_c);
+        j_opt_r4(&mut m, "first_natural_freq_hz", self.first_natural_freq_hz);
         if !self.reactions.is_empty() {
             let rx_arr: Vec<JsonValue> = self
                 .reactions
@@ -319,12 +266,8 @@ impl EngineeringAudit {
                 .collect();
             j_val(&mut m, "reactions", JsonValue::Array(rx_arr));
         }
-        if let Some(v) = self.equilibrium_force_residual_n {
-            j_r4(&mut m, "equilibrium_force_residual_n", v);
-        }
-        if let Some(v) = self.equilibrium_moment_residual_nm {
-            j_r4(&mut m, "equilibrium_moment_residual_nm", v);
-        }
+        j_opt_r4(&mut m, "equilibrium_force_residual_n", self.equilibrium_force_residual_n);
+        j_opt_r4(&mut m, "equilibrium_moment_residual_nm", self.equilibrium_moment_residual_nm);
         if let Some(ref gov) = self.governing_loadcase {
             j_str(&mut m, "governing_loadcase", gov);
         }
@@ -396,6 +339,9 @@ impl EngineeringAudit {
         }
         if let Some(ref po) = self.param_optimize {
             j_val(&mut m, "param_optimize", param_optimize_summary_json(po));
+        }
+        if let Some(ref pf) = self.psd_fatigue {
+            j_val(&mut m, "psd_fatigue", psd_fatigue_summary_json(pf));
         }
         if let Some(mr) = self.modal_mass_ratios_xyz {
             j_val(&mut m, "cumulative_modal_mass_ratios_xyz", JsonValue::Array(mr.iter().map(|&v| JsonValue::Number(r4(v))).collect()));
@@ -856,7 +802,7 @@ pub fn audit_static(
 
     // Estimate local stress concentration Kt = max_vm / 85th_percentile_vm
     let mut sorted_vm = res.nodal_von_mises.clone();
-    sorted_vm.sort_by(|a, b| a.total_cmp(b));
+    compact_sort_f64(&mut sorted_vm);
     let p85 = sorted_vm[(sorted_vm.len() * 85 / 100).min(sorted_vm.len().saturating_sub(1))]
         .max(1e-3);
     let kt_est = (res.max_von_mises / p85).clamp(1.0, 20.0);
@@ -974,7 +920,7 @@ pub fn audit_static(
             });
         }
     }
-    alts.sort_by(|a, b| {
+    compact_sort_by(&mut alts, |a, b| {
         // Prefer lighter + stronger + cost-effective upgrades
         let score_a = a.cost_ratio + (a.mass_delta_pct / 100.0).max(-0.5);
         let score_b = b.cost_ratio + (b.mass_delta_pct / 100.0).max(-0.5);
@@ -1546,7 +1492,8 @@ pub fn audit_random_vibration(
     target_fos: f64,
 ) -> EngineeringAudit {
     let fos = rv.steinberg.fos_3sigma;
-    let dmg = rv.steinberg.total_damage;
+    let pf = &rv.psd_fatigue;
+    let dmg = rv.steinberg.total_damage.max(pf.dirlik_damage);
     let verdict = if fos >= target_fos && dmg < 0.7 {
         AuditVerdict::Pass
     } else if fos >= 1.0 && dmg < 1.0 {
@@ -1562,6 +1509,27 @@ pub fn audit_random_vibration(
         30
     };
     let mut recs = Vec::new();
+    if pf.dirlik_damage >= 1.0 || pf.steinberg_damage >= 1.0 {
+        push_rec(
+            &mut recs,
+            "PSD_FATIGUE_RISK",
+            "CRITICAL",
+            format!(
+                "Spectral fatigue life insufficient over {:.2}h test: Dirlik={:.2}h (D={:.3}), Steinberg={:.2}h (D={:.3}), Rayleigh={:.2}h (gamma={:.3})",
+                pf.duration_h,
+                pf.dirlik_life_h,
+                pf.dirlik_damage,
+                pf.steinberg_life_h,
+                pf.steinberg_damage,
+                pf.rayleigh_life_h,
+                pf.irregularity_gamma
+            ),
+            format!(
+                "RMS Von Mises {:.1} MPa at f0={:.1} Hz exceeds MIL-STD-810H spectral endurance. Add viscoelastic damping, stiffen primary mode above PSD plateau, or upgrade alloy.",
+                pf.sigma_rms_mpa, pf.zero_crossing_hz
+            ),
+        );
+    }
     if dmg >= 1.0 || fos < target_fos {
         push_rec(&mut recs, "RANDOM_VIBRATION", if dmg >= 1.0 || fos < 1.0 {
                 "CRITICAL"
@@ -1604,6 +1572,7 @@ pub fn audit_random_vibration(
         ],
     }];
     a.recommendations = recs;
+    a.psd_fatigue = Some(Box::new(rv.psd_fatigue.clone()));
     a
 }
 
@@ -1921,7 +1890,7 @@ fn extract_top_hotspots(
     max_count: usize,
 ) -> Vec<HotspotInfo> {
     let mut order: Vec<usize> = (0..values.len()).collect();
-    order.sort_by(|&a, &b| values[b].total_cmp(&values[a]));
+    compact_sort_by(&mut order, |&a, &b| values[b].total_cmp(&values[a]));
 
     let mut chosen: Vec<(usize, Vec3)> = Vec::new();
     for ni in order {

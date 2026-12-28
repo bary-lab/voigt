@@ -4,6 +4,7 @@ use crate::render::Canvas;
 /// engineering labels at any pixel size without external TTF dependencies!
 ///
 /// Glyph coordinate box: x in [0.0, 6.0], y in [0.0, 10.0] (y=0 top, y=10 baseline).
+#[inline(never)]
 pub fn draw_text(
     canvas: &mut Canvas,
     text: &str,

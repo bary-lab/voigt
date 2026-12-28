@@ -119,7 +119,7 @@ pub fn mesh_parametric_part(part: &ParametricPart, cfg: &MesherConfig) -> Result
 /// Generate a high-quality conformal 3D volumetric mesh from a watertight `TriMesh` (STL/OBJ/bary).
 pub fn mesh_trimesh(tri_mesh: &TriMesh, cfg: &MesherConfig) -> Result<VolumeMesh> {
     if tri_mesh.triangles.is_empty() {
-        return Err(VoigtError::Mesh("Cannot mesh empty surface TriMesh".into()));
+        return Err(VoigtError::mesh("Cannot mesh empty surface TriMesh"));
     }
     let oracle = MeshSurfaceOracle::new(tri_mesh);
     mesh_solid(&oracle, cfg)
@@ -164,16 +164,14 @@ pub fn mesh_trimesh_clipped(
     cfg: &MesherConfig,
 ) -> Result<VolumeMesh> {
     if tri_mesh.triangles.is_empty() {
-        return Err(VoigtError::Mesh("Cannot mesh empty surface TriMesh".into()));
+        return Err(VoigtError::mesh("Cannot mesh empty surface TriMesh"));
     }
     let inner = MeshSurfaceOracle::new(tri_mesh);
     let bb = inner.bounds;
     let bmin = bb.min.max_comp(clip_min);
     let bmax = bb.max.min_comp(clip_max);
     if bmax.x <= bmin.x + 1e-9 || bmax.y <= bmin.y + 1e-9 || bmax.z <= bmin.z + 1e-9 {
-        return Err(VoigtError::InvalidInput(
-            "Submodel box does not intersect geometry bounding box".into(),
-        ));
+        return Err(VoigtError::inv("Submodel box does not intersect geometry bounding box"));
     }
     let oracle = ClippedMeshOracle {
         inner,
@@ -200,9 +198,7 @@ fn mesh_solid_dyn(oracle: &dyn SolidOracle, cfg: &MesherConfig) -> Result<Volume
     let size = bb.size();
     let max_dim = size.x.max(size.y).max(size.z);
     if max_dim <= 1e-12 || !max_dim.is_finite() {
-        return Err(VoigtError::Mesh(
-            "Solid has degenerate zero-size bounding box".into(),
-        ));
+        return Err(VoigtError::mesh("Solid has degenerate zero-size bounding box"));
     }
 
     let h = if cfg.cell_size > 0.0 {
@@ -211,7 +207,7 @@ fn mesh_solid_dyn(oracle: &dyn SolidOracle, cfg: &MesherConfig) -> Result<Volume
         max_dim / 24.0
     };
     if !h.is_finite() || h <= 0.0 {
-        return Err(VoigtError::InvalidInput("Mesher cell_size must be positive".into()));
+        return Err(VoigtError::inv("Mesher cell_size must be positive"));
     }
 
     // Snap grid resolution cleanly onto exact bounding box so flat outer faces align perfectly!

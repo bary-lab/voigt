@@ -51,6 +51,20 @@ pub fn j_val(m: &mut BTreeMap<String, JsonValue>, k: &str, v: JsonValue) {
     m.insert(k.to_string(), v);
 }
 
+#[inline(never)]
+pub fn j_opt_r2(m: &mut BTreeMap<String, JsonValue>, k: &str, v: Option<f64>) {
+    if let Some(x) = v {
+        j_r2(m, k, x);
+    }
+}
+
+#[inline(never)]
+pub fn j_opt_r4(m: &mut BTreeMap<String, JsonValue>, k: &str, v: Option<f64>) {
+    if let Some(x) = v {
+        j_r4(m, k, x);
+    }
+}
+
 impl JsonValue {
     pub fn obj() -> BTreeMap<String, JsonValue> {
         BTreeMap::new()
@@ -279,12 +293,12 @@ impl<'a> Parser<'a> {
 
     fn parse_value(&mut self, depth: usize) -> Result<JsonValue> {
         if depth > 128 {
-            return Err(VoigtError::Parse("JSON nesting depth exceeded".into()));
+            return Err(VoigtError::parse("JSON nesting depth exceeded"));
         }
         self.skip_ws();
         let b = self
             .peek()
-            .ok_or_else(|| VoigtError::Parse("Unexpected end of JSON".into()))?;
+            .ok_or_else(|| VoigtError::parse("Unexpected end of JSON"))?;
         match b {
             b'n' => self.parse_literal(b"null", JsonValue::Null),
             b't' => self.parse_literal(b"true", JsonValue::Bool(true)),
@@ -329,7 +343,7 @@ impl<'a> Parser<'a> {
                 let esc = *self
                     .bytes
                     .get(self.pos)
-                    .ok_or_else(|| VoigtError::Parse("Unterminated escape".into()))?;
+                    .ok_or_else(|| VoigtError::parse("Unterminated escape"))?;
                 self.pos += 1;
                 match esc {
                     b'"' => out.push('"'),
@@ -342,34 +356,34 @@ impl<'a> Parser<'a> {
                     b't' => out.push('\t'),
                     b'u' => {
                         if self.pos + 4 > self.bytes.len() {
-                            return Err(VoigtError::Parse("Truncated \\u escape".into()));
+                            return Err(VoigtError::parse("Truncated \\u escape"));
                         }
                         let hex = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
-                            .map_err(|_| VoigtError::Parse("Invalid UTF-8 in \\u".into()))?;
+                            .map_err(|_| VoigtError::parse("Invalid UTF-8 in \\u"))?;
                         let code = u32::from_str_radix(hex, 16)
-                            .map_err(|_| VoigtError::Parse("Invalid hex in \\u".into()))?;
+                            .map_err(|_| VoigtError::parse("Invalid hex in \\u"))?;
                         self.pos += 4;
                         if let Some(ch) = char::from_u32(code) {
                             out.push(ch);
                         }
                     }
-                    _ => return Err(VoigtError::Parse("Invalid escape sequence".into())),
+                    _ => return Err(VoigtError::parse("Invalid escape sequence")),
                 }
             } else if b < 0x80 {
                 out.push(b as char);
                 self.pos += 1;
             } else {
                 let s = std::str::from_utf8(&self.bytes[self.pos..])
-                    .map_err(|_| VoigtError::Parse("Invalid UTF-8 in JSON string".into()))?;
+                    .map_err(|_| VoigtError::parse("Invalid UTF-8 in JSON string"))?;
                 let ch = s
                     .chars()
                     .next()
-                    .ok_or_else(|| VoigtError::Parse("Unexpected EOF".into()))?;
+                    .ok_or_else(|| VoigtError::parse("Unexpected EOF"))?;
                 out.push(ch);
                 self.pos += ch.len_utf8();
             }
         }
-        Err(VoigtError::Parse("Unterminated JSON string".into()))
+        Err(VoigtError::parse("Unterminated JSON string"))
     }
 
     fn parse_number(&mut self) -> Result<JsonValue> {
@@ -396,7 +410,7 @@ impl<'a> Parser<'a> {
             }
         }
         let s = std::str::from_utf8(&self.bytes[start..self.pos])
-            .map_err(|_| VoigtError::Parse("Invalid number UTF-8".into()))?;
+            .map_err(|_| VoigtError::parse("Invalid number UTF-8"))?;
         let n: f64 = s
             .parse()
             .map_err(|_| VoigtError::Parse(format!("Invalid JSON number '{s}'")))?;

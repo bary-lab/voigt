@@ -286,15 +286,11 @@ pub fn solve_transient_dynamic(
     let n_nodes = mesh.num_nodes();
     let n_dof = 3 * n_nodes;
     if n_nodes == 0 || mesh.num_elements() == 0 {
-        return Err(VoigtError::Mesh(
-            "Cannot run transient dynamics on empty mesh".into(),
-        ));
+        return Err(VoigtError::mesh("Cannot run transient dynamics on empty mesh"));
     }
     if !(problem.beta > 0.0 && problem.beta <= 0.5 && problem.gamma >= 0.5 && problem.gamma <= 1.0)
     {
-        return Err(VoigtError::InvalidInput(
-            "Newmark parameters require 0 < beta <= 0.5 and 0.5 <= gamma <= 1.0".into(),
-        ));
+        return Err(VoigtError::inv("Newmark parameters require 0 < beta <= 0.5 and 0.5 <= gamma <= 1.0"));
     }
 
     let t0 = Timer::now();

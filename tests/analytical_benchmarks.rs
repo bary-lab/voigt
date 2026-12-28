@@ -5489,3 +5489,197 @@ fn golden_parametric_size_optimization_beam_height() {
     assert!(!resp.contains("\"isError\":true"));
     assert!(resp.contains("param_optimize") && resp.contains("best_params"));
 }
+
+/// Golden Benchmark #40 (v3.6.20 Milestone): Aerospace / MIL-STD-810H Frequency-Domain
+/// Random Vibration Spectral Fatigue (Steinberg 3-Band, Narrow-Band Rayleigh Gamma Formula,
+/// and Dirlik 1985 Wideband Rainflow PDF — Narrowband Limit, Bimodal Wideband Less-Conservative
+/// Verification, and End-to-End 3D `.vgt` `psd(..., duration_h=3.0)` Full Stack).
+#[test]
+fn golden_spectral_random_vibration_fatigue_steinberg_dirlik() {
+    use voigt::dsl::{SimulationOutcome, execute_spec, parse_dsl};
+    use voigt::mcp::handle_mcp_message;
+    use voigt::random_vib::{evaluate_spectral_fatigue_from_moments, gamma_fn};
+    use voigt::wasm_api::{eval_dsl_json, export_html_viewer, solve_dsl_json};
+
+    // 0. Exact Gamma function verification: Gamma(4) = 6, Gamma(3.5) = (15/8)*sqrt(pi)
+    assert!((gamma_fn(4.0) - 6.0).abs() < 1e-13);
+    let g35_exact = 1.875 * std::f64::consts::PI.sqrt();
+    assert!((gamma_fn(3.5) - g35_exact).abs() / g35_exact < 1e-13);
+
+    // 1. Exact Narrow-Band Monochromatic Spectrum (f0 = 100 Hz, sigma_rms = 60 MPa, b = 6.0, T = 3h)
+    let f0 = 100.0_f64;
+    let sig_rms = 60.0e6_f64; // Pa
+    let m0 = sig_rms * sig_rms;
+    let m1 = f0 * m0;
+    let m2 = f0 * f0 * m0;
+    let m4 = f0.powi(4) * m0;
+    let b = 6.0_f64;
+    let c_sn = 1.0e6 * (150.0e6_f64).powf(b); // N(150 MPa) = 10^6 cycles
+    let dur_h = 3.0_f64;
+    let dur_s = dur_h * 3600.0;
+
+    let res_nb = evaluate_spectral_fatigue_from_moments(m0, m1, m2, m4, c_sn, b, dur_s);
+
+    // Exact Steinberg 3-band formula (MIL-STD-810H: 68.31%, 27.1%, 4.33%)
+    let d_sb_exact =
+        (f0 * dur_s / c_sn) * sig_rms.powf(b) * (0.6831 + 0.271 * 2.0_f64.powf(b) + 0.0433 * 3.0_f64.powf(b));
+    let life_sb_exact = dur_h / d_sb_exact;
+    let err_sb = (res_nb.steinberg_damage - d_sb_exact).abs() / d_sb_exact;
+    let err_sb_l = (res_nb.steinberg_life_h - life_sb_exact).abs() / life_sb_exact;
+
+    // Exact Rayleigh formula: (f0*T/C) * (sqrt(2)*sigma)^6 * Gamma(4) = (f0*T/C) * 8 * sigma^6 * 6
+    let d_ray_exact = (f0 * dur_s / c_sn) * (2.0_f64.sqrt() * sig_rms).powf(b) * 6.0;
+    let err_ray = (res_nb.rayleigh_damage - d_ray_exact).abs() / d_ray_exact;
+
+    // Numerical Simpson verification of Rayleigh integral int_0^{12*sig} S^b * (S/m0)*exp(-S^2/(2*m0)) dS
+    let n_sim = 2000usize;
+    let s_max = 12.0 * sig_rms;
+    let ds = s_max / n_sim as f64;
+    let mut int_ray = 0.0;
+    for i in 0..=n_sim {
+        let s = i as f64 * ds;
+        let w = if i == 0 || i == n_sim {
+            1.0
+        } else if i % 2 == 1 {
+            4.0
+        } else {
+            2.0
+        };
+        let pdf = (s / m0) * (-s * s / (2.0 * m0)).exp();
+        int_ray += w * s.powf(b) * pdf;
+    }
+    int_ray *= ds / 3.0;
+    let d_ray_num = (f0 * dur_s / c_sn) * int_ray;
+    let err_ray_num = (res_nb.rayleigh_damage - d_ray_num).abs() / d_ray_num;
+
+    // Exact Dirlik narrowband limit (gamma = 1.0 => matches Rayleigh exactly!)
+    let err_dir_nb_exact = (res_nb.dirlik_damage - d_ray_exact).abs() / d_ray_exact;
+    println!(
+        "[Spectral Fatigue Narrowband] Steinberg err={:.5}% (life={:.2}h) | Rayleigh err={:.5}% (vs Simpson {:.5}%) | Dirlik(gamma=1) err={:.5}%",
+        err_sb * 100.0,
+        res_nb.steinberg_life_h,
+        err_ray * 100.0,
+        err_ray_num * 100.0,
+        err_dir_nb_exact * 100.0
+    );
+    assert!(err_sb < 1e-12 && err_sb_l < 1e-12);
+    assert!(err_ray < 1e-12 && err_ray_num < 1e-4);
+    assert!(err_dir_nb_exact < 1e-12);
+
+    // Near-narrowband limit (gamma = 0.996): Dirlik matches Rayleigh within < 2%
+    let f_a = 95.0_f64;
+    let f_b = 105.0_f64;
+    let m1_nn = 0.5 * m0 * (f_a + f_b);
+    let m2_nn = 0.5 * m0 * (f_a * f_a + f_b * f_b);
+    let m4_nn = 0.5 * m0 * (f_a.powi(4) + f_b.powi(4));
+    let res_nn = evaluate_spectral_fatigue_from_moments(m0, m1_nn, m2_nn, m4_nn, c_sn, b, dur_s);
+    let err_dir_nn = (res_nn.dirlik_life_h - res_nn.rayleigh_life_h).abs() / res_nn.rayleigh_life_h;
+    println!(
+        "[Dirlik Near-Narrowband] gamma={:.4} | Dirlik={:.2}h vs Rayleigh={:.2}h (diff={:.3}%)",
+        res_nn.irregularity_gamma,
+        res_nn.dirlik_life_h,
+        res_nn.rayleigh_life_h,
+        err_dir_nn * 100.0
+    );
+    assert!(res_nn.irregularity_gamma > 0.99 && err_dir_nn < 0.02);
+
+    // 2. Wideband Bimodal Spectrum (65% variance @ 30 Hz + 35% variance @ 260 Hz => gamma = 0.614 < 0.70)
+    //    Verify Dirlik strictly less conservative than narrow-band Rayleigh AND matches direct PDF Simpson integration!
+    let w1 = 0.65_f64;
+    let w2 = 0.35_f64;
+    let f1 = 30.0_f64;
+    let f2 = 260.0_f64;
+    let m1_wb = m0 * (w1 * f1 + w2 * f2);
+    let m2_wb = m0 * (w1 * f1 * f1 + w2 * f2 * f2);
+    let m4_wb = m0 * (w1 * f1.powi(4) + w2 * f2.powi(4));
+    let res_wb = evaluate_spectral_fatigue_from_moments(m0, m1_wb, m2_wb, m4_wb, c_sn, b, dur_s);
+
+    // Direct Simpson integration of Dirlik p_D(Z) over Z in [0, 14]
+    let z_max = 14.0_f64;
+    let dz = z_max / n_sim as f64;
+    let mut int_dir = 0.0;
+    for i in 0..=n_sim {
+        let z = i as f64 * dz;
+        let w = if i == 0 || i == n_sim {
+            1.0
+        } else if i % 2 == 1 {
+            4.0
+        } else {
+            2.0
+        };
+        let pd = (res_wb.dirlik_d1 / res_wb.dirlik_q) * (-z / res_wb.dirlik_q).exp()
+            + (res_wb.dirlik_d2 * z / (res_wb.dirlik_r * res_wb.dirlik_r))
+                * (-z * z / (2.0 * res_wb.dirlik_r * res_wb.dirlik_r)).exp()
+            + res_wb.dirlik_d3 * z * (-0.5 * z * z).exp();
+        int_dir += w * z.powf(b) * pd;
+    }
+    int_dir *= dz / 3.0;
+    let d_dir_num = (res_wb.peak_freq_hz * dur_s / c_sn) * sig_rms.powf(b) * int_dir;
+    let err_dir_num = (res_wb.dirlik_damage - d_dir_num).abs() / d_dir_num;
+
+    println!(
+        "[Dirlik Wideband Bimodal] gamma={:.4} (<0.70) | D_Dirlik={:.4} < D_Rayleigh={:.4} | Life Dirlik={:.2}h > Rayleigh={:.2}h | vs Simpson err={:.5}%",
+        res_wb.irregularity_gamma,
+        res_wb.dirlik_damage,
+        res_wb.rayleigh_damage,
+        res_wb.dirlik_life_h,
+        res_wb.rayleigh_life_h,
+        err_dir_num * 100.0
+    );
+    assert!(res_wb.irregularity_gamma < 0.70);
+    assert!(
+        res_wb.dirlik_damage < res_wb.rayleigh_damage,
+        "Dirlik wideband damage must be less conservative than Rayleigh"
+    );
+    assert!(res_wb.dirlik_life_h > res_wb.rayleigh_life_h);
+    assert!(err_dir_num < 1e-4, "Dirlik Simpson check err {:.5}%", err_dir_num * 100.0);
+
+    // 3. End-to-End 3D Solid `.vgt` DSL `psd(..., duration_h=3.0)` + `PSD_FATIGUE_RISK` + WASM + HTML5 + MCP
+    let dsl_psd = r#"model "avionics_bracket_mil810h" {
+  geometry: box(220mm, 8mm, 20mm)
+  mesh: hex8(size=10mm)
+  material: Al6061_T6
+  fix(face="left")
+  point_mass(face="right", mass=0.25kg)
+  psd(damping=0.02, duration_h=3.0, modes=6, dir=[0, 1, 0], psd=[(20Hz, 0.4), (2000Hz, 0.4)])
+}"#;
+    let exec = execute_spec(parse_dsl(dsl_psd).unwrap(), None).unwrap();
+    match &exec.outcome {
+        SimulationOutcome::RandomVibration(rv) => {
+            let pf = &rv.psd_fatigue;
+            assert!((pf.duration_h - 3.0).abs() < 1e-6);
+            assert!(pf.m0_mpa2 > 0.0 && pf.m2_mpa2_hz2 > 0.0 && pf.m4_mpa2_hz4 > 0.0);
+            assert!(pf.irregularity_gamma > 0.0 && pf.irregularity_gamma <= 1.0);
+            assert!(pf.dirlik_damage >= 1.0 || pf.steinberg_damage >= 1.0);
+        }
+        _ => panic!("Expected SimulationOutcome::RandomVibration"),
+    }
+
+    let s_json = solve_dsl_json(dsl_psd);
+    assert!(s_json.contains("\"ok\":true") && s_json.contains("\"psd_fatigue\""));
+    assert!(
+        s_json.contains("\"dirlik_life_h\"")
+            && s_json.contains("\"rayleigh_life_h\"")
+            && s_json.contains("\"steinberg_life_h\"")
+            && s_json.contains("\"irregularity_gamma\"")
+    );
+
+    let e_json = eval_dsl_json(dsl_psd);
+    assert!(e_json.contains("\"ok\":true") && e_json.contains("\"psd_fatigue\""));
+    assert!(e_json.contains("PSD_FATIGUE_RISK"));
+
+    let html = export_html_viewer(dsl_psd).unwrap();
+    assert!(html.contains("Dirlik / Steinberg Life") && html.contains("Log-Log Response PSD"));
+    assert!(!html.contains("https://") && !html.contains("http://"));
+
+    let escaped = dsl_psd
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n");
+    let req = format!(
+        r#"{{"jsonrpc":"2.0","id":200,"method":"tools/call","params":{{"name":"voigt_eval","arguments":{{"dsl":"{escaped}"}}}}}}"#
+    );
+    let resp = handle_mcp_message(&req).unwrap().to_json_string();
+    assert!(!resp.contains("\"isError\":true"));
+    assert!(resp.contains("psd_fatigue") && resp.contains("PSD_FATIGUE_RISK"));
+}

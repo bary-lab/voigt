@@ -138,7 +138,7 @@ pub fn run_topology_optimization(
         }
     }
     for nbrs in &mut node_nbrs {
-        nbrs.sort_unstable();
+        crate::math::compact_sort_usize(nbrs);
         nbrs.dedup();
     }
     let mut base_row_ptr = Vec::with_capacity(n_dof + 1);
@@ -172,7 +172,7 @@ pub fn run_topology_optimization(
             let nbrs_a = &node_nbrs[na];
             for &nb in en {
                 let pos = nbrs_a.binary_search(&nb).map_err(|_| {
-                    VoigtError::Mesh("Element node missing from CSR sparsity pattern".into())
+                    VoigtError::mesh("Element node missing from CSR sparsity pattern")
                 })?;
                 offsets.push(3 * pos);
             }
@@ -734,7 +734,7 @@ fn extract_thresholded_mesh(
 
     // Sort elements by density descending (passive solid always ranked first)
     let mut order: Vec<usize> = (0..n_elem).collect();
-    order.sort_by(|&a, &b| {
+    crate::math::compact_sort_by(&mut order, |&a, &b| {
         let ra = if passive_solid[a] { 2.0 } else { rho[a] };
         let rb = if passive_solid[b] { 2.0 } else { rho[b] };
         rb.total_cmp(&ra)
@@ -853,9 +853,7 @@ fn extract_thresholded_mesh(
     };
 
     if best_comp.is_empty() {
-        return Err(VoigtError::Mesh(
-            "Topology optimization produced empty solid component".into(),
-        ));
+        return Err(VoigtError::mesh("Topology optimization produced empty solid component"));
     }
 
     let mut old_to_new: HashMap<usize, usize> = HashMap::new();
@@ -909,7 +907,7 @@ fn map_surface_faces(
                 }
             }
             if all_ok {
-                key.sort_unstable();
+                crate::math::compact_sort_usize(&mut key);
                 target_keys.insert(key, true);
             }
         }
@@ -917,7 +915,7 @@ fn map_surface_faces(
     let mut mapped = Vec::new();
     for (fi, f) in opt.surface_faces.iter().enumerate() {
         let mut key = f.nodes.clone();
-        key.sort_unstable();
+        crate::math::compact_sort_usize(&mut key);
         if target_keys.contains_key(&key) {
             mapped.push(fi);
         }
@@ -990,7 +988,7 @@ mod tests {
             res.optimized_static.max_von_mises_pos
         );
         let mut r_sorted = res.densities.clone();
-        r_sorted.sort_by(|a, b| a.total_cmp(b));
+        crate::math::compact_sort_f64(&mut r_sorted);
         println!(
             "[TopOpt rho_phys percentiles] min={:.3} p25={:.3} p50={:.3} p75={:.3} max={:.3}",
             r_sorted[0],

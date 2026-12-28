@@ -631,7 +631,7 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
                             .unwrap_or_else(|| mode.clone())
                             .to_ascii_lowercase();
                         if m == "compression_only" || m == "unilateral" {
-                            let pen = opt_arg_f64(&args, &["penalty"], line_no + 1)?
+                            let pen = opt_arg_f64(&args, "penalty", line_no + 1)?
                                 .unwrap_or(1.0e4);
                             statements.push(DslStatement::CompressionSupport {
                                 anchor,
@@ -701,7 +701,7 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
                         .unwrap_or_else(|| "compression_only".into());
                     match mode.as_str() {
                         "compression_only" | "unilateral" | "contact" => {
-                            let pen = opt_arg_f64(&args, &["penalty"], line_no + 1)?
+                            let pen = opt_arg_f64(&args, "penalty", line_no + 1)?
                                 .unwrap_or(1.0e4);
                             statements.push(DslStatement::CompressionSupport {
                                 anchor,
@@ -724,15 +724,8 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
                 }
                 "foundation" | "spring" | "elastic_support" => {
                     let anchor = get_anchor(&args, line_no + 1)?;
-                    let kn_str = args
-                        .get("k")
-                        .or_else(|| args.get("kn"))
-                        .or_else(|| args.get("stiffness"))
-                        .ok_or_else(|| {
-                            parse_err_line(line_no + 1, "foundation() requires k=... [N/m^3]")
-                        })?;
-                    let k_normal = parse_value_with_unit(kn_str, line_no + 1)?;
-                    let k_tangent = opt_arg_f64(&args, &["kt", "k_tangent", "shear"], line_no + 1)?
+                    let k_normal = req_arg_f64(&args, "k|kn|stiffness", line_no + 1, "foundation() requires k=... [N/m^3]")?;
+                    let k_tangent = opt_arg_f64(&args, "kt|k_tangent|shear", line_no + 1)?
                         .unwrap_or(0.0);
                     statements.push(DslStatement::Foundation {
                         anchor,
@@ -775,14 +768,7 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
                 }
                 "bolt_preload" | "preload" => {
                     let anchor = get_anchor(&args, line_no + 1)?;
-                    let f_str = args
-                        .get("force")
-                        .or_else(|| args.get("preload"))
-                        .or_else(|| args.get("value"))
-                        .ok_or_else(|| {
-                            parse_err_line(line_no + 1, "bolt_preload() requires force=...")
-                        })?;
-                    let preload_n = parse_value_with_unit(f_str, line_no + 1)?;
+                    let preload_n = req_arg_f64(&args, "force|preload|value", line_no + 1, "bolt_preload() requires force=...")?;
                     let target = if let Some((_, ref mut lc_stmts)) = active_loadcase {
                         lc_stmts
                     } else {
@@ -791,27 +777,10 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
                     target.push(DslStatement::BoltPreload { anchor, preload_n });
                 }
                 "adaptive" => {
-                    let target_error_pct = opt_arg_f64(&args, &["target_error", "target"], line_no + 1)?
-                        .unwrap_or(5.0);
-                    let max_iters = opt_arg_f64(&args, &["max_iters", "iters"], line_no + 1)?
-                        .unwrap_or(2.0) as usize;
-                    adaptive = Some(AdaptiveConfig {
-                        target_error_pct: target_error_pct.max(0.1),
-                        max_iters: max_iters.clamp(1, 6),
-                    });
+                    adaptive = Some(parse_adaptive_args(args_str, line_no + 1)?);
                 }
                 "fatigue" => {
-                    let cycles = opt_arg_f64(&args, &["cycles", "n"], line_no + 1)?
-                        .unwrap_or(1.0e6);
-                    let r = opt_arg_f64(&args, &["r", "stress_ratio"], line_no + 1)?
-                        .unwrap_or(-1.0);
-                    let ka = opt_arg_f64(&args, &["surface_factor", "ka"], line_no + 1)?
-                        .unwrap_or(1.0);
-                    fatigue = Some(FatigueSpec {
-                        target_cycles: cycles.max(1.0e3),
-                        stress_ratio_r: r,
-                        surface_factor: ka,
-                    });
+                    fatigue = Some(parse_fatigue_args(args_str, line_no + 1)?);
                 }
                 "scl" | "linearize" | "stress_linearize" => {
                     let scl_name = args
@@ -826,7 +795,7 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
                     })?;
                     let p0 = parse_vec3_expr(p0_str, line_no + 1)?;
                     let p1 = parse_vec3_expr(p1_str, line_no + 1)?;
-                    let num_samples = opt_arg_f64(&args, &["samples", "points"], line_no + 1)?
+                    let num_samples = opt_arg_f64(&args, "samples|points", line_no + 1)?
                         .unwrap_or(21.0) as usize;
                     scl_lines.push(SclSpec {
                         name: scl_name,
@@ -840,7 +809,7 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
                         parse_err_line(line_no + 1, "submodel() requires box=[x0,y0,z0, x1,y1,z1]")
                     })?;
                     let (b0, b1) = parse_box6_expr(b_str, line_no + 1)?;
-                    let sz_m = opt_arg_f64(&args, &["size", "h"], line_no + 1)?
+                    let sz_m = opt_arg_f64(&args, "size|h", line_no + 1)?
                         .unwrap_or(0.0);
                     submodel = Some(SubmodelSpec {
                         min: b0.min_comp(b1),
@@ -855,6 +824,11 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
                 }
                 "spectrum" | "response_spectrum" | "srs" => {
                     solve = parse_spectrum_spec(&args, line_no + 1)?;
+                    explicit_solve = true;
+                }
+                "psd" | "random_vibration" | "random_vib" => {
+                    solve = parse_random_vib_spec(&args, line_no + 1)?;
+                    explicit_solve = true;
                 }
                 "fracture" | "lefm" => {
                     fracture = Some(parse_fracture_spec(&args, line_no + 1)?);
@@ -896,10 +870,7 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
                 }
                 "fluid_pressure" | "pore_pressure" => {
                     let anchor = get_anchor(&args, line_no + 1)?;
-                    let p_pa = opt_arg_f64(&args, &["pa", "pressure", "value", "p"], line_no + 1)?
-                        .ok_or_else(|| {
-                            parse_err_line(line_no + 1, "fluid_pressure() requires pa=... or value=...")
-                        })?;
+                    let p_pa = req_arg_f64(&args, "pa|pressure|value|p", line_no + 1, "fluid_pressure() requires pa=... or value=...")?;
                     statements.push(DslStatement::FluidPressure {
                         anchor,
                         pressure_pa: p_pa,
@@ -907,7 +878,7 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
                 }
                 "flow_rate" | "inflow" => {
                     let anchor = get_anchor(&args, line_no + 1)?;
-                    let q_m3_s = if let Some(lpm) = opt_arg_f64(&args, &["lpm"], line_no + 1)? {
+                    let q_m3_s = if let Some(lpm) = opt_arg_f64(&args, "lpm", line_no + 1)? {
                         // If user wrote lpm=12 (bare number), convert L/min -> m^3/s; if lpm=12lpm unit already scaled!
                         let raw = args.get("lpm").map(|s| s.to_ascii_lowercase()).unwrap_or_default();
                         if raw.ends_with("lpm") || raw.ends_with("l/min") || raw.ends_with("m3/s") {
@@ -916,7 +887,7 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
                             lpm / 60_000.0
                         }
                     } else {
-                        opt_arg_f64(&args, &["q", "flow", "value", "m3_s"], line_no + 1)?
+                        opt_arg_f64(&args, "q|flow|value|m3_s", line_no + 1)?
                             .ok_or_else(|| {
                                 parse_err_line(line_no + 1, "flow_rate() requires lpm=... or value=...")
                             })?
@@ -931,10 +902,7 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
                         .get("box")
                         .ok_or_else(|| parse_err_line(line_no + 1, "permeability_region() requires box=[...]"))?;
                     let (bmin, bmax) = parse_box6_expr(box_str, line_no + 1)?;
-                    let perm = opt_arg_f64(&args, &["permeability", "k", "kappa"], line_no + 1)?
-                        .ok_or_else(|| {
-                            parse_err_line(line_no + 1, "permeability_region() requires permeability=...")
-                        })?;
+                    let perm = req_arg_f64(&args, "permeability|k|kappa", line_no + 1, "permeability_region() requires permeability=...")?;
                     statements.push(DslStatement::PermeabilityRegion {
                         min: bmin.min_comp(bmax),
                         max: bmin.max_comp(bmax),
@@ -942,9 +910,9 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
                     });
                 }
                 "joule_heating" | "electro_thermal" | "joule" => {
-                    let ref_t = opt_arg_f64(&args, &["ref_temp", "t_ref"], line_no + 1)?
+                    let ref_t = opt_arg_f64(&args, "ref_temp|t_ref", line_no + 1)?
                         .unwrap_or(25.0);
-                    let fos = opt_arg_f64(&args, &["safety_factor", "target_fos"], line_no + 1)?
+                    let fos = opt_arg_f64(&args, "safety_factor|target_fos", line_no + 1)?
                         .unwrap_or(2.0);
                     solve = SolveSpec::JouleHeating {
                         ref_temp_c: ref_t,
@@ -954,27 +922,12 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
                 }
                 "voltage" | "potential" | "volt" => {
                     let anchor = get_anchor(&args, line_no + 1)?;
-                    let v_str = args
-                        .get("volts")
-                        .or_else(|| args.get("v"))
-                        .or_else(|| args.get("value"))
-                        .ok_or_else(|| {
-                            parse_err_line(line_no + 1, "voltage() requires volts=...")
-                        })?;
-                    let volts = parse_value_with_unit(v_str, line_no + 1)?;
+                    let volts = req_arg_f64(&args, "volts|v|value", line_no + 1, "voltage() requires volts=...")?;
                     statements.push(DslStatement::FixedVoltage { anchor, volts });
                 }
                 "current" | "amps" => {
                     let anchor = get_anchor(&args, line_no + 1)?;
-                    let i_str = args
-                        .get("amps")
-                        .or_else(|| args.get("i"))
-                        .or_else(|| args.get("current"))
-                        .or_else(|| args.get("value"))
-                        .ok_or_else(|| {
-                            parse_err_line(line_no + 1, "current() requires amps=...")
-                        })?;
-                    let amps = parse_value_with_unit(i_str, line_no + 1)?;
+                    let amps = req_arg_f64(&args, "amps|i|current|value", line_no + 1, "current() requires amps=...")?;
                     statements.push(DslStatement::CurrentIn { anchor, amps });
                 }
                 "region" => {
@@ -1037,18 +990,16 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
                 }
                 "hydrostatic" => {
                     let anchor = get_anchor(&args, line_no + 1)?;
-                    let density = opt_arg_f64(&args, &["density", "fluid_density", "rho"], line_no + 1)?
+                    let density = opt_arg_f64(&args, "density|fluid_density|rho", line_no + 1)?
                         .unwrap_or(1000.0);
-                    let gravity = opt_arg_f64(&args, &["gravity", "g"], line_no + 1)?
+                    let gravity = opt_arg_f64(&args, "gravity|g", line_no + 1)?
                         .unwrap_or(9.81);
-                    let surface_str = args
-                        .get("surface")
-                        .or_else(|| args.get("surface_level"))
-                        .or_else(|| args.get("level"))
-                        .ok_or_else(|| {
-                            parse_err_line(line_no + 1, "hydrostatic() requires surface=... (fluid surface height)")
-                        })?;
-                    let surface_level = parse_value_with_unit(surface_str, line_no + 1)?;
+                    let surface_level = req_arg_f64(
+                        &args,
+                        "surface|surface_level|level",
+                        line_no + 1,
+                        "hydrostatic() requires surface=... (fluid surface height)",
+                    )?;
                     let up_axis = if let Some(ax_str) = args.get("axis").or_else(|| args.get("up")) {
                         parse_vec3_expr(ax_str, line_no + 1)?
                     } else {
@@ -1069,10 +1020,7 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
                 }
                 "pressure" => {
                     let anchor = get_anchor(&args, line_no + 1)?;
-                    let p_str = args.get("value").or_else(|| args.get("pressure")).ok_or_else(
-                        || parse_err_line(line_no + 1, "pressure() missing value"),
-                    )?;
-                    let p = parse_value_with_unit(p_str, line_no + 1)?;
+                    let p = req_arg_f64(&args, "value|pressure", line_no + 1, "pressure() missing value")?;
                     let target = if let Some((_, ref mut lc_stmts)) = active_loadcase {
                         lc_stmts
                     } else {
@@ -1085,38 +1033,23 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
                 }
                 "temp" => {
                     let anchor = get_anchor(&args, line_no + 1)?;
-                    let t_str = args.get("value").or_else(|| args.get("temp")).ok_or_else(|| {
-                        parse_err_line(line_no + 1, "temp() missing value")
-                    })?;
-                    let t = parse_value_with_unit(t_str, line_no + 1)?;
+                    let t = req_arg_f64(&args, "value|temp", line_no + 1, "temp() missing value")?;
                     statements.push(DslStatement::FixedTemp { anchor, temp_c: t });
                 }
                 "heat_power" => {
                     let anchor = get_anchor(&args, line_no + 1)?;
-                    let p_str = args.get("power").or_else(|| args.get("value")).ok_or_else(|| {
-                        parse_err_line(line_no + 1, "heat_power() missing power")
-                    })?;
-                    let power_w = parse_value_with_unit(p_str, line_no + 1)?;
+                    let power_w = req_arg_f64(&args, "power|value", line_no + 1, "heat_power() missing power")?;
                     statements.push(DslStatement::HeatPower { anchor, power_w });
                 }
                 "heat_flux" => {
                     let anchor = get_anchor(&args, line_no + 1)?;
-                    let f_str = args.get("flux").or_else(|| args.get("value")).ok_or_else(|| {
-                        parse_err_line(line_no + 1, "heat_flux() missing flux")
-                    })?;
-                    let flux_w_m2 = parse_value_with_unit(f_str, line_no + 1)?;
+                    let flux_w_m2 = req_arg_f64(&args, "flux|value", line_no + 1, "heat_flux() missing flux")?;
                     statements.push(DslStatement::HeatFlux { anchor, flux_w_m2 });
                 }
                 "convection" => {
                     let anchor = get_anchor(&args, line_no + 1)?;
-                    let h_str = args.get("h").ok_or_else(|| {
-                        parse_err_line(line_no + 1, "convection() missing h")
-                    })?;
-                    let amb_str = args.get("ambient").ok_or_else(|| {
-                        parse_err_line(line_no + 1, "convection() missing ambient")
-                    })?;
-                    let h_w_m2k = parse_value_with_unit(h_str, line_no + 1)?;
-                    let ambient_c = parse_value_with_unit(amb_str, line_no + 1)?;
+                    let h_w_m2k = req_arg_f64(&args, "h", line_no + 1, "convection() missing h")?;
+                    let ambient_c = req_arg_f64(&args, "ambient", line_no + 1, "convection() missing ambient")?;
                     statements.push(DslStatement::Convection {
                         anchor,
                         h_w_m2k,
@@ -1125,22 +1058,8 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
                 }
                 "radiation" => {
                     let anchor = get_anchor(&args, line_no + 1)?;
-                    let eps_str = args
-                        .get("emissivity")
-                        .or_else(|| args.get("eps"))
-                        .or_else(|| args.get("e"))
-                        .ok_or_else(|| {
-                            parse_err_line(line_no + 1, "radiation() missing emissivity")
-                        })?;
-                    let amb_str = args
-                        .get("t_amb")
-                        .or_else(|| args.get("ambient"))
-                        .or_else(|| args.get("t_inf"))
-                        .ok_or_else(|| {
-                            parse_err_line(line_no + 1, "radiation() missing t_amb / ambient")
-                        })?;
-                    let emissivity = parse_value_with_unit(eps_str, line_no + 1)?;
-                    let ambient_c = parse_value_with_unit(amb_str, line_no + 1)?;
+                    let emissivity = req_arg_f64(&args, "emissivity|eps|e", line_no + 1, "radiation() missing emissivity")?;
+                    let ambient_c = req_arg_f64(&args, "t_amb|ambient|t_inf", line_no + 1, "radiation() missing t_amb / ambient")?;
                     statements.push(DslStatement::Radiation {
                         anchor,
                         emissivity,
@@ -1149,10 +1068,7 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
                 }
                 "point_mass" => {
                     let anchor = get_anchor(&args, line_no + 1)?;
-                    let m_str = args.get("mass").or_else(|| args.get("value")).ok_or_else(|| {
-                        parse_err_line(line_no + 1, "point_mass() missing mass")
-                    })?;
-                    let mass_kg = parse_value_with_unit(m_str, line_no + 1)?;
+                    let mass_kg = req_arg_f64(&args, "mass|value", line_no + 1, "point_mass() missing mass")?;
                     statements.push(DslStatement::PointMass { anchor, mass_kg });
                 }
                 other => {
@@ -1172,7 +1088,7 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
     }
 
     let geometry = geometry.ok_or_else(|| {
-        VoigtError::Parse("DSL model is missing required 'geometry:' directive".into())
+        VoigtError::parse("DSL model is missing required 'geometry:' directive")
     })?;
 
     if !explicit_solve
@@ -1273,9 +1189,7 @@ impl LoadedGeometry {
         let bmin = bb.min.max_comp(sub_min);
         let bmax = bb.max.min_comp(sub_max);
         if bmax.x <= bmin.x + 1e-9 || bmax.y <= bmin.y + 1e-9 || bmax.z <= bmin.z + 1e-9 {
-            return Err(VoigtError::InvalidInput(
-                "Submodel box does not intersect global geometry".into(),
-            ));
+            return Err(VoigtError::inv("Submodel box does not intersect global geometry"));
         }
         let h = if cfg.cell_size > 0.0 {
             cfg.cell_size
@@ -1480,37 +1394,20 @@ fn execute_spec_single(
     }
 
     let final_mesh = final_mesh
-        .ok_or_else(|| VoigtError::InvalidInput("No simulation iteration produced a mesh".into()))?;
+        .ok_or_else(|| VoigtError::inv("No simulation iteration produced a mesh"))?;
     let final_outcome = final_outcome.ok_or_else(|| {
-        VoigtError::InvalidInput("No simulation iteration produced an outcome".into())
+        VoigtError::inv("No simulation iteration produced an outcome")
     })?;
 
     // Evaluate any ASME VIII-2 Stress Classification Lines (SCL) on the converged stress field
     let mut scl_results = Vec::with_capacity(spec.scl_lines.len());
     if !spec.scl_lines.is_empty() {
         let scl_src: Option<(&VolumeMesh, &[crate::math::StressTensor])> = match &final_outcome {
-            SimulationOutcome::Static(r) => Some((&final_mesh, &r.nodal_stresses)),
-            SimulationOutcome::LoadcaseEnvelope(env) => env
-                .cases
-                .get(env.governing_loadcase_idx)
-                .map(|c| (&final_mesh, c.result.nodal_stresses.as_slice())),
-            SimulationOutcome::NonlinearStatic(nl) => {
-                Some((&final_mesh, &nl.static_result.nodal_stresses))
-            }
-            SimulationOutcome::Plastic(pl) => {
-                Some((&final_mesh, &pl.static_result.nodal_stresses))
-            }
-            SimulationOutcome::Creep(cr) => {
-                Some((&final_mesh, &cr.static_result.nodal_stresses))
-            }
-            SimulationOutcome::ThermoElastic(_, st) => Some((&final_mesh, &st.nodal_stresses)),
-            SimulationOutcome::PrestressedModal(pm) => {
-                Some((&final_mesh, &pm.preload_static.nodal_stresses))
-            }
             SimulationOutcome::TopOpt(tp) => {
                 Some((&tp.optimized_mesh, &tp.optimized_static.nodal_stresses))
             }
-            _ => None,
+            _ => primary_static_result(&final_outcome)
+                .map(|r| (&final_mesh, r.nodal_stresses.as_slice())),
         };
         if let Some((scl_mesh, stresses)) = scl_src {
             for scl in &spec.scl_lines {
@@ -1611,64 +1508,19 @@ fn execute_spec_single(
     };
 
     // Evaluate Classical Laminate Theory (CLT) ply-by-ply First-Ply Failure audit if laminate is active
-    let laminate_audit = if let Some(ref lam) = laminate_props {
-        let stresses_opt: Option<&[crate::math::StressTensor]> = match &final_outcome {
-            SimulationOutcome::Static(r) => Some(&r.nodal_stresses),
-            SimulationOutcome::LoadcaseEnvelope(env) => env
-                .cases
-                .get(env.governing_loadcase_idx)
-                .map(|c| c.result.nodal_stresses.as_slice()),
-            SimulationOutcome::NonlinearStatic(nl) => Some(&nl.static_result.nodal_stresses),
-            SimulationOutcome::Plastic(pl) => Some(&pl.static_result.nodal_stresses),
-            SimulationOutcome::Creep(cr) => Some(&cr.static_result.nodal_stresses),
-            SimulationOutcome::ThermoElastic(_, st) => Some(&st.nodal_stresses),
-            SimulationOutcome::ElectroThermal(et) => {
-                et.static_result.as_ref().map(|st| st.nodal_stresses.as_slice())
-            }
-            SimulationOutcome::PrestressedModal(pm) => Some(&pm.preload_static.nodal_stresses),
-            SimulationOutcome::TopOpt(tp) => Some(&tp.optimized_static.nodal_stresses),
-            _ => None,
-        };
-        stresses_opt.map(|st| evaluate_laminate_fpf_on_stresses(lam, st))
-    } else {
-        None
-    };
+    let laminate_audit = laminate_props.as_ref().and_then(|lam| {
+        primary_static_result(&final_outcome)
+            .map(|r| evaluate_laminate_fpf_on_stresses(lam, &r.nodal_stresses))
+    });
 
     // Evaluate Linear Elastic Fracture Mechanics (LEFM) K_I & Paris-Erdogan crack growth if requested
-    let fracture_audit = if let Some(ref f_spec) = spec.fracture {
-        let peak_p1: Option<f64> = match &final_outcome {
-            SimulationOutcome::Static(r) => Some(r.max_principal_stress.max(0.0)),
-            SimulationOutcome::LoadcaseEnvelope(env) => env
-                .cases
-                .get(env.governing_loadcase_idx)
-                .map(|c| c.result.max_principal_stress.max(0.0)),
-            SimulationOutcome::NonlinearStatic(nl) => {
-                Some(nl.static_result.max_principal_stress.max(0.0))
-            }
-            SimulationOutcome::Plastic(pl) => {
-                Some(pl.static_result.max_principal_stress.max(0.0))
-            }
-            SimulationOutcome::Creep(cr) => {
-                Some(cr.static_result.max_principal_stress.max(0.0))
-            }
-            SimulationOutcome::ThermoElastic(_, st) => Some(st.max_principal_stress.max(0.0)),
-            SimulationOutcome::ElectroThermal(et) => et
-                .static_result
-                .as_ref()
-                .map(|st| st.max_principal_stress.max(0.0)),
-            SimulationOutcome::PrestressedModal(pm) => {
-                Some(pm.preload_static.max_principal_stress.max(0.0))
-            }
+    let fracture_audit = spec.fracture.as_ref().and_then(|f_spec| {
+        let peak_p1 = match &final_outcome {
             SimulationOutcome::ResponseSpectrum(rs) => Some(rs.max_von_mises_pa),
-            SimulationOutcome::TopOpt(tp) => {
-                Some(tp.optimized_static.max_principal_stress.max(0.0))
-            }
-            _ => None,
+            _ => primary_static_result(&final_outcome).map(|r| r.max_principal_stress.max(0.0)),
         };
         peak_p1.map(|s1| evaluate_fracture(&material, s1, f_spec))
-    } else {
-        None
-    };
+    });
 
     // Evaluate Hertzian elastic contact & subsurface shear spalling audit if requested
     let hertz_contact = if let Some(ref h_spec) = spec.hertz {
@@ -1677,28 +1529,8 @@ fn execute_spec_single(
         } else {
             material.clone()
         };
-        let reactions_opt = match &final_outcome {
-            SimulationOutcome::Static(r) => Some(r.anchor_reactions.as_slice()),
-            SimulationOutcome::LoadcaseEnvelope(env) => env
-                .cases
-                .get(env.governing_loadcase_idx)
-                .map(|c| c.result.anchor_reactions.as_slice()),
-            SimulationOutcome::NonlinearStatic(nl) => {
-                Some(nl.static_result.anchor_reactions.as_slice())
-            }
-            SimulationOutcome::Plastic(pl) => Some(pl.static_result.anchor_reactions.as_slice()),
-            SimulationOutcome::Creep(cr) => Some(cr.static_result.anchor_reactions.as_slice()),
-            SimulationOutcome::ThermoElastic(_, st) => Some(st.anchor_reactions.as_slice()),
-            SimulationOutcome::ElectroThermal(et) => et
-                .static_result
-                .as_ref()
-                .map(|st| st.anchor_reactions.as_slice()),
-            SimulationOutcome::PrestressedModal(pm) => {
-                Some(pm.preload_static.anchor_reactions.as_slice())
-            }
-            SimulationOutcome::TopOpt(tp) => Some(tp.optimized_static.anchor_reactions.as_slice()),
-            _ => None,
-        };
+        let reactions_opt =
+            primary_static_result(&final_outcome).map(|r| r.anchor_reactions.as_slice());
         let (fallback_force, src) = if h_spec.force_n.is_some() {
             (None, "explicit".to_string())
         } else if let Some(rx) = reactions_opt {
@@ -1748,6 +1580,26 @@ fn execute_spec_single(
         fracture_audit,
         hertz_contact,
     })
+}
+
+/// Extract the primary structural `StaticResult` (if any) from a `SimulationOutcome`.
+#[inline(never)]
+pub fn primary_static_result(outcome: &SimulationOutcome) -> Option<&StaticResult> {
+    match outcome {
+        SimulationOutcome::Static(r) => Some(r),
+        SimulationOutcome::LoadcaseEnvelope(env) => {
+            env.cases.get(env.governing_loadcase_idx).map(|c| &c.result)
+        }
+        SimulationOutcome::NonlinearStatic(nl) => Some(&nl.static_result),
+        SimulationOutcome::Plastic(pl) => Some(&pl.static_result),
+        SimulationOutcome::Creep(cr) => Some(&cr.static_result),
+        SimulationOutcome::ThermoElastic(_, st) => Some(st),
+        SimulationOutcome::ElectroThermal(et) => et.static_result.as_ref(),
+        SimulationOutcome::PrestressedModal(pm) => Some(&pm.preload_static),
+        SimulationOutcome::TopOpt(tp) => Some(&tp.optimized_static),
+        SimulationOutcome::ParamOptimize(po) => Some(&po.optimized_static),
+        _ => None,
+    }
 }
 
 #[inline(never)]
@@ -2316,9 +2168,7 @@ fn run_solve_on_mesh(
             )?))
         }
         SolveSpec::ParamOptimize(_) => {
-            return Err(VoigtError::InvalidInput(
-                "ParamOptimize must be executed through execute_spec".into(),
-            ));
+            return Err(VoigtError::inv("ParamOptimize must be executed through execute_spec"));
         }
     };
     Ok(outcome)
@@ -2479,13 +2329,11 @@ fn execute_param_optimize(
 ) -> Result<ExecutedSimulation> {
     let t_start = crate::parallel::Timer::now();
     let source_dsl = spec.source_dsl.clone().ok_or_else(|| {
-        VoigtError::InvalidInput("Parametric optimization requires original DSL source".into())
+        VoigtError::inv("Parametric optimization requires original DSL source")
     })?;
     let dim = cfg.vars.len();
     if dim == 0 || dim > 4 {
-        return Err(VoigtError::InvalidInput(
-            "optimize(...) supports 1 to 4 design variables".into(),
-        ));
+        return Err(VoigtError::inv("optimize(...) supports 1 to 4 design variables"));
     }
 
     let initial_x: Vec<f64> = cfg
@@ -2556,9 +2404,7 @@ fn execute_param_optimize(
             let st = match exec.outcome {
                 SimulationOutcome::Static(r) => r,
                 _ => {
-                    return Err(VoigtError::InvalidInput(
-                        "optimize(...) requires a static structural model".into(),
-                    ));
+                    return Err(VoigtError::inv("optimize(...) requires a static structural model"));
                 }
             };
             let f1_opt = if self.cfg.min_freq_hz.is_some() {
@@ -3214,9 +3060,9 @@ fn parse_adaptive_args(val: &str, line_no: usize) -> Result<AdaptiveConfig> {
         val
     };
     let map = parse_named_args(args_str, line_no)?;
-    let target_error_pct = opt_arg_f64(&map, &["target_error", "target"], line_no)?
+    let target_error_pct = opt_arg_f64(&map, "target_error|target", line_no)?
         .unwrap_or(5.0);
-    let max_iters = opt_arg_f64(&map, &["max_iters", "iters"], line_no)?
+    let max_iters = opt_arg_f64(&map, "max_iters|iters", line_no)?
         .unwrap_or(2.0) as usize;
     Ok(AdaptiveConfig {
         target_error_pct: target_error_pct.max(0.1),
@@ -3231,11 +3077,11 @@ fn parse_fatigue_args(val: &str, line_no: usize) -> Result<FatigueSpec> {
         val
     };
     let map = parse_named_args(args_str, line_no)?;
-    let cycles = opt_arg_f64(&map, &["cycles", "n"], line_no)?
+    let cycles = opt_arg_f64(&map, "cycles|n", line_no)?
         .unwrap_or(1.0e6);
-    let r = opt_arg_f64(&map, &["r", "stress_ratio"], line_no)?
+    let r = opt_arg_f64(&map, "r|stress_ratio", line_no)?
         .unwrap_or(-1.0);
-    let ka = opt_arg_f64(&map, &["surface_factor", "ka"], line_no)?
+    let ka = opt_arg_f64(&map, "surface_factor|ka", line_no)?
         .unwrap_or(1.0);
     Ok(FatigueSpec {
         target_cycles: cycles.max(1.0e3),
@@ -3245,22 +3091,26 @@ fn parse_fatigue_args(val: &str, line_no: usize) -> Result<FatigueSpec> {
 }
 
 fn parse_solve_expr(val: &str, params: &[DslParam], line_no: usize) -> Result<SolveSpec> {
-    if let Some((fname, args)) = split_call(val) {
-        let map = if args.trim().is_empty() {
+    let (fname, map) = if let Some((n, args)) = split_call(val) {
+        let m = if args.trim().is_empty() {
             std::collections::BTreeMap::new()
         } else {
             parse_named_args(args, line_no)?
         };
-        match fname.to_ascii_lowercase().as_str() {
+        (n, m)
+    } else {
+        (val.trim(), std::collections::BTreeMap::new())
+    };
+    match fname.to_ascii_lowercase().as_str() {
             "static" => {
-                let fos = opt_arg_f64(&map, &["safety_factor", "fos"], line_no)?
+                let fos = opt_arg_f64(&map, "safety_factor|fos", line_no)?
                     .unwrap_or(2.0);
                 Ok(SolveSpec::Static { target_fos: fos })
             }
             "nonlinear_static" | "nl_static" | "large_deformation" | "tl_static" => {
-                let steps = opt_arg_f64(&map, &["steps"], line_no)?
+                let steps = opt_arg_f64(&map, "steps", line_no)?
                     .unwrap_or(10.0) as usize;
-                let fos = opt_arg_f64(&map, &["safety_factor", "fos"], line_no)?
+                let fos = opt_arg_f64(&map, "safety_factor|fos", line_no)?
                     .unwrap_or(2.0);
                 Ok(SolveSpec::NonlinearStatic {
                     steps: steps.max(1),
@@ -3272,11 +3122,11 @@ fn parse_solve_expr(val: &str, params: &[DslParam], line_no: usize) -> Result<So
                 parse_hyperelastic_spec(&map, line_no)
             }
             "plastic" | "elastoplastic" | "elasto_plastic" | "j2" => {
-                let steps = opt_arg_f64(&map, &["steps"], line_no)?
+                let steps = opt_arg_f64(&map, "steps", line_no)?
                     .unwrap_or(10.0) as usize;
-                let hardening = opt_arg_f64(&map, &["hardening", "h"], line_no)?
+                let hardening = opt_arg_f64(&map, "hardening|h", line_no)?
                     .unwrap_or(0.05);
-                let fos = opt_arg_f64(&map, &["safety_factor", "fos"], line_no)?
+                let fos = opt_arg_f64(&map, "safety_factor|fos", line_no)?
                     .unwrap_or(1.5);
                 Ok(SolveSpec::Plastic {
                     steps: steps.max(1),
@@ -3287,9 +3137,9 @@ fn parse_solve_expr(val: &str, params: &[DslParam], line_no: usize) -> Result<So
             "creep" | "norton_creep" => parse_creep_spec(&map, line_no),
             "thermal" => Ok(SolveSpec::Thermal),
             "thermo_elastic" | "coupled" => {
-                let ref_t = opt_arg_f64(&map, &["ref_temp"], line_no)?
+                let ref_t = opt_arg_f64(&map, "ref_temp", line_no)?
                     .unwrap_or(25.0);
-                let fos = opt_arg_f64(&map, &["safety_factor"], line_no)?
+                let fos = opt_arg_f64(&map, "safety_factor", line_no)?
                     .unwrap_or(2.0);
                 Ok(SolveSpec::ThermoElastic {
                     ref_temp_c: ref_t,
@@ -3297,17 +3147,17 @@ fn parse_solve_expr(val: &str, params: &[DslParam], line_no: usize) -> Result<So
                 })
             }
             "joule_heating" | "electro_thermal" | "joule" | "em_thermal" => {
-                let ref_t = opt_arg_f64(&map, &["ref_temp", "t_ref"], line_no)?
+                let ref_t = opt_arg_f64(&map, "ref_temp|t_ref", line_no)?
                     .unwrap_or(25.0);
-                let fos = opt_arg_f64(&map, &["safety_factor", "target_fos"], line_no)?
+                let fos = opt_arg_f64(&map, "safety_factor|target_fos", line_no)?
                     .unwrap_or(2.0);
                 Ok(SolveSpec::JouleHeating {
                     ref_temp_c: ref_t,
                     target_fos: fos,
                 })
             }
-            "modal" => {
-                let modes = opt_arg_f64(&map, &["modes"], line_no)?
+            "modal" | "prestressed_modal" | "stress_stiffened_modal" | "prestress_modal" => {
+                let modes = opt_arg_f64(&map, "modes", line_no)?
                     .unwrap_or(4.0) as usize;
                 let ex = map
                     .get("excitation_hz")
@@ -3317,26 +3167,17 @@ fn parse_solve_expr(val: &str, params: &[DslParam], line_no: usize) -> Result<So
                         Ok::<f64, VoigtError>(if map.contains_key("rpm") { v / 60.0 } else { v })
                     })
                     .transpose()?;
-                Ok(SolveSpec::Modal {
-                    num_modes: modes.max(1),
-                    excitation_hz: ex,
-                })
-            }
-            "prestressed_modal" | "stress_stiffened_modal" | "prestress_modal" => {
-                let modes = opt_arg_f64(&map, &["modes"], line_no)?
-                    .unwrap_or(4.0) as usize;
-                let ex = map
-                    .get("excitation_hz")
-                    .or_else(|| map.get("rpm"))
-                    .map(|s| {
-                        let v = parse_value_with_unit(s, line_no)?;
-                        Ok::<f64, VoigtError>(if map.contains_key("rpm") { v / 60.0 } else { v })
+                if fname.eq_ignore_ascii_case("modal") {
+                    Ok(SolveSpec::Modal {
+                        num_modes: modes.max(1),
+                        excitation_hz: ex,
                     })
-                    .transpose()?;
-                Ok(SolveSpec::PrestressedModal {
-                    num_modes: modes.max(1),
-                    excitation_hz: ex,
-                })
+                } else {
+                    Ok(SolveSpec::PrestressedModal {
+                        num_modes: modes.max(1),
+                        excitation_hz: ex,
+                    })
+                }
             }
             "harmonic" | "frf" => {
                 let (f_min, f_max) = if let Some(fr) = map.get("freq").or_else(|| map.get("range")) {
@@ -3351,11 +3192,11 @@ fn parse_solve_expr(val: &str, params: &[DslParam], line_no: usize) -> Result<So
                 } else {
                     (10.0, 500.0)
                 };
-                let damping = opt_arg_f64(&map, &["damping", "zeta"], line_no)?
+                let damping = opt_arg_f64(&map, "damping|zeta", line_no)?
                     .unwrap_or(0.02);
-                let points = opt_arg_f64(&map, &["points", "steps"], line_no)?
+                let points = opt_arg_f64(&map, "points|steps", line_no)?
                     .unwrap_or(50.0) as usize;
-                let modes = opt_arg_f64(&map, &["modes"], line_no)?
+                let modes = opt_arg_f64(&map, "modes", line_no)?
                     .unwrap_or(6.0) as usize;
                 Ok(SolveSpec::Harmonic {
                     freq_min_hz: f_min.max(0.0),
@@ -3368,54 +3209,7 @@ fn parse_solve_expr(val: &str, params: &[DslParam], line_no: usize) -> Result<So
             "transient_dynamic" | "transient_structural" | "dynamic" | "newmark" | "impact" => {
                 parse_transient_dynamic_spec(&map, line_no)
             }
-            "random_vibration" | "psd" | "random_vib" => {
-                let damping = opt_arg_f64(&map, &["damping", "zeta"], line_no)?
-                    .unwrap_or(0.02);
-                let duration_s = opt_arg_f64(&map, &["duration", "time"], line_no)?
-                    .unwrap_or(600.0);
-                let modes = opt_arg_f64(&map, &["modes"], line_no)?
-                    .unwrap_or(8.0) as usize;
-                let fos = opt_arg_f64(&map, &["safety_factor", "fos"], line_no)?
-                    .unwrap_or(1.5);
-                let excitation_dir = if let Some(d_str) = map.get("dir").or_else(|| map.get("direction")) {
-                    parse_vec3_expr(d_str, line_no)?
-                } else if let Some(ax_str) = map.get("axis") {
-                    match unquote(ax_str)
-                        .unwrap_or_else(|| ax_str.clone())
-                        .to_ascii_lowercase()
-                        .as_str()
-                    {
-                        "x" | "+x" => Vec3::new(1.0, 0.0, 0.0),
-                        "-x" => Vec3::new(-1.0, 0.0, 0.0),
-                        "z" | "+z" => Vec3::new(0.0, 0.0, 1.0),
-                        "-z" => Vec3::new(0.0, 0.0, -1.0),
-                        "-y" => Vec3::new(0.0, -1.0, 0.0),
-                        _ => Vec3::new(0.0, 1.0, 0.0),
-                    }
-                } else {
-                    Vec3::new(0.0, 1.0, 0.0)
-                };
-                let psd_curve = if let Some(psd_str) = map.get("psd") {
-                    let norm = unquote(psd_str)
-                        .unwrap_or_else(|| psd_str.clone())
-                        .to_ascii_lowercase();
-                    if norm == "gevs" || norm == "nasa_gevs" {
-                        nasa_gevs_psd()
-                    } else {
-                        parse_psd_curve_expr(psd_str, line_no)?
-                    }
-                } else {
-                    nasa_gevs_psd()
-                };
-                Ok(SolveSpec::RandomVibration {
-                    psd_curve,
-                    excitation_dir,
-                    damping_ratio: damping.clamp(1e-4, 0.99),
-                    duration_s: duration_s.max(1.0),
-                    num_modes: modes.max(1),
-                    target_fos: fos,
-                })
-            }
+            "random_vibration" | "psd" | "random_vib" => parse_random_vib_spec(&map, line_no),
             "spectrum" | "response_spectrum" | "srs" => parse_spectrum_spec(&map, line_no),
             "acoustic" | "helmholtz" | "cavity" | "cavity_modes" => {
                 parse_acoustic_spec(&map, line_no)
@@ -3429,9 +3223,9 @@ fn parse_solve_expr(val: &str, params: &[DslParam], line_no: usize) -> Result<So
                 Ok(SolveSpec::ParamOptimize(parse_optimize_spec(&map, params, line_no)?))
             }
             "topopt" | "simp" => {
-                let vf = opt_arg_f64(&map, &["volume", "volume_fraction"], line_no)?
+                let vf = opt_arg_f64(&map, "volume|volume_fraction", line_no)?
                     .unwrap_or(0.55);
-                let iters = opt_arg_f64(&map, &["iters", "max_iters"], line_no)?
+                let iters = opt_arg_f64(&map, "iters|max_iters", line_no)?
                     .unwrap_or(26.0) as usize;
                 Ok(SolveSpec::TopOpt {
                     volume_fraction: vf,
@@ -3442,84 +3236,78 @@ fn parse_solve_expr(val: &str, params: &[DslParam], line_no: usize) -> Result<So
                 "Line {line_no}: unknown solve mode '{other}'"
             ))),
         }
-    } else {
-        match val.to_ascii_lowercase().as_str() {
-            "static" => Ok(SolveSpec::Static { target_fos: 2.0 }),
-            "nonlinear_static" | "nl_static" | "large_deformation" => {
-                Ok(SolveSpec::NonlinearStatic {
-                    steps: 10,
-                    target_fos: 2.0,
-                    constitutive: ConstitutiveModel::SaintVenantKirchhoff,
-                })
-            }
-            "hyperelastic" | "neo_hookean" | "neohookean" | "elastomer" | "rubber" => {
-                Ok(SolveSpec::NonlinearStatic {
-                    steps: 10,
-                    target_fos: 2.0,
-                    constitutive: ConstitutiveModel::NeoHookean {
-                        mu_override: None,
-                        lambda_override: None,
-                    },
-                })
-            }
-            "plastic" | "elastoplastic" | "j2" => Ok(SolveSpec::Plastic {
-                steps: 10,
-                hardening: 0.05,
-                target_fos: 1.5,
-            }),
-            "thermal" => Ok(SolveSpec::Thermal),
-            "joule_heating" | "electro_thermal" | "joule" | "em_thermal" => {
-                Ok(SolveSpec::JouleHeating {
-                    ref_temp_c: 25.0,
-                    target_fos: 2.0,
-                })
-            }
-            "modal" => Ok(SolveSpec::Modal {
-                num_modes: 4,
-                excitation_hz: None,
-            }),
-            "acoustic" | "helmholtz" | "cavity" | "cavity_modes" => Ok(SolveSpec::Acoustic {
-                num_modes: 6,
-                speed_of_sound_m_s: 343.0,
-                medium: "air".into(),
-            }),
-            "darcy" | "seepage" | "porous" => Ok(SolveSpec::Darcy {
-                permeability_m2: 1.0e-12,
-                viscosity_pa_s: 1.002e-3,
-                medium: "sandstone".into(),
-                critical_gradient: 1.0,
-            }),
-            "prestressed_modal" | "stress_stiffened_modal" | "prestress_modal" => {
-                Ok(SolveSpec::PrestressedModal {
-                    num_modes: 4,
-                    excitation_hz: None,
-                })
-            }
-            "random_vibration" | "psd" | "random_vib" => Ok(SolveSpec::RandomVibration {
-                psd_curve: nasa_gevs_psd(),
-                excitation_dir: Vec3::new(0.0, 1.0, 0.0),
-                damping_ratio: 0.02,
-                duration_s: 600.0,
-                num_modes: 8,
-                target_fos: 1.5,
-            }),
-            other => Err(VoigtError::Parse(format!(
-                "Line {line_no}: invalid solve directive '{other}'"
-            ))),
+}
+
+#[inline(never)]
+fn parse_random_vib_spec(
+    map: &std::collections::BTreeMap<String, String>,
+    line_no: usize,
+) -> Result<SolveSpec> {
+    let damping = opt_arg_f64(map, "damping|zeta", line_no)?.unwrap_or(0.02);
+    let duration_s = if let Some(h) = opt_arg_f64(map, "duration_h|hours", line_no)? {
+        h * 3600.0
+    } else if let Some(raw) = map.get("duration").or_else(|| map.get("time")) {
+        let t = raw.trim();
+        if let Some(h_s) = t.strip_suffix("hr").or_else(|| t.strip_suffix('h')) {
+            parse_value_with_unit(h_s, line_no)? * 3600.0
+        } else {
+            parse_value_with_unit(t, line_no)?
         }
-    }
+    } else {
+        600.0
+    };
+    let modes = opt_arg_f64(map, "modes", line_no)?.unwrap_or(8.0) as usize;
+    let fos = opt_arg_f64(map, "safety_factor|fos", line_no)?.unwrap_or(1.5);
+    let excitation_dir = if let Some(d_str) = map.get("dir").or_else(|| map.get("direction")) {
+        parse_vec3_expr(d_str, line_no)?
+    } else if let Some(ax_str) = map.get("axis") {
+        match unquote(ax_str)
+            .unwrap_or_else(|| ax_str.clone())
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "x" | "+x" => Vec3::new(1.0, 0.0, 0.0),
+            "-x" => Vec3::new(-1.0, 0.0, 0.0),
+            "z" | "+z" => Vec3::new(0.0, 0.0, 1.0),
+            "-z" => Vec3::new(0.0, 0.0, -1.0),
+            "-y" => Vec3::new(0.0, -1.0, 0.0),
+            _ => Vec3::new(0.0, 1.0, 0.0),
+        }
+    } else {
+        Vec3::new(0.0, 1.0, 0.0)
+    };
+    let psd_curve = if let Some(psd_str) = map.get("psd").or_else(|| map.get("points")) {
+        let norm = unquote(psd_str)
+            .unwrap_or_else(|| psd_str.clone())
+            .to_ascii_lowercase();
+        if norm == "gevs" || norm == "nasa_gevs" {
+            nasa_gevs_psd()
+        } else {
+            parse_psd_curve_expr(psd_str, line_no)?
+        }
+    } else {
+        nasa_gevs_psd()
+    };
+    Ok(SolveSpec::RandomVibration {
+        psd_curve,
+        excitation_dir,
+        damping_ratio: damping.clamp(1e-4, 0.99),
+        duration_s: duration_s.max(1.0),
+        num_modes: modes.max(1),
+        target_fos: fos,
+    })
 }
 
 fn parse_hyperelastic_spec(
     map: &std::collections::BTreeMap<String, String>,
     line_no: usize,
 ) -> Result<SolveSpec> {
-    let steps = opt_arg_f64(map, &["steps"], line_no)?
+    let steps = opt_arg_f64(map, "steps", line_no)?
         .unwrap_or(10.0) as usize;
-    let fos = opt_arg_f64(map, &["safety_factor", "fos"], line_no)?
+    let fos = opt_arg_f64(map, "safety_factor|fos", line_no)?
         .unwrap_or(2.0);
-    let mu_override = opt_arg_f64(map, &["mu", "g", "shear_modulus"], line_no)?;
-    let mut lambda_override = opt_arg_f64(map, &["lambda", "lam"], line_no)?;
+    let mu_override = opt_arg_f64(map, "mu|g|shear_modulus", line_no)?;
+    let mut lambda_override = opt_arg_f64(map, "lambda|lam", line_no)?;
     if lambda_override.is_none() {
         if let (Some(k_str), Some(mu)) = (map.get("kappa").or_else(|| map.get("bulk_modulus")), mu_override) {
             let kappa = parse_value_with_unit(k_str, line_no)?;
@@ -3540,7 +3328,7 @@ fn parse_acoustic_spec(
     map: &std::collections::BTreeMap<String, String>,
     line_no: usize,
 ) -> Result<SolveSpec> {
-    let modes = opt_arg_f64(map, &["modes", "n"], line_no)?.unwrap_or(6.0) as usize;
+    let modes = opt_arg_f64(map, "modes|n", line_no)?.unwrap_or(6.0) as usize;
     let (mut c_sound, mut medium) = (343.0_f64, "air".to_string());
     if let Some(m_raw) = map.get("medium").or_else(|| map.get("fluid")) {
         let m_clean = unquote(m_raw).unwrap_or_else(|| m_raw.clone());
@@ -3554,7 +3342,7 @@ fn parse_acoustic_spec(
             ));
         }
     }
-    if let Some(c_ov) = opt_arg_f64(map, &["c", "speed", "speed_of_sound"], line_no)? {
+    if let Some(c_ov) = opt_arg_f64(map, "c|speed|speed_of_sound", line_no)? {
         c_sound = c_ov;
         if map.get("medium").is_none() && map.get("fluid").is_none() {
             medium = if (c_ov - 343.0).abs() < 1e-3 {
@@ -3588,14 +3376,14 @@ fn parse_darcy_spec(
             ));
         }
     }
-    if let Some(k_ov) = opt_arg_f64(map, &["permeability", "k", "kappa"], line_no)? {
+    if let Some(k_ov) = opt_arg_f64(map, "permeability|k|kappa", line_no)? {
         perm = k_ov;
         if map.get("medium").is_none() && map.get("porous").is_none() {
             medium = "custom".into();
         }
     }
-    let visc = opt_arg_f64(map, &["viscosity", "mu"], line_no)?.unwrap_or(1.002e-3);
-    let ic = opt_arg_f64(map, &["critical_gradient", "ic"], line_no)?.unwrap_or(1.0);
+    let visc = opt_arg_f64(map, "viscosity|mu", line_no)?.unwrap_or(1.002e-3);
+    let ic = opt_arg_f64(map, "critical_gradient|ic", line_no)?.unwrap_or(1.0);
     Ok(SolveSpec::Darcy {
         permeability_m2: perm,
         viscosity_pa_s: visc,
@@ -3692,7 +3480,7 @@ fn parse_optimize_spec(
         .or_else(|| map.get("obj"))
         .map(|s| unquote(s).unwrap_or_else(|| s.clone()).to_ascii_lowercase())
         .unwrap_or_else(|| "min_mass".into());
-    let min_fos = opt_arg_f64(map, &["min_fos", "fos", "safety_factor"], line_no)?
+    let min_fos = opt_arg_f64(map, "min_fos|fos|safety_factor", line_no)?
         .unwrap_or(2.0)
         .max(0.1);
     let max_disp_mm = if let Some(ds) = map.get("max_disp").or_else(|| map.get("max_disp_mm")) {
@@ -3705,8 +3493,8 @@ fn parse_optimize_spec(
     } else {
         None
     };
-    let min_freq_hz = opt_arg_f64(map, &["min_freq", "min_freq_hz", "freq"], line_no)?;
-    let max_evals = opt_arg_f64(map, &["max_evals", "evals", "budget"], line_no)?
+    let min_freq_hz = opt_arg_f64(map, "min_freq|min_freq_hz|freq", line_no)?;
+    let max_evals = opt_arg_f64(map, "max_evals|evals|budget", line_no)?
         .unwrap_or(24.0) as usize;
 
     Ok(ParamOptConfig {
@@ -3719,44 +3507,55 @@ fn parse_optimize_spec(
     })
 }
 
-fn parse_psd_curve_expr(s: &str, line_no: usize) -> Result<Vec<PsdPoint>> {
-    let t = s.trim();
-    let inner = t
+#[inline(never)]
+fn parse_pair_list_expr(
+    s: &str,
+    line_no: usize,
+    strip_g: bool,
+    min_len: usize,
+) -> Result<Vec<(f64, f64)>> {
+    let inner = s
+        .trim()
         .strip_prefix('[')
         .and_then(|r| r.strip_suffix(']'))
-        .ok_or_else(|| {
-            VoigtError::Parse(format!(
-                "Line {line_no}: expected psd=[(f1, s1), (f2, s2), ...], got '{s}'"
-            ))
-        })?;
-    let items = split_top_level_commas(inner);
-    let mut pts = Vec::with_capacity(items.len());
-    for item in items {
-        let pair = item
-            .trim()
+        .ok_or_else(|| parse_err_line(line_no, "expected list of (x, y) pairs [...]"))?;
+    let mut pts = Vec::new();
+    for item in split_top_level_commas(inner) {
+        let t = item.trim();
+        let pair = t
             .strip_prefix('(')
             .and_then(|r| r.strip_suffix(')'))
-            .ok_or_else(|| {
-                VoigtError::Parse(format!(
-                    "Line {line_no}: expected (freq_hz, g2_per_hz) tuple in psd, got '{item}'"
-                ))
-            })?;
+            .or_else(|| t.strip_prefix('[').and_then(|r| r.strip_suffix(']')))
+            .ok_or_else(|| parse_err_line(line_no, "expected (x, y) or [x, y] pair"))?;
         let parts = split_top_level_commas(pair);
         if parts.len() != 2 {
-            return Err(VoigtError::Parse(format!(
-                "Line {line_no}: PSD breakpoint requires 2 values (freq, g^2/Hz), got '{item}'"
-            )));
+            return Err(parse_err_line(line_no, "pair must have exactly 2 values"));
         }
-        let freq_hz = parse_value_with_unit(parts[0], line_no)?;
-        let g2_per_hz = parse_value_with_unit(parts[1], line_no)?;
-        pts.push(PsdPoint { freq_hz, g2_per_hz });
+        let x = parse_value_with_unit(parts[0], line_no)?;
+        let raw_y = parts[1].trim();
+        let clean_y = if strip_g {
+            raw_y
+                .strip_suffix('g')
+                .or_else(|| raw_y.strip_suffix('G'))
+                .unwrap_or(raw_y)
+                .trim()
+        } else {
+            raw_y
+        };
+        let y = parse_value_with_unit(clean_y, line_no)?;
+        pts.push((x, y));
     }
-    if pts.len() < 2 {
-        return Err(VoigtError::Parse(format!(
-            "Line {line_no}: psd curve requires at least 2 breakpoints"
-        )));
+    if pts.len() < min_len {
+        return Err(parse_err_line(line_no, "insufficient curve breakpoints"));
     }
     Ok(pts)
+}
+
+fn parse_psd_curve_expr(s: &str, line_no: usize) -> Result<Vec<PsdPoint>> {
+    Ok(parse_pair_list_expr(s, line_no, false, 2)?
+        .into_iter()
+        .map(|(freq_hz, g2_per_hz)| PsdPoint { freq_hz, g2_per_hz })
+        .collect())
 }
 
 fn parse_box6_expr(s: &str, line_no: usize) -> Result<(Vec3, Vec3)> {
@@ -4040,89 +3839,83 @@ pub fn inspect_dsl(dsl_text: &str, _base_dir: Option<&Path>) -> Result<DslDiagno
 
     let mut bcs = Vec::new();
     let mut loads = Vec::new();
-    let classify = |stmt: &DslStatement, bcs: &mut Vec<String>, loads: &mut Vec<String>| match stmt
-    {
-        DslStatement::Fix { anchor, axes } => {
-            let mut ax = String::new();
-            if axes[0] {
-                ax.push('x');
+    let tag_anchor = |k: &str, a: &str| -> String {
+        let mut s = String::with_capacity(k.len() + a.len() + 2);
+        s.push_str(k);
+        s.push('(');
+        s.push_str(a);
+        s.push(')');
+        s
+    };
+    let tag_axes = |k: &str, a: &str, axes: &[bool; 3]| -> String {
+        let mut s = String::with_capacity(k.len() + a.len() + 6);
+        s.push_str(k);
+        s.push('(');
+        s.push_str(a);
+        s.push(':');
+        for (&on, ch) in axes.iter().zip(['x', 'y', 'z']) {
+            if on {
+                s.push(ch);
             }
-            if axes[1] {
-                ax.push('y');
-            }
-            if axes[2] {
-                ax.push('z');
-            }
-            bcs.push(format!("fix({anchor}:{ax})"));
         }
-        DslStatement::PrescribedDisp { anchor, axes, .. } => {
-            let mut ax = String::new();
-            if axes[0] {
-                ax.push('x');
-            }
-            if axes[1] {
-                ax.push('y');
-            }
-            if axes[2] {
-                ax.push('z');
-            }
-            bcs.push(format!("disp({anchor}:{ax})"));
-        }
-        DslStatement::CompressionSupport { anchor, .. } => {
-            bcs.push(format!("compression_only({anchor})"));
-        }
-        DslStatement::Foundation { anchor, .. } => {
-            bcs.push(format!("foundation({anchor})"));
-        }
-        DslStatement::FixedTemp { anchor, temp_c } => {
-            bcs.push(format!("temp({anchor}={temp_c:.1}C)"));
-        }
-        DslStatement::Convection { anchor, h_w_m2k, .. } => {
-            bcs.push(format!("convection({anchor},h={h_w_m2k:.1})"));
-        }
-        DslStatement::Radiation {
-            anchor, emissivity, ..
-        } => {
-            bcs.push(format!("radiation({anchor},eps={emissivity:.2})"));
-        }
-        DslStatement::FixedVoltage { anchor, volts } => {
-            bcs.push(format!("voltage({anchor}={volts:.4}V)"));
-        }
-        DslStatement::PressureRelease { anchor } => {
-            bcs.push(format!("pressure_release({anchor}=0Pa)"));
-        }
-        DslStatement::FluidPressure {
-            anchor,
-            pressure_pa,
-        } => {
-            bcs.push(format!("fluid_pressure({anchor}={pressure_pa:.1}Pa)"));
-        }
-        DslStatement::FlowRate { anchor, flow_m3_s } => {
-            loads.push(format!("flow_rate({anchor}={:.3}L/min)", flow_m3_s * 60_000.0));
-        }
-        DslStatement::PermeabilityRegion { .. } => {}
-        DslStatement::CurrentIn { anchor, amps } => {
-            loads.push(format!("current({anchor}={amps:.2}A)"));
-        }
-        DslStatement::ForceLoad { anchor, .. } => loads.push(format!("force({anchor})")),
-        DslStatement::BearingLoad { anchor, .. } => loads.push(format!("bearing({anchor})")),
-        DslStatement::BoltPreload { anchor, .. } => loads.push(format!("bolt_preload({anchor})")),
-        DslStatement::PressureLoad { anchor, .. } => loads.push(format!("pressure({anchor})")),
-        DslStatement::HydrostaticLoad { anchor, .. } => {
-            loads.push(format!("hydrostatic({anchor})"))
-        }
-        DslStatement::Gravity(_) => loads.push("gravity".into()),
-        DslStatement::Centrifugal { .. } => loads.push("centrifugal_spin".into()),
-        DslStatement::HeatPower { anchor, power_w } => {
-            loads.push(format!("heat_power({anchor}={power_w:.1}W)"))
-        }
-        DslStatement::HeatFlux { anchor, .. } => loads.push(format!("heat_flux({anchor})")),
-        DslStatement::PointMass { anchor, mass_kg } => {
-            loads.push(format!("point_mass({anchor}={mass_kg:.3}kg)"))
-        }
+        s.push(')');
+        s
     };
     for stmt in &spec.statements {
-        classify(stmt, &mut bcs, &mut loads);
+        match stmt {
+            DslStatement::Fix { anchor, axes } => bcs.push(tag_axes("fix", anchor, axes)),
+            DslStatement::PrescribedDisp { anchor, axes, .. } => {
+                bcs.push(tag_axes("disp", anchor, axes))
+            }
+            DslStatement::CompressionSupport { anchor, .. } => {
+                bcs.push(tag_anchor("compression_only", anchor))
+            }
+            DslStatement::Foundation { anchor, .. } => bcs.push(tag_anchor("foundation", anchor)),
+            DslStatement::FixedTemp { anchor, temp_c } => {
+                bcs.push(format!("temp({anchor}={temp_c:.1}C)"))
+            }
+            DslStatement::Convection { anchor, h_w_m2k, .. } => {
+                bcs.push(format!("convection({anchor},h={h_w_m2k:.1})"))
+            }
+            DslStatement::Radiation {
+                anchor, emissivity, ..
+            } => bcs.push(format!("radiation({anchor},eps={emissivity:.2})")),
+            DslStatement::FixedVoltage { anchor, volts } => {
+                bcs.push(format!("voltage({anchor}={volts:.4}V)"))
+            }
+            DslStatement::PressureRelease { anchor } => {
+                bcs.push(tag_anchor("pressure_release", anchor))
+            }
+            DslStatement::FluidPressure {
+                anchor,
+                pressure_pa,
+            } => bcs.push(format!("fluid_pressure({anchor}={pressure_pa:.1}Pa)")),
+            DslStatement::FlowRate { anchor, flow_m3_s } => {
+                loads.push(format!("flow_rate({anchor}={:.3}L/min)", flow_m3_s * 60_000.0))
+            }
+            DslStatement::PermeabilityRegion { .. } => {}
+            DslStatement::CurrentIn { anchor, amps } => {
+                loads.push(format!("current({anchor}={amps:.2}A)"))
+            }
+            DslStatement::ForceLoad { anchor, .. } => loads.push(tag_anchor("force", anchor)),
+            DslStatement::BearingLoad { anchor, .. } => loads.push(tag_anchor("bearing", anchor)),
+            DslStatement::BoltPreload { anchor, .. } => {
+                loads.push(tag_anchor("bolt_preload", anchor))
+            }
+            DslStatement::PressureLoad { anchor, .. } => loads.push(tag_anchor("pressure", anchor)),
+            DslStatement::HydrostaticLoad { anchor, .. } => {
+                loads.push(tag_anchor("hydrostatic", anchor))
+            }
+            DslStatement::Gravity(_) => loads.push("gravity".into()),
+            DslStatement::Centrifugal { .. } => loads.push("centrifugal_spin".into()),
+            DslStatement::HeatPower { anchor, power_w } => {
+                loads.push(format!("heat_power({anchor}={power_w:.1}W)"))
+            }
+            DslStatement::HeatFlux { anchor, .. } => loads.push(tag_anchor("heat_flux", anchor)),
+            DslStatement::PointMass { anchor, mass_kg } => {
+                loads.push(format!("point_mass({anchor}={mass_kg:.3}kg)"))
+            }
+        }
     }
 
     let token_count = dsl_text
@@ -4249,11 +4042,11 @@ fn parse_spectrum_spec(
     map: &std::collections::BTreeMap<String, String>,
     line_no: usize,
 ) -> Result<SolveSpec> {
-    let damping = opt_arg_f64(map, &["damping", "zeta"], line_no)?
+    let damping = opt_arg_f64(map, "damping|zeta", line_no)?
         .unwrap_or(0.05);
-    let modes = opt_arg_f64(map, &["modes"], line_no)?
+    let modes = opt_arg_f64(map, "modes", line_no)?
         .unwrap_or(8.0) as usize;
-    let fos = opt_arg_f64(map, &["safety_factor", "fos"], line_no)?
+    let fos = opt_arg_f64(map, "safety_factor|fos", line_no)?
         .unwrap_or(1.5);
     let method = match map
         .get("method")
@@ -4316,53 +4109,10 @@ fn parse_spectrum_spec(
 }
 
 fn parse_spectrum_points_expr(s: &str, line_no: usize) -> Result<Vec<SpectrumPoint>> {
-    let t = s.trim();
-    let inner = t
-        .strip_prefix('[')
-        .and_then(|r| r.strip_suffix(']'))
-        .ok_or_else(|| {
-            VoigtError::Parse(format!(
-                "Line {line_no}: spectrum points must be [[f1, a1], [f2, a2], ...], got '{s}'"
-            ))
-        })?;
-    let mut pts = Vec::new();
-    for item in split_top_level_commas(inner) {
-        let pair = item
-            .trim()
-            .strip_prefix('[')
-            .and_then(|r| r.strip_suffix(']'))
-            .or_else(|| {
-                item.trim()
-                    .strip_prefix('(')
-                    .and_then(|r| r.strip_suffix(')'))
-            })
-            .ok_or_else(|| {
-                VoigtError::Parse(format!(
-                    "Line {line_no}: expected [freq_hz, accel_g] pair, got '{item}'"
-                ))
-            })?;
-        let parts = split_top_level_commas(pair);
-        if parts.len() != 2 {
-            return Err(VoigtError::Parse(format!(
-                "Line {line_no}: spectrum point must have 2 values [freq_hz, accel_g], got '{item}'"
-            )));
-        }
-        let freq_hz = parse_value_with_unit(parts[0], line_no)?;
-        let a_raw = parts[1].trim();
-        let a_clean = a_raw
-            .strip_suffix("g")
-            .or_else(|| a_raw.strip_suffix("G"))
-            .unwrap_or(a_raw)
-            .trim();
-        let accel_g = parse_value_with_unit(a_clean, line_no)?;
-        pts.push(SpectrumPoint { freq_hz, accel_g });
-    }
-    if pts.is_empty() {
-        return Err(VoigtError::Parse(format!(
-            "Line {line_no}: spectrum points list cannot be empty"
-        )));
-    }
-    Ok(pts)
+    Ok(parse_pair_list_expr(s, line_no, true, 1)?
+        .into_iter()
+        .map(|(freq_hz, accel_g)| SpectrumPoint { freq_hz, accel_g })
+        .collect())
 }
 
 fn parse_fracture_spec(
@@ -4414,15 +4164,15 @@ fn parse_fracture_spec(
     } else {
         0.0
     };
-    let aspect_ratio_a_over_c = opt_arg_f64(map, &["aspect", "a_over_c"], line_no)?
+    let aspect_ratio_a_over_c = opt_arg_f64(map, "aspect|a_over_c", line_no)?
         .unwrap_or(0.5);
-    let stress_ratio_r = opt_arg_f64(map, &["r_ratio", "r", "stress_ratio"], line_no)?
+    let stress_ratio_r = opt_arg_f64(map, "r_ratio|r|stress_ratio", line_no)?
         .unwrap_or(0.1);
-    let nominal_stress_pa = opt_arg_f64(map, &["stress", "sigma"], line_no)?;
-    let k_ic_override = opt_arg_f64(map, &["k_ic", "kic"], line_no)?;
-    let dk_th_override = opt_arg_f64(map, &["dk_th", "k_th"], line_no)?;
-    let paris_c_override = opt_arg_f64(map, &["paris_c", "c"], line_no)?;
-    let paris_m_override = opt_arg_f64(map, &["paris_m", "m"], line_no)?;
+    let nominal_stress_pa = opt_arg_f64(map, "stress|sigma", line_no)?;
+    let k_ic_override = opt_arg_f64(map, "k_ic|kic", line_no)?;
+    let dk_th_override = opt_arg_f64(map, "dk_th|k_th", line_no)?;
+    let paris_c_override = opt_arg_f64(map, "paris_c|c", line_no)?;
+    let paris_m_override = opt_arg_f64(map, "paris_m|m", line_no)?;
 
     Ok(FractureSpec {
         crack_type,
@@ -4459,12 +4209,12 @@ fn parse_hertz_spec(
             )));
         }
     };
-    let r1_m = opt_arg_f64(map, &["r1", "radius", "r", "r_pin"], line_no)?.ok_or_else(|| {
+    let r1_m = opt_arg_f64(map, "r1|radius|r|r_pin", line_no)?.ok_or_else(|| {
         VoigtError::Parse(format!("Line {line_no}: hertz(...) requires r1=..."))
     })?;
-    let r2_m = opt_arg_f64(map, &["r2", "r_hole", "r_bore"], line_no)?;
-    let length_m = opt_arg_f64(map, &["length", "l", "width", "b"], line_no)?;
-    let force_n = opt_arg_f64(map, &["force", "f", "load"], line_no)?;
+    let r2_m = opt_arg_f64(map, "r2|r_hole|r_bore", line_no)?;
+    let length_m = opt_arg_f64(map, "length|l|width|b", line_no)?;
+    let force_n = opt_arg_f64(map, "force|f|load", line_no)?;
     let anchor = map
         .get("anchor")
         .or_else(|| map.get("face"))
@@ -4490,25 +4240,25 @@ fn parse_transient_dynamic_spec(
     map: &std::collections::BTreeMap<String, String>,
     line_no: usize,
 ) -> Result<SolveSpec> {
-    let duration_s = opt_arg_f64(map, &["duration", "time"], line_no)?
+    let duration_s = opt_arg_f64(map, "duration|time", line_no)?
         .unwrap_or(0.05)
         .max(1e-6);
     let num_steps = if let Some(dt_str) = map.get("dt") {
         let dt = parse_value_with_unit(dt_str, line_no)?.max(1e-8);
         ((duration_s / dt).round() as usize).clamp(2, 20_000)
     } else {
-        opt_arg_f64(map, &["steps"], line_no)?
+        opt_arg_f64(map, "steps", line_no)?
             .unwrap_or(50.0) as usize
     };
-    let damping = opt_arg_f64(map, &["damping", "zeta"], line_no)?
+    let damping = opt_arg_f64(map, "damping|zeta", line_no)?
         .unwrap_or(0.02);
-    let rayleigh_alpha_m = opt_arg_f64(map, &["alpha", "rayleigh_alpha"], line_no)?;
-    let rayleigh_beta_k = opt_arg_f64(map, &["beta", "rayleigh_beta"], line_no)?;
-    let pulse_s = opt_arg_f64(map, &["pulse", "pulse_duration"], line_no)?
+    let rayleigh_alpha_m = opt_arg_f64(map, "alpha|rayleigh_alpha", line_no)?;
+    let rayleigh_beta_k = opt_arg_f64(map, "beta|rayleigh_beta", line_no)?;
+    let pulse_s = opt_arg_f64(map, "pulse|pulse_duration", line_no)?
         .unwrap_or(duration_s * 0.25);
-    let rise_s = opt_arg_f64(map, &["rise_time", "rise"], line_no)?
+    let rise_s = opt_arg_f64(map, "rise_time|rise", line_no)?
         .unwrap_or(duration_s * 0.25);
-    let freq_hz = opt_arg_f64(map, &["freq"], line_no)?
+    let freq_hz = opt_arg_f64(map, "freq", line_no)?
         .unwrap_or(20.0);
     let lt = map
         .get("waveform")
@@ -4529,7 +4279,7 @@ fn parse_transient_dynamic_spec(
         "sine" | "harmonic" => DynamicLoadProfile::Sine { freq_hz },
         _ => DynamicLoadProfile::Step,
     };
-    let fos = opt_arg_f64(map, &["safety_factor", "fos"], line_no)?
+    let fos = opt_arg_f64(map, "safety_factor|fos", line_no)?
         .unwrap_or(2.0);
     Ok(SolveSpec::TransientDynamic {
         duration_s,
@@ -4561,14 +4311,14 @@ fn parse_creep_spec(
         .transpose()?
         .unwrap_or(1000.0)
         .max(1e-6);
-    let temp_c = opt_arg_f64(map, &["temp", "temperature", "t"], line_no)?
+    let temp_c = opt_arg_f64(map, "temp|temperature|t", line_no)?
         .unwrap_or(650.0);
-    let num_steps = opt_arg_f64(map, &["steps"], line_no)?
+    let num_steps = opt_arg_f64(map, "steps", line_no)?
         .unwrap_or(20.0) as usize;
-    let max_strain_pct = opt_arg_f64(map, &["max_strain_pct", "strain_limit"], line_no)?
+    let max_strain_pct = opt_arg_f64(map, "max_strain_pct|strain_limit", line_no)?
         .unwrap_or(1.0);
-    let a_override = opt_arg_f64(map, &["a", "norton_a"], line_no)?;
-    let n_override = opt_arg_f64(map, &["n", "norton_n"], line_no)?;
+    let a_override = opt_arg_f64(map, "a|norton_a", line_no)?;
+    let n_override = opt_arg_f64(map, "n|norton_n", line_no)?;
     let q_j_mol_override = if let Some(s) = map.get("q_kj").or_else(|| map.get("q_kj_mol")) {
         Some(parse_value_with_unit(s, line_no)? * 1000.0)
     } else if let Some(s) = map.get("q").or_else(|| map.get("q_j")) {
@@ -4578,8 +4328,8 @@ fn parse_creep_spec(
     } else {
         None
     };
-    let larson_miller_c_override = opt_arg_f64(map, &["c_lm", "lm_c"], line_no)?;
-    let target_fos = opt_arg_f64(map, &["safety_factor", "fos"], line_no)?
+    let larson_miller_c_override = opt_arg_f64(map, "c_lm|lm_c", line_no)?;
+    let target_fos = opt_arg_f64(map, "safety_factor|fos", line_no)?
         .unwrap_or(1.5);
 
     Ok(SolveSpec::Creep {
@@ -4602,15 +4352,25 @@ fn parse_creep_spec(
 #[inline(never)]
 fn opt_arg_f64(
     map: &std::collections::BTreeMap<String, String>,
-    keys: &[&str],
+    keys: &str,
     line_no: usize,
 ) -> Result<Option<f64>> {
-    for &k in keys {
+    for k in keys.split('|') {
         if let Some(s) = map.get(k) {
             return Ok(Some(parse_value_with_unit(s, line_no)?));
         }
     }
     Ok(None)
+}
+
+#[inline(never)]
+fn req_arg_f64(
+    map: &std::collections::BTreeMap<String, String>,
+    keys: &str,
+    line_no: usize,
+    msg: &str,
+) -> Result<f64> {
+    opt_arg_f64(map, keys, line_no)?.ok_or_else(|| parse_err_line(line_no, msg))
 }
 
 #[inline(never)]

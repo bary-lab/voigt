@@ -547,3 +547,23 @@
     - **2D 双变量（`h` & `b`）强度+刚度联合约束**（`min_fos=2.0, max_disp=0.50mm`）：自动加高 `h: 36 -> 40 mm`、缩窄 `b: 26 -> 9.5 mm`，减重 **`-59.4%`**（`0.5054 -> 0.2052 kg`），复核 `FoS=5.49x >= 2.0` 且 `disp=0.471mm <= 0.50mm`；
     - 同步验证 `.vgt` DSL + `wasm_api` + 零 CDN HTML5（含优化收敛 SVG）+ MCP `voigt_eval` 全链路贯通。
   - 全量验收：`#![forbid(unsafe_code)]`、`PRODUCTION_UNWRAP_EXPECT_COUNT=0`、唯一依赖 `flate2`、`cargo clippy --all-targets -- -D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings` 零警告、`wasm32-unknown-unknown` 零警告、`cargo test` **78/78 全绿**（**39 项黄金解析基准**）、`release-lite` **1,141 KB**（`1,168,032 bytes` / `1.11 MiB`，严格 `<= 1.15 MiB`）、`release` **1.69 MiB**（`1,775,424 bytes`）。
+
+
+## v3.6.20 — 航天/军工随机振动频域疲劳寿命求解器（MIL-STD-810H Steinberg / Rayleigh / Dirlik 1985 — 第 40 项黄金解析基准里程碑）+ Mach-O `-Wl,-map` 深度无损瘦身（`-65.0 KB` 回落至 `1,076 KB`）
+- **随机振动频域谱矩与三大工业级疲劳寿命引擎（`src/random_vib.rs`, `src/dsl.rs`, `src/export.rs`, `src/audit.rs`, `src/main.rs`）**：
+  - 在 `solve_random_vibration` 峰值热点精确计算完整应力 PSD 频域谱矩 $m_0, m_1, m_2, m_4$、零穿越频率 $f_0 = \sqrt{m_2/m_0}$、峰值频率 $f_p = \sqrt{m_4/m_2}$ 与带宽不规则因子 $\gamma = m_2 / \sqrt{m_0 m_4}$。
+  - 新增 `PsdFatigueResult`、9 项 Lanczos `gamma_fn`（相对误差 `< 1e-14`）、`material_sn_power_law` 与 `evaluate_spectral_fatigue_from_moments`，基于材料 Basquin S-N 幂律（$N \cdot S^b = C$）同步输出三大工业标准寿命与 Miner 累计损伤：
+    - **MIL-STD-810H Steinberg 三带法**（`68.31%` @ $1\sigma_{\text{rms}}$、`27.1%` @ $2\sigma_{\text{rms}}$、`4.33%` @ $3\sigma_{\text{rms}}$）；
+    - **窄带 Rayleigh 精确解析法（Miles/Bendat）**（$D = \frac{f_0 T}{C}(\sqrt{2}\sigma_{\text{rms}})^b \Gamma(1+b/2)$）；
+    - **Dirlik (1985) 宽带经验雨流谱法**（闭式 Gamma 矩积分：$D_1, D_2, D_3, Q, R, X_m$，在宽带双峰谱下避免窄带假设过度保守）。
+  - `.vgt` DSL 支持独立 `psd(..., duration_h=3.0)` 与 `solve: random_vibration(..., duration_h=3.0)`（兼容 `duration=3h`/`600s`），将 `psd_fatigue` 结构化接入 JSON、CLI、零 CDN HTML5 查看器（HUD 直显 Dirlik/Steinberg 寿命与损伤比）、MCP 与 `wasm_api`，寿命不足时自动触发 `PSD_FATIGUE_RISK` 改型建议。
+- **Mach-O `-Wl,-map` 专项无损瘦身（`release-lite`: `1,141 KB → 1,076 KB`，净降 `-66,528 bytes / -65.0 KB`，收回 4 个完整 16 KB Mach-O 页；`release`: `1.69 MiB → 1.55 MiB`，净降 `-145.1 KB`）**：
+  - 通过 `-Wl,-map` 精确定位 `core::slice::sort` 205 个泛型单态化符号（`71.9 KB`），在 `src/math.rs` 实现单实例无泛型堆排序 `compact_heapsort_dyn` / `compact_sort_by` / `sort3_usize` / `sort4_usize`，替换全库全部 27 处 `voigt` `.sort*` 与 `select_nth_unstable_by` 调用，回收 ~44 KB `__TEXT.__text`；
+  - 将 `pcg_solve`、`elevate_tet4_to_tet10`、`golden_section_max` 与 `parallel::split_ranges` 去泛型单态化，全库 86 处 `opt_arg_f64` 切片字面量转为无指针 `|` 分隔字符串（回收 `__DATA_CONST`），合并 `dsl.rs` `primary_static_result` / `parse_solve_expr` / `parse_pair_list_expr`、`export.rs` `report_header` / `j_slice_r4` / `scale_slice` / `write_bytes_ensuring_dir`、`mcp.rs` `j_*`、压缩 HTML5 模板空白并整理 `report_gfx.rs` 公共 QHD 辅助，全程 100% 零功能/精度妥协。
+- **第 40 项黄金解析基准里程碑与全红线验收**：
+  - 新增 `golden_spectral_random_vibration_fatigue_steinberg_dirlik`：
+    - 窄带基准：Steinberg 误差 **`0.00000%`**（`life=13.67 h`）、Rayleigh 闭式 Gamma 相对解析与 Simpson 积分误差 **`0.00000%`**、Dirlik 严格窄带极限（$\gamma = 1$）误差 **`0.00000%`**；
+    - 近窄带基准（$\gamma = 0.9951$）：Dirlik `14.19 h` vs Rayleigh `14.11 h`（偏差 **`0.590%`** `< 2.0%`）；
+    - 宽带双峰谱基准（$\gamma = 0.6061 < 0.70$）：Dirlik 损伤 `0.1366 <` 保守窄带 Rayleigh `0.3306`（寿命 `21.96 h > 9.07 h`），且与直接 Simpson 数值积分 Dirlik PDF 误差 **`0.00000%`**；
+    - 3D 实体 `.vgt` `psd(..., duration_h=3.0)` 端到端完整验证 `PSD_FATIGUE_RISK`、JSON、零 CDN HTML5、`wasm_api` 与 MCP `voigt_eval` 全链路贯通。
+  - 全量验收：`#![forbid(unsafe_code)]`、`PRODUCTION_UNWRAP_EXPECT_COUNT=0`、唯一依赖 `flate2`、`cargo clippy --all-targets -- -D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings` 零警告、`wasm32-unknown-unknown` 零警告、`cargo test` **79/79 全绿**（**40 项黄金解析基准里程碑**）、`release-lite` **1,076 KB**（`1,101,504 bytes` / `1.050 MiB`，较 `v3.6.19` 净降 `-65.0 KB`，大幅优于 `<= 1,090 KB` 目标并预留 `104 KB` 余量）、`release` **1.55 MiB**（`1,626,816 bytes`，净降 `-145.1 KB`）。

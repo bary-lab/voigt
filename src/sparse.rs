@@ -92,7 +92,7 @@ impl TripletBuilder {
                 }
                 row_tmp.clear();
                 row_tmp.extend_from_slice(slice);
-                row_tmp.sort_unstable_by_key(|&(c, _)| c);
+                crate::math::compact_sort_by(&mut row_tmp, |&(ca, _), &(cb, _)| ca.cmp(&cb));
 
                 let start_len = local_cols.len();
                 let mut cur_c = row_tmp[0].0;
@@ -371,7 +371,7 @@ impl CsrMatrix {
     ) -> Result<()> {
         let n_nodes = self.nrows / dof_per_node;
         if n_nodes == 0 {
-            return Err(VoigtError::SingularMatrix("Empty linear system".into()));
+            return Err(VoigtError::sing("Empty linear system"));
         }
         let mut fixed_mask = vec![false; self.nrows];
         for &d in fixed_dofs {
@@ -736,7 +736,7 @@ pub fn rcm_permutation(a: &CsrMatrix) -> Vec<usize> {
                     neighbors.push(v);
                 }
             }
-            neighbors.sort_unstable_by_key(|&v| degrees[v]);
+            crate::math::compact_sort_by(&mut neighbors, |&a, &b| degrees[a].cmp(&degrees[b]));
             for &v in &neighbors {
                 if !visited[v] {
                     visited[v] = true;
@@ -927,11 +927,22 @@ pub struct SolveStats {
 }
 
 /// Multi-threaded Preconditioned Conjugate Gradient (PCG) solver for SPD systems A * x = b.
-pub fn pcg_solve<P: Preconditioner + ?Sized>(
+pub fn pcg_solve<P: Preconditioner>(
     a: &CsrMatrix,
     b: &[f64],
     x: &mut [f64],
     precond: &P,
+    cfg: PcgConfig,
+) -> Result<SolveStats> {
+    pcg_solve_dyn(a, b, x, precond, cfg)
+}
+
+#[inline(never)]
+fn pcg_solve_dyn(
+    a: &CsrMatrix,
+    b: &[f64],
+    x: &mut [f64],
+    precond: &dyn Preconditioner,
     cfg: PcgConfig,
 ) -> Result<SolveStats> {
     let n = a.nrows;
@@ -974,9 +985,7 @@ pub fn pcg_solve<P: Preconditioner + ?Sized>(
     let mut rz_old = dot_slice(&r, &z);
 
     if !rz_old.is_finite() || rz_old <= 0.0 {
-        return Err(VoigtError::SingularMatrix(
-            "Preconditioner inner product r^T z <= 0 (system may be singular or indefinite)".into(),
-        ));
+        return Err(VoigtError::sing("Preconditioner inner product r^T z <= 0 (system may be singular or indefinite)"));
     }
 
     let mut rel_res = init_res;

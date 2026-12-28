@@ -813,19 +813,13 @@ fn frob_norm_3x3(m: &[[f64; 3]; 3]) -> f64 {
 /// constants, symmetry/balance checks, and a 3D homogenized orthotropic `Material` for 3D FEA.
 pub fn homogenize_laminate(spec: &LaminateSpec) -> Result<LaminateProperties> {
     if spec.angles_deg.is_empty() {
-        return Err(VoigtError::InvalidInput(
-            "Laminate requires at least 1 ply angle".into(),
-        ));
+        return Err(VoigtError::inv("Laminate requires at least 1 ply angle"));
     }
     if !(spec.ply_thickness_m.is_finite() && spec.ply_thickness_m > 0.0) {
-        return Err(VoigtError::InvalidInput(
-            "Laminate ply_thickness must be positive finite".into(),
-        ));
+        return Err(VoigtError::inv("Laminate ply_thickness must be positive finite"));
     }
     if spec.angles_deg.iter().any(|&a| !a.is_finite()) {
-        return Err(VoigtError::InvalidInput(
-            "Laminate ply angles must be finite".into(),
-        ));
+        return Err(VoigtError::inv("Laminate ply angles must be finite"));
     }
 
     let base_mat = lookup_material(&spec.base_material_id)?;
@@ -895,7 +889,7 @@ pub fn homogenize_laminate(spec: &LaminateSpec) -> Result<LaminateProperties> {
     };
 
     let a_inv = mat3_scaled_inverse(&a_star).ok_or_else(|| {
-        VoigtError::InvalidInput("Singular CLT laminate stiffness matrix A".into())
+        VoigtError::inv("Singular CLT laminate stiffness matrix A")
     })?;
     let ex_eff = 1.0 / (h_tot * a_inv[0][0]);
     let ey_eff = 1.0 / (h_tot * a_inv[1][1]);

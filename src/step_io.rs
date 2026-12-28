@@ -46,9 +46,7 @@ pub fn import_step_str(input: &str) -> Result<StepImportResult> {
     let data_slice = extract_data_section(&stripped);
     let entities = parse_step_entities(data_slice)?;
     if entities.is_empty() {
-        return Err(VoigtError::Geometry(
-            "STEP file contains zero recognizable ISO-10303-21 entities".into(),
-        ));
+        return Err(VoigtError::geom("STEP file contains zero recognizable ISO-10303-21 entities"));
     }
 
     let unit_scale = detect_step_unit_scale(&entities);
@@ -59,11 +57,9 @@ pub fn import_step_str(input: &str) -> Result<StepImportResult> {
         .filter(|(_, e)| e.kind == "ADVANCED_FACE")
         .map(|(&id, _)| id)
         .collect();
-    face_ids.sort_unstable();
+    crate::math::compact_sort_by(&mut face_ids, |a, b| a.cmp(b));
     if face_ids.is_empty() {
-        return Err(VoigtError::Geometry(
-            "STEP file contains zero ADVANCED_FACE entities".into(),
-        ));
+        return Err(VoigtError::geom("STEP file contains zero ADVANCED_FACE entities"));
     }
 
     let mut raw_tris: Vec<[Vec3; 3]> = Vec::new();
@@ -155,9 +151,7 @@ pub fn import_step_str(input: &str) -> Result<StepImportResult> {
     }
 
     if raw_tris.is_empty() {
-        return Err(VoigtError::Geometry(
-            "STEP tessellator produced zero triangles (supported surfaces: PLANE, CYLINDRICAL_SURFACE, CONICAL_SURFACE, SPHERICAL_SURFACE, TOROIDAL_SURFACE)".into(),
-        ));
+        return Err(VoigtError::geom("STEP tessellator produced zero triangles (supported surfaces: PLANE, CYLINDRICAL_SURFACE, CONICAL_SURFACE, SPHERICAL_SURFACE, TOROIDAL_SURFACE)"));
     }
 
     // Weld coincident vertices within tight relative tolerance for watertight manifold stitching
@@ -668,7 +662,7 @@ fn tessellate_planar_face(
             h
         })
         .collect();
-    inner_holes.sort_by(|a, b| {
+    crate::math::compact_sort_by(&mut inner_holes, |a, b| {
         let ma = a
             .iter()
             .map(|(p, _)| p[0])

@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::fs;
 use std::io::Write;
 use std::path::Path;
 
@@ -421,13 +420,7 @@ impl Canvas {
     }
 
     pub fn write_png(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)?;
-            }
-        }
-        fs::write(path, self.to_png_bytes()?)?;
-        Ok(())
+        crate::export::write_bytes_ensuring_dir(path, &self.to_png_bytes()?)
     }
 }
 
@@ -587,6 +580,7 @@ impl Default for MeshRenderOptions {
 
 /// Render a 3D FEA `VolumeMesh` with cinema-grade **2x2 SSAA**, **crease-aware per-pixel Phong shading**,
 /// **Fresnel rim lighting**, **Z-buffer Vogel-disk SSAO**, and **per-pixel scientific colormap lookup**!
+#[inline(never)]
 pub fn render_mesh_contour(
     canvas: &mut Canvas,
     mesh: &VolumeMesh,

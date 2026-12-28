@@ -2,17 +2,19 @@
 
 use std::env;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process;
 
 use voigt::audit::{audit_executed_simulation, diff_simulations};
 use voigt::dsl::{
     SimulationOutcome, execute_spec, format_dsl_diagnostics_json, inspect_dsl, parse_dsl,
+    primary_static_result,
 };
 use voigt::element::audit_mesh_quality;
 use voigt::error::Result;
 use voigt::export::{
-    executed_simulation_to_json, write_html_for_executed, write_vtu_for_executed,
+    executed_simulation_to_json, write_bytes_ensuring_dir, write_html_for_executed,
+    write_vtu_for_executed,
 };
 use voigt::geometry::{TriMesh, builtin_part};
 use voigt::harmonic::evaluate_fatigue;
@@ -83,51 +85,20 @@ fn run_cli() -> Result<()> {
                     if want_json {
                         println!("{}", format_dsl_diagnostics_json(&diag));
                     } else {
-                        println!("Model: {} (DSL: {})", diag.name, target);
-                        if let Some(bb) = diag.bbox_mm {
-                            println!(
-                                "  Geometry: {} ({}) | bbox={:.2}x{:.2}x{:.2} mm",
-                                diag.geometry_kind, diag.geometry_source, bb[0], bb[1], bb[2]
-                            );
-                        } else {
-                            println!(
-                                "  Geometry: {} ({})",
-                                diag.geometry_kind, diag.geometry_source
-                            );
-                        }
+                        let bb_str = diag
+                            .bbox_mm
+                            .map(|bb| format!(" | bbox={:.2}x{:.2}x{:.2} mm", bb[0], bb[1], bb[2]))
+                            .unwrap_or_default();
                         println!(
-                            "  Mesh: {} (h={:.2} mm, snap={}) | est_elems={} est_nodes={} est_dofs={} est_ram={:.0} MB",
-                            diag.element_kind,
-                            diag.cell_size_mm,
-                            diag.surface_snap,
-                            diag.estimated_elements,
-                            diag.estimated_nodes,
-                            diag.estimated_dofs,
-                            diag.estimated_ram_mb
-                        );
-                        println!(
-                            "  Material: {} (ortho={}, regions={:?}) | Solver: {}",
-                            diag.material_id,
-                            diag.is_orthotropic,
-                            diag.region_materials,
-                            diag.solver_kind
-                        );
-                        println!(
-                            "  BCs ({}): {:?} | Loads ({}): {:?} | Loadcases: {:?}",
-                            diag.boundary_conditions.len(),
-                            diag.boundary_conditions,
-                            diag.loads.len(),
-                            diag.loads,
-                            diag.loadcases
-                        );
-                        println!(
-                            "  Options: scl={} fatigue={} adaptive={} | Source: {} lines, {} tokens, {} bytes",
-                            diag.scl_count,
-                            diag.has_fatigue,
-                            diag.has_adaptive,
-                            diag.line_count,
-                            diag.token_count,
-                            diag.byte_count
+                            "Model: {} (DSL: {})\n  Geometry: {} ({}){}\n  Mesh: {} (h={:.2} mm, snap={}) | est_elems={} est_nodes={} est_dofs={} est_ram={:.0} MB\n  Material: {} (ortho={}, regions={:?}) | Solver: {}\n  BCs ({}): {:?} | Loads ({}): {:?} | Loadcases: {:?}\n  Options: scl={} fatigue={} adaptive={} | Source: {} lines, {} tokens, {} bytes",
+                            diag.name, target, diag.geometry_kind, diag.geometry_source, bb_str,
+                            diag.element_kind, diag.cell_size_mm, diag.surface_snap,
+                            diag.estimated_elements, diag.estimated_nodes, diag.estimated_dofs, diag.estimated_ram_mb,
+                            diag.material_id, diag.is_orthotropic, diag.region_materials, diag.solver_kind,
+                            diag.boundary_conditions.len(), diag.boundary_conditions,
+                            diag.loads.len(), diag.loads, diag.loadcases,
+                            diag.scl_count, diag.has_fatigue, diag.has_adaptive,
+                            diag.line_count, diag.token_count, diag.byte_count
                         );
                     }
                     return Ok(());
@@ -171,7 +142,7 @@ fn run_cli() -> Result<()> {
         "run" => {
             let file = args
                 .get(2)
-                .ok_or_else(|| voigt::error::VoigtError::InvalidInput("Usage: voigt run <model.vgt> [--out-png ...] [--out-vtu ...] [--out-json ...] [--out-stl ...]".into()))?;
+                .ok_or_else(|| voigt::error::VoigtError::inv("Usage: voigt run <model.vgt> [--out-png ...] [--out-vtu ...] [--out-json ...] [--out-stl ...]"))?;
             let path = Path::new(file);
             let dsl_text = fs::read_to_string(path)?;
             let spec = parse_dsl(&dsl_text)?;
@@ -448,14 +419,17 @@ fn run_cli() -> Result<()> {
                 }
                 SimulationOutcome::RandomVibration(rv) => {
                     println!(
-                        "  [Random Vib PSD] in={:.2} Grms | out={:.2} Grms | 1s/3s_disp={:.3}/{:.3} mm | 3s_VM={:.2} MPa | FoS_3s={:.2}x | Steinberg_D={:.4} ({:.1} ms)",
+                        "  [Random Vib PSD] in={:.2} Grms | out={:.2} Grms | 1s/3s_disp={:.3}/{:.3} mm | 3s_VM={:.2} MPa | FoS_3s={:.2}x | Dirlik={:.1}h Steinberg={:.1}h Rayleigh={:.1}h (gamma={:.3}, {:.1} ms)",
                         rv.input_grms,
                         rv.max_accel_1sigma_g,
                         rv.max_disp_1sigma_m * 1e3,
                         rv.max_disp_3sigma_m * 1e3,
                         rv.max_vm_3sigma_pa * 1e-6,
                         rv.steinberg.fos_3sigma,
-                        rv.steinberg.total_damage,
+                        rv.psd_fatigue.dirlik_life_h,
+                        rv.psd_fatigue.steinberg_life_h,
+                        rv.psd_fatigue.rayleigh_life_h,
+                        rv.psd_fatigue.irregularity_gamma,
                         rv.solve_time_ms
                     );
                 }
@@ -572,20 +546,8 @@ fn run_cli() -> Result<()> {
                 );
             }
             if let Some(f_spec) = exec.spec.fatigue {
-                let peak_vm = match &exec.outcome {
-                    SimulationOutcome::Static(r) => Some(r.max_von_mises),
-                    SimulationOutcome::NonlinearStatic(nl) => Some(nl.static_result.max_von_mises),
-                    SimulationOutcome::Plastic(pl) => Some(pl.static_result.max_von_mises),
-                    SimulationOutcome::ThermoElastic(_, st) => Some(st.max_von_mises),
-                    SimulationOutcome::ElectroThermal(et) => {
-                        et.static_result.as_ref().map(|st| st.max_von_mises)
-                    }
-                    SimulationOutcome::TopOpt(tp) => Some(tp.optimized_static.max_von_mises),
-                    SimulationOutcome::ParamOptimize(po) => Some(po.optimized_static.max_von_mises),
-                    _ => None,
-                };
-                if let Some(vm) = peak_vm {
-                    let fres = evaluate_fatigue(&exec.material, vm, f_spec);
+                if let Some(r) = primary_static_result(&exec.outcome) {
+                    let fres = evaluate_fatigue(&exec.material, r.max_von_mises, f_spec);
                     println!(
                         "  [Fatigue S-N] Goodman FoS={:.2}x | Soderberg FoS={:.2}x | life={} (R={:.2})",
                         fres.goodman_fos,
@@ -614,25 +576,15 @@ fn run_cli() -> Result<()> {
             }
             if let Some(ref p) = out_json {
                 let report_json = executed_simulation_to_json(&exec);
-                let path_j = PathBuf::from(p);
-                if let Some(par) = path_j.parent() {
-                    if !par.as_os_str().is_empty() {
-                        fs::create_dir_all(par)?;
-                    }
-                }
-                fs::write(path_j, report_json.to_json_pretty())?;
+                write_bytes_ensuring_dir(Path::new(p), report_json.to_json_pretty().as_bytes())?;
             }
         }
         "diff" => {
             let old_file = args.get(2).ok_or_else(|| {
-                voigt::error::VoigtError::InvalidInput(
-                    "Usage: voigt diff <old.vgt> <new.vgt> [--json]".into(),
-                )
+                voigt::error::VoigtError::inv("Usage: voigt diff <old.vgt> <new.vgt> [--json]")
             })?;
             let new_file = args.get(3).ok_or_else(|| {
-                voigt::error::VoigtError::InvalidInput(
-                    "Usage: voigt diff <old.vgt> <new.vgt> [--json]".into(),
-                )
+                voigt::error::VoigtError::inv("Usage: voigt diff <old.vgt> <new.vgt> [--json]")
             })?;
             let p_old = Path::new(old_file);
             let p_new = Path::new(new_file);
@@ -643,63 +595,19 @@ fn run_cli() -> Result<()> {
                 println!("{}", diff.to_json().to_json_pretty());
             } else {
                 println!(
-                    "=== VOIGT DESIGN DIFF: {} -> {} [{}] ===",
-                    diff.model_old,
-                    diff.model_new,
-                    diff.status.as_str()
-                );
-                println!(
-                    "Verdict:  {} -> {}",
-                    diff.verdict_old.as_str(),
-                    diff.verdict_new.as_str()
-                );
-                println!(
-                    "Material: {} -> {}{}",
-                    diff.material_old,
-                    diff.material_new,
-                    if diff.material_changed { " (CHANGED)" } else { "" }
-                );
-                println!(
-                    "Mesh:     {} elems ({} nodes) -> {} elems ({} nodes)",
-                    diff.elements_old, diff.nodes_old, diff.elements_new, diff.nodes_new
-                );
-                println!(
-                    "Mass:     {:.4} -> {:.4} kg ({:+.4} kg, {:+.2}%)",
+                    "=== VOIGT DESIGN DIFF: {} -> {} [{}] ===\nVerdict:  {} -> {}\nMaterial: {} -> {}{}\nMesh:     {} elems ({} nodes) -> {} elems ({} nodes)\nMass:     {:.4} -> {:.4} kg ({:+.4} kg, {:+.2}%)",
+                    diff.model_old, diff.model_new, diff.status.as_str(),
+                    diff.verdict_old.as_str(), diff.verdict_new.as_str(),
+                    diff.material_old, diff.material_new,
+                    if diff.material_changed { " (CHANGED)" } else { "" },
+                    diff.elements_old, diff.nodes_old, diff.elements_new, diff.nodes_new,
                     diff.mass_old_kg, diff.mass_new_kg, diff.mass_delta_kg, diff.mass_delta_pct
                 );
-                if let (Some(o), Some(n), Some(d)) = (
-                    diff.max_vm_old_mpa,
-                    diff.max_vm_new_mpa,
-                    diff.max_vm_delta_mpa,
-                ) {
-                    println!("Max VM:   {o:.2} -> {n:.2} MPa ({d:+.2} MPa)");
-                }
-                if let (Some(o), Some(n), Some(d)) =
-                    (diff.min_fos_old, diff.min_fos_new, diff.min_fos_delta)
-                {
-                    println!("Min FoS:  {o:.2}x -> {n:.2}x ({d:+.2}x)");
-                }
-                if let (Some(o), Some(n), Some(d)) = (
-                    diff.max_disp_old_mm,
-                    diff.max_disp_new_mm,
-                    diff.max_disp_delta_mm,
-                ) {
-                    println!("Max Disp: {o:.4} -> {n:.4} mm ({d:+.4} mm)");
-                }
-                if let (Some(o), Some(n), Some(d)) = (
-                    diff.zz_error_old_pct,
-                    diff.zz_error_new_pct,
-                    diff.zz_error_delta_pct,
-                ) {
-                    println!("ZZ Error: {o:.2}% -> {n:.2}% ({d:+.2}%)");
-                }
-                if let (Some(o), Some(n), Some(d)) = (
-                    diff.first_freq_old_hz,
-                    diff.first_freq_new_hz,
-                    diff.first_freq_delta_hz,
-                ) {
-                    println!("Mode 1:   {o:.2} -> {n:.2} Hz ({d:+.2} Hz)");
-                }
+                print_diff_opt("Max VM:  ", diff.max_vm_old_mpa, diff.max_vm_new_mpa, diff.max_vm_delta_mpa, " MPa", 2);
+                print_diff_opt("Min FoS: ", diff.min_fos_old, diff.min_fos_new, diff.min_fos_delta, "x", 2);
+                print_diff_opt("Max Disp:", diff.max_disp_old_mm, diff.max_disp_new_mm, diff.max_disp_delta_mm, " mm", 4);
+                print_diff_opt("ZZ Error:", diff.zz_error_old_pct, diff.zz_error_new_pct, diff.zz_error_delta_pct, "%", 2);
+                print_diff_opt("Mode 1:  ", diff.first_freq_old_hz, diff.first_freq_new_hz, diff.first_freq_delta_hz, " Hz", 2);
                 for r in &diff.reasons {
                     println!("  * {r}");
                 }
@@ -708,7 +616,7 @@ fn run_cli() -> Result<()> {
         "eval" => {
             let file = args
                 .get(2)
-                .ok_or_else(|| voigt::error::VoigtError::InvalidInput("Usage: voigt eval <model.vgt> [--json]".into()))?;
+                .ok_or_else(|| voigt::error::VoigtError::inv("Usage: voigt eval <model.vgt> [--json]"))?;
             let path = Path::new(file);
             let dsl_text = fs::read_to_string(path)?;
             let spec = parse_dsl(&dsl_text)?;
@@ -823,17 +731,22 @@ fn run_cli() -> Result<()> {
             run_scale_benchmarks(scale)?;
         }
         "help" | "--help" | "-h" => {
-            println!("Voigt {} — Pure-Rust AI-Native Headless 3D FEA Engine", voigt::VERSION);
-            println!("Usage: voigt <command> [options]\n");
-            println!("Commands:");
-            println!("  run <file.vgt>      Run DSL simulation (--out-png, --out-html, --out-vtu, --out-json, --out-stl)");
-            println!("  eval <file.vgt>     Run deterministic AI structural audit & redesign advisor (--json)");
-            println!("  diff <old.vgt> <new.vgt>  Compare two FEA revisions for CI sign-off (--json)");
-            println!("  inspect <target>    Inspect STL/OBJ/STEP(.stp)/bary file or built-in parametric part");
-            println!("  bench [10k|50k|200k|all]  Run 10k/50k/200k DOF scaling & analytical accuracy benchmarks");
-            println!("  materials           List 14 built-in engineering materials (isotropic & 3D orthotropic SI)");
-            println!("  mcp                 Start Slim 5-Tool JSON-RPC 2.0 MCP server on stdio");
-            println!("  version             Print Voigt version");
+            println!(
+                concat!(
+                    "Voigt {} — Pure-Rust AI-Native Headless 3D FEA Engine\n",
+                    "Usage: voigt <command> [options]\n\n",
+                    "Commands:\n",
+                    "  run <file.vgt>      Run DSL simulation (--out-png, --out-html, --out-vtu, --out-json, --out-stl)\n",
+                    "  eval <file.vgt>     Run deterministic AI structural audit & redesign advisor (--json)\n",
+                    "  diff <old.vgt> <new.vgt>  Compare two FEA revisions for CI sign-off (--json)\n",
+                    "  inspect <target>    Inspect .vgt/STL/OBJ/STEP(.stp)/bary file or built-in parametric part\n",
+                    "  bench [10k|50k|200k|all]  Run 10k/50k/200k DOF scaling & analytical accuracy benchmarks\n",
+                    "  materials           List 18 built-in engineering materials (isotropic, orthotropic, hyperelastic SI)\n",
+                    "  mcp                 Start Slim 5-Tool JSON-RPC 2.0 MCP server on stdio\n",
+                    "  version             Print Voigt version"
+                ),
+                voigt::VERSION
+            );
         }
         other => {
             eprintln!("Unknown command: {other}. Run `voigt help` for usage.");
@@ -841,6 +754,20 @@ fn run_cli() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[inline(never)]
+fn print_diff_opt(
+    label: &str,
+    old: Option<f64>,
+    new: Option<f64>,
+    delta: Option<f64>,
+    unit: &str,
+    prec: usize,
+) {
+    if let (Some(o), Some(n), Some(d)) = (old, new, delta) {
+        println!("{label} {o:.prec$}{unit} -> {n:.prec$}{unit} ({d:+.prec$}{unit})");
+    }
 }
 
 fn flag_value(args: &[String], flag: &str) -> Option<String> {

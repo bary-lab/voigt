@@ -294,9 +294,9 @@ fn precompute_kinematics(
                 ];
                 let (j_inv, det) = jacobian_from_dn(&p, &dn_ref)
                     .inverse()
-                    .ok_or_else(|| VoigtError::Mesh("Degenerate TET4 in plastic solver".into()))?;
+                    .ok_or_else(|| VoigtError::mesh("Degenerate TET4 in plastic solver"))?;
                 if det <= 0.0 {
-                    return Err(VoigtError::Mesh("Inverted TET4 in plastic solver".into()));
+                    return Err(VoigtError::mesh("Inverted TET4 in plastic solver"));
                 }
                 let vol = det / 6.0;
                 let grads: Vec<[f64; 3]> = dn_ref.iter().map(|&dn| j_inv.mul_vec(dn)).collect();
@@ -320,10 +320,10 @@ fn precompute_kinematics(
                 for (gp, w) in tet_gauss_4() {
                     let (_, dn) = tet10_shape(gp[0], gp[1], gp[2]);
                     let (j_inv, det) = jacobian_from_dn(&p, &dn).inverse().ok_or_else(|| {
-                        VoigtError::Mesh("Degenerate TET10 in plastic solver".into())
+                        VoigtError::mesh("Degenerate TET10 in plastic solver")
                     })?;
                     if det <= 0.0 {
-                        return Err(VoigtError::Mesh("Inverted TET10 in plastic solver".into()));
+                        return Err(VoigtError::mesh("Inverted TET10 in plastic solver"));
                     }
                     let wt = det * w;
                     vol += wt;
@@ -354,10 +354,10 @@ fn precompute_kinematics(
                     let zeta = zi * GAUSS_2_PTS[1];
                     let (_, dn) = hex8_shape(xi, eta, zeta);
                     let (j_inv, det) = jacobian_from_dn(&p, &dn).inverse().ok_or_else(|| {
-                        VoigtError::Mesh("Degenerate HEX8 in plastic solver".into())
+                        VoigtError::mesh("Degenerate HEX8 in plastic solver")
                     })?;
                     if det <= 0.0 {
-                        return Err(VoigtError::Mesh("Inverted HEX8 in plastic solver".into()));
+                        return Err(VoigtError::mesh("Inverted HEX8 in plastic solver"));
                     }
                     vol += det;
                     weights.push(det);
@@ -521,7 +521,7 @@ pub(crate) fn build_nodal_csr_pattern(mesh: &VolumeMesh) -> (Vec<Vec<usize>>, Ve
         }
     }
     for nbrs in &mut node_nbrs {
-        nbrs.sort_unstable();
+        crate::math::compact_sort_usize(nbrs);
         nbrs.dedup();
     }
 
@@ -666,7 +666,7 @@ pub fn solve_plastic(mesh: &VolumeMesh, problem: &PlasticProblem) -> Result<Plas
     let n_dof = 3 * n_nodes;
     let n_elem = mesh.num_elements();
     if n_elem == 0 || n_nodes == 0 {
-        return Err(VoigtError::Mesh("Cannot run plastic solve on empty mesh".into()));
+        return Err(VoigtError::mesh("Cannot run plastic solve on empty mesh"));
     }
 
     let t_total = Timer::now();
@@ -1371,12 +1371,10 @@ pub fn solve_creep(mesh: &VolumeMesh, problem: &CreepProblem) -> Result<CreepRes
     let n_elem = mesh.num_elements();
     let n_dof = 3 * n_nodes;
     if n_nodes == 0 || n_elem == 0 {
-        return Err(VoigtError::Mesh("Cannot run creep solver on empty mesh".into()));
+        return Err(VoigtError::mesh("Cannot run creep solver on empty mesh"));
     }
     if !(problem.config.duration_hours.is_finite() && problem.config.duration_hours > 0.0) {
-        return Err(VoigtError::InvalidInput(
-            "Creep duration_hours must be positive finite".into(),
-        ));
+        return Err(VoigtError::inv("Creep duration_hours must be positive finite"));
     }
 
     let base_c = material_creep_props(&problem.material);

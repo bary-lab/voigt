@@ -71,42 +71,42 @@ pub fn handle_mcp_message(line: &str) -> Option<JsonValue> {
     }
 }
 
+#[inline(never)]
 fn jsonrpc_ok(id: JsonValue, result: JsonValue) -> JsonValue {
     let mut m = BTreeMap::new();
-    m.insert("jsonrpc".into(), JsonValue::String("2.0".into()));
-    m.insert("id".into(), id);
-    m.insert("result".into(), result);
+    j_str(&mut m, "jsonrpc", "2.0");
+    j_val(&mut m, "id", id);
+    j_val(&mut m, "result", result);
     JsonValue::Object(m)
 }
 
+#[inline(never)]
 fn jsonrpc_error(id: JsonValue, code: i32, msg: &str) -> JsonValue {
     let mut err = BTreeMap::new();
-    err.insert("code".into(), JsonValue::Number(code as f64));
-    err.insert("message".into(), JsonValue::String(msg.into()));
+    j_num(&mut err, "code", code as f64);
+    j_str(&mut err, "message", msg);
     let mut m = BTreeMap::new();
-    m.insert("jsonrpc".into(), JsonValue::String("2.0".into()));
-    m.insert("id".into(), id);
-    m.insert("error".into(), JsonValue::Object(err));
+    j_str(&mut m, "jsonrpc", "2.0");
+    j_val(&mut m, "id", id);
+    j_val(&mut m, "error", JsonValue::Object(err));
     JsonValue::Object(m)
 }
 
+#[inline(never)]
 fn mcp_initialize_result() -> JsonValue {
     let mut info = BTreeMap::new();
-    info.insert("name".into(), JsonValue::String("voigt-fea-mcp".into()));
-    info.insert("version".into(), JsonValue::String(crate::VERSION.into()));
+    j_str(&mut info, "name", "voigt-fea-mcp");
+    j_str(&mut info, "version", crate::VERSION);
 
     let mut tools_cap = BTreeMap::new();
-    tools_cap.insert("listChanged".into(), JsonValue::Bool(false));
+    j_bool(&mut tools_cap, "listChanged", false);
     let mut caps = BTreeMap::new();
-    caps.insert("tools".into(), JsonValue::Object(tools_cap));
+    j_val(&mut caps, "tools", JsonValue::Object(tools_cap));
 
     let mut res = BTreeMap::new();
-    res.insert(
-        "protocolVersion".into(),
-        JsonValue::String("2024-11-05".into()),
-    );
-    res.insert("serverInfo".into(), JsonValue::Object(info));
-    res.insert("capabilities".into(), JsonValue::Object(caps));
+    j_str(&mut res, "protocolVersion", "2024-11-05");
+    j_val(&mut res, "serverInfo", JsonValue::Object(info));
+    j_val(&mut res, "capabilities", JsonValue::Object(caps));
     JsonValue::Object(res)
 }
 
@@ -197,11 +197,11 @@ fn mcp_text_result(payload: JsonValue) -> JsonValue {
 }
 
 fn handle_tool_call(params: Option<&JsonValue>) -> Result<JsonValue> {
-    let params = params.ok_or_else(|| VoigtError::InvalidInput("Missing tools/call params".into()))?;
+    let params = params.ok_or_else(|| VoigtError::inv("Missing tools/call params"))?;
     let name = params
         .get("name")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| VoigtError::InvalidInput("Missing tool name".into()))?;
+        .ok_or_else(|| VoigtError::inv("Missing tool name"))?;
     let args = params.get("arguments").unwrap_or(&JsonValue::Null);
 
     let payload = match name {
@@ -223,10 +223,10 @@ fn tool_inspect(args: &JsonValue) -> Result<JsonValue> {
     let target = args
         .get("target")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| VoigtError::InvalidInput("voigt_inspect requires 'target'".into()))?;
+        .ok_or_else(|| VoigtError::inv("voigt_inspect requires 'target'"))?;
 
     let mut m = BTreeMap::new();
-    m.insert("target".into(), JsonValue::String(target.into()));
+    j_str(&mut m, "target", target);
     let path = Path::new(target);
     if path.exists() {
         let ext = path
@@ -253,13 +253,14 @@ fn tool_inspect(args: &JsonValue) -> Result<JsonValue> {
             }
         };
         let a = tri.audit();
-        m.insert("source".into(), JsonValue::String("file".into()));
-        m.insert("vertices".into(), JsonValue::Number(a.num_vertices as f64));
-        m.insert("triangles".into(), JsonValue::Number(a.num_triangles as f64));
-        m.insert("watertight".into(), JsonValue::Bool(a.is_watertight));
+        j_str(&mut m, "source", "file");
+        j_num(&mut m, "vertices", a.num_vertices as f64);
+        j_num(&mut m, "triangles", a.num_triangles as f64);
+        j_bool(&mut m, "watertight", a.is_watertight);
         if !step_holes.is_empty() {
-            m.insert(
-                "named_holes".into(),
+            j_val(
+                &mut m,
+                "named_holes",
                 JsonValue::Array(
                     step_holes
                         .into_iter()
@@ -269,14 +270,16 @@ fn tool_inspect(args: &JsonValue) -> Result<JsonValue> {
             );
         }
         if !step_faces.is_empty() {
-            m.insert(
-                "step_named_faces".into(),
+            j_val(
+                &mut m,
+                "step_named_faces",
                 JsonValue::Array(step_faces.into_iter().map(JsonValue::String).collect()),
             );
         }
         let sz = a.bbox.size();
-        m.insert(
-            "size_mm".into(),
+        j_val(
+            &mut m,
+            "size_mm",
             JsonValue::Array(vec![
                 JsonValue::Number((sz.x * 1e3 * 100.0).round() / 100.0),
                 JsonValue::Number((sz.y * 1e3 * 100.0).round() / 100.0),
@@ -286,18 +289,20 @@ fn tool_inspect(args: &JsonValue) -> Result<JsonValue> {
     } else {
         let part = builtin_part(target)?;
         let sz = part.bbox.size();
-        m.insert("source".into(), JsonValue::String("parametric_builtin".into()));
-        m.insert("name".into(), JsonValue::String(part.name));
-        m.insert(
-            "size_mm".into(),
+        j_str(&mut m, "source", "parametric_builtin");
+        j_str(&mut m, "name", &part.name);
+        j_val(
+            &mut m,
+            "size_mm",
             JsonValue::Array(vec![
                 JsonValue::Number((sz.x * 1e3 * 100.0).round() / 100.0),
                 JsonValue::Number((sz.y * 1e3 * 100.0).round() / 100.0),
                 JsonValue::Number((sz.z * 1e3 * 100.0).round() / 100.0),
             ]),
         );
-        m.insert(
-            "named_holes".into(),
+        j_val(
+            &mut m,
+            "named_holes",
             JsonValue::Array(
                 part.holes
                     .into_iter()
@@ -306,17 +311,19 @@ fn tool_inspect(args: &JsonValue) -> Result<JsonValue> {
             ),
         );
     }
-    m.insert(
-        "semantic_faces".into(),
+    j_val(
+        &mut m,
+        "semantic_faces",
         JsonValue::Array(
-            ["left", "right", "top", "bottom", "front", "back", "fins", "all"]
-                .into_iter()
+            "left,right,top,bottom,front,back,fins,all"
+                .split(',')
                 .map(|s| JsonValue::String(s.into()))
                 .collect(),
         ),
     );
-    m.insert(
-        "available_materials".into(),
+    j_val(
+        &mut m,
+        "available_materials",
         JsonValue::Array(
             builtin_materials()
                 .into_iter()
@@ -331,7 +338,7 @@ fn tool_mesh(args: &JsonValue) -> Result<JsonValue> {
     let target = args
         .get("target")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| VoigtError::InvalidInput("voigt_mesh requires 'target'".into()))?;
+        .ok_or_else(|| VoigtError::inv("voigt_mesh requires 'target'"))?;
     let elem_str = args
         .get("element")
         .and_then(|v| v.as_str())
@@ -385,7 +392,7 @@ fn tool_solve(args: &JsonValue) -> Result<JsonValue> {
     let dsl = args
         .get("dsl")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| VoigtError::InvalidInput("voigt_solve requires 'dsl'".into()))?;
+        .ok_or_else(|| VoigtError::inv("voigt_solve requires 'dsl'"))?;
     let spec = parse_dsl(dsl)?;
     let exec = execute_spec(spec, None)?;
 
@@ -415,11 +422,11 @@ fn tool_render(args: &JsonValue) -> Result<JsonValue> {
     let dsl = args
         .get("dsl")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| VoigtError::InvalidInput("voigt_render requires 'dsl'".into()))?;
+        .ok_or_else(|| VoigtError::inv("voigt_render requires 'dsl'"))?;
     let out_png = args
         .get("out_png")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| VoigtError::InvalidInput("voigt_render requires 'out_png'".into()))?;
+        .ok_or_else(|| VoigtError::inv("voigt_render requires 'out_png'"))?;
     let cm = match args
         .get("colormap")
         .and_then(|v| v.as_str())
@@ -438,9 +445,9 @@ fn tool_render(args: &JsonValue) -> Result<JsonValue> {
     render_executed_png(Path::new(out_png), &exec, ViewAngle::default(), cm)?;
 
     let mut m = BTreeMap::new();
-    m.insert("status".into(), JsonValue::String("rendered".into()));
-    m.insert("out_png".into(), JsonValue::String(out_png.into()));
-    m.insert("resolution".into(), JsonValue::String("1600x960".into()));
+    j_str(&mut m, "status", "rendered");
+    j_str(&mut m, "out_png", out_png);
+    j_str(&mut m, "resolution", "1600x960");
     Ok(JsonValue::Object(m))
 }
 
@@ -448,7 +455,7 @@ fn tool_eval(args: &JsonValue) -> Result<JsonValue> {
     let dsl = args
         .get("dsl")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| VoigtError::InvalidInput("voigt_eval requires 'dsl'".into()))?;
+        .ok_or_else(|| VoigtError::inv("voigt_eval requires 'dsl'"))?;
     let spec = parse_dsl(dsl)?;
     let exec = execute_spec(spec, None)?;
     Ok(audit_executed_simulation(&exec).to_json())

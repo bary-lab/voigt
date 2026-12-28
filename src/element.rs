@@ -190,7 +190,7 @@ pub fn element_structural_stiffness(
             ];
             let j = jacobian_from_dn(&p, &dn_ref);
             let Some((j_inv, det)) = j.inverse() else {
-                return Err(VoigtError::Mesh("Degenerate zero-volume TET4 element".into()));
+                return Err(VoigtError::mesh("Degenerate zero-volume TET4 element"));
             };
             if det <= 0.0 {
                 return Err(VoigtError::Mesh(format!(
@@ -218,9 +218,7 @@ pub fn element_structural_stiffness(
                 let (_, dn) = tet10_shape(gp[0], gp[1], gp[2]);
                 let j = jacobian_from_dn(&p, &dn);
                 let Some((j_inv, det)) = j.inverse() else {
-                    return Err(VoigtError::Mesh(
-                        "Degenerate zero-Jacobian TET10 element".into(),
-                    ));
+                    return Err(VoigtError::mesh("Degenerate zero-Jacobian TET10 element"));
                 };
                 if det <= 0.0 {
                     return Err(VoigtError::Mesh(format!(
@@ -252,9 +250,7 @@ pub fn element_structural_stiffness(
                             let (_, dn) = hex8_shape(xi, eta, zeta);
                             let j = jacobian_from_dn(&p, &dn);
                             let Some((j_inv, det)) = j.inverse() else {
-                                return Err(VoigtError::Mesh(
-                                    "Degenerate zero-Jacobian HEX8 element".into(),
-                                ));
+                                return Err(VoigtError::mesh("Degenerate zero-Jacobian HEX8 element"));
                             };
                             if det <= 0.0 {
                                 return Err(VoigtError::Mesh(format!(
@@ -283,9 +279,7 @@ pub fn element_structural_stiffness(
             let (_, dn0) = hex8_shape(0.0, 0.0, 0.0);
             let j0 = jacobian_from_dn(&p, &dn0);
             let Some((j0_inv, det0)) = j0.inverse() else {
-                return Err(VoigtError::Mesh(
-                    "Degenerate center Jacobian in HEX8 element".into(),
-                ));
+                return Err(VoigtError::mesh("Degenerate center Jacobian in HEX8 element"));
             };
             if det0 <= 0.0 {
                 return Err(VoigtError::Mesh(format!(
@@ -302,7 +296,7 @@ pub fn element_structural_stiffness(
                         let (_, dn) = hex8_shape(xi, eta, zeta);
                         let j = jacobian_from_dn(&p, &dn);
                         let Some((j_inv, det)) = j.inverse() else {
-                            return Err(VoigtError::Mesh("Degenerate HEX8 Gauss Jacobian".into()));
+                            return Err(VoigtError::mesh("Degenerate HEX8 Gauss Jacobian"));
                         };
                         if det <= 0.0 {
                             return Err(VoigtError::Mesh(format!(
@@ -404,7 +398,7 @@ pub fn element_thermal_load(
             ];
             let (j_inv, det) = jacobian_from_dn(&p, &dn_ref)
                 .inverse()
-                .ok_or_else(|| VoigtError::Mesh("Degenerate TET4 in thermal load".into()))?;
+                .ok_or_else(|| VoigtError::mesh("Degenerate TET4 in thermal load"))?;
             let vol = det / 6.0;
             let dt_avg =
                 0.25 * (nodal_delta_t[n[0]] + nodal_delta_t[n[1]] + nodal_delta_t[n[2]] + nodal_delta_t[n[3]]);
@@ -422,7 +416,7 @@ pub fn element_thermal_load(
                 let (sf, dn) = tet10_shape(gp[0], gp[1], gp[2]);
                 let (j_inv, det) = jacobian_from_dn(&p, &dn)
                     .inverse()
-                    .ok_or_else(|| VoigtError::Mesh("Degenerate TET10 in thermal load".into()))?;
+                    .ok_or_else(|| VoigtError::mesh("Degenerate TET10 in thermal load"))?;
                 let mut dt = 0.0;
                 for i in 0..10 {
                     dt += sf[i] * nodal_delta_t[n[i]];
@@ -444,7 +438,7 @@ pub fn element_thermal_load(
                         let (j_inv, det) = jacobian_from_dn(&p, &dn)
                             .inverse()
                             .ok_or_else(|| {
-                                VoigtError::Mesh("Degenerate HEX8 in thermal load".into())
+                                VoigtError::mesh("Degenerate HEX8 in thermal load")
                             })?;
                         let mut dt = 0.0;
                         for i in 0..8 {
@@ -481,7 +475,7 @@ pub fn element_structural_mass(
             ];
             let det = jacobian_from_dn(&p, &dn_ref).det();
             if det <= 0.0 {
-                return Err(VoigtError::Mesh("Invalid TET4 volume in mass matrix".into()));
+                return Err(VoigtError::mesh("Invalid TET4 volume in mass matrix"));
             }
             let vol = det / 6.0;
             let mass = rho * vol;
@@ -507,7 +501,7 @@ pub fn element_structural_mass(
                 let (sf, dn) = tet10_shape(gp[0], gp[1], gp[2]);
                 let det = jacobian_from_dn(&p, &dn).det();
                 if det <= 0.0 {
-                    return Err(VoigtError::Mesh("Invalid TET10 Jacobian in mass matrix".into()));
+                    return Err(VoigtError::mesh("Invalid TET10 Jacobian in mass matrix"));
                 }
                 let wt = rho * det * w;
                 vol += det * w;
@@ -556,7 +550,7 @@ pub fn element_structural_mass(
                         let (sf, dn) = hex8_shape(xi, eta, zeta);
                         let det = jacobian_from_dn(&p, &dn).det();
                         if det <= 0.0 {
-                            return Err(VoigtError::Mesh("Invalid HEX8 Jacobian in mass matrix".into()));
+                            return Err(VoigtError::mesh("Invalid HEX8 Jacobian in mass matrix"));
                         }
                         let wt = rho * det;
                         vol += det;
@@ -605,9 +599,7 @@ pub fn element_centrifugal_load(
 ) -> Result<Vec<f64>> {
     let a_hat = axis.normalized();
     if a_hat.norm() < 0.5 {
-        return Err(VoigtError::InvalidInput(
-            "Centrifugal rotation axis must be non-zero".into(),
-        ));
+        return Err(VoigtError::inv("Centrifugal rotation axis must be non-zero"));
     }
     let coeff = rho * omega_rad_s * omega_rad_s;
     let body_at = |x: Vec3| -> Vec3 {
@@ -627,9 +619,7 @@ pub fn element_centrifugal_load(
             ];
             let det = jacobian_from_dn(&p, &dn_ref).det();
             if det <= 0.0 {
-                return Err(VoigtError::Mesh(
-                    "Invalid TET4 Jacobian in centrifugal load".into(),
-                ));
+                return Err(VoigtError::mesh("Invalid TET4 Jacobian in centrifugal load"));
             }
             let mut f = vec![0.0; 12];
             for (gp, w) in tet_gauss_4() {
@@ -656,9 +646,7 @@ pub fn element_centrifugal_load(
                 let (sf, dn) = tet10_shape(gp[0], gp[1], gp[2]);
                 let det = jacobian_from_dn(&p, &dn).det();
                 if det <= 0.0 {
-                    return Err(VoigtError::Mesh(
-                        "Invalid TET10 Jacobian in centrifugal load".into(),
-                    ));
+                    return Err(VoigtError::mesh("Invalid TET10 Jacobian in centrifugal load"));
                 }
                 let mut x = Vec3::ZERO;
                 for (&s, &pi) in sf.iter().zip(p.iter()) {
@@ -684,9 +672,7 @@ pub fn element_centrifugal_load(
                         let (sf, dn) = hex8_shape(xi, eta, zeta);
                         let det = jacobian_from_dn(&p, &dn).det();
                         if det <= 0.0 {
-                            return Err(VoigtError::Mesh(
-                                "Invalid HEX8 Jacobian in centrifugal load".into(),
-                            ));
+                            return Err(VoigtError::mesh("Invalid HEX8 Jacobian in centrifugal load"));
                         }
                         let mut x = Vec3::ZERO;
                         for (&s, &pi) in sf.iter().zip(p.iter()) {
@@ -725,9 +711,9 @@ pub fn element_thermal_matrices(
             ];
             let (j_inv, det) = jacobian_from_dn(&p, &dn_ref)
                 .inverse()
-                .ok_or_else(|| VoigtError::Mesh("Degenerate TET4 in thermal solve".into()))?;
+                .ok_or_else(|| VoigtError::mesh("Degenerate TET4 in thermal solve"))?;
             if det <= 0.0 {
-                return Err(VoigtError::Mesh("Inverted TET4 in thermal solve".into()));
+                return Err(VoigtError::mesh("Inverted TET4 in thermal solve"));
             }
             let vol = det / 6.0;
             let mut grads = [[0.0; 3]; 4];
@@ -757,9 +743,9 @@ pub fn element_thermal_matrices(
                 let (sf, dn) = tet10_shape(gp[0], gp[1], gp[2]);
                 let (j_inv, det) = jacobian_from_dn(&p, &dn)
                     .inverse()
-                    .ok_or_else(|| VoigtError::Mesh("Degenerate TET10 in thermal solve".into()))?;
+                    .ok_or_else(|| VoigtError::mesh("Degenerate TET10 in thermal solve"))?;
                 if det <= 0.0 {
-                    return Err(VoigtError::Mesh("Inverted TET10 in thermal solve".into()));
+                    return Err(VoigtError::mesh("Inverted TET10 in thermal solve"));
                 }
                 let wt = det * w;
                 vol += wt;
@@ -791,10 +777,10 @@ pub fn element_thermal_matrices(
                         let (j_inv, det) = jacobian_from_dn(&p, &dn)
                             .inverse()
                             .ok_or_else(|| {
-                                VoigtError::Mesh("Degenerate HEX8 in thermal solve".into())
+                                VoigtError::mesh("Degenerate HEX8 in thermal solve")
                             })?;
                         if det <= 0.0 {
-                            return Err(VoigtError::Mesh("Inverted HEX8 in thermal solve".into()));
+                            return Err(VoigtError::mesh("Inverted HEX8 in thermal solve"));
                         }
                         vol += det;
                         let mut grads = [[0.0; 3]; 8];
@@ -836,7 +822,7 @@ pub fn element_scalar_volumetric_load(
             ];
             let det = jacobian_from_dn(&p, &dn_ref).det();
             if det <= 0.0 {
-                return Err(VoigtError::Mesh("Invalid TET4 Jacobian in volumetric scalar load".into()));
+                return Err(VoigtError::mesh("Invalid TET4 Jacobian in volumetric scalar load"));
             }
             let vol = det / 6.0;
             let q_each = 0.25 * q_vol * vol;
@@ -850,7 +836,7 @@ pub fn element_scalar_volumetric_load(
                 let (sf, dn) = tet10_shape(gp[0], gp[1], gp[2]);
                 let det = jacobian_from_dn(&p, &dn).det();
                 if det <= 0.0 {
-                    return Err(VoigtError::Mesh("Invalid TET10 Jacobian in volumetric scalar load".into()));
+                    return Err(VoigtError::mesh("Invalid TET10 Jacobian in volumetric scalar load"));
                 }
                 let wt = det * w;
                 vol += wt;
@@ -870,7 +856,7 @@ pub fn element_scalar_volumetric_load(
                         let (sf, dn) = hex8_shape(xi, eta, zeta);
                         let det = jacobian_from_dn(&p, &dn).det();
                         if det <= 0.0 {
-                            return Err(VoigtError::Mesh("Invalid HEX8 Jacobian in volumetric scalar load".into()));
+                            return Err(VoigtError::mesh("Invalid HEX8 Jacobian in volumetric scalar load"));
                         }
                         vol += det;
                         for (dst, &s) in f.iter_mut().zip(sf.iter()) {
@@ -903,9 +889,9 @@ pub fn element_electric_field_and_joule(
             ];
             let (j_inv, det) = jacobian_from_dn(&p, &dn_ref)
                 .inverse()
-                .ok_or_else(|| VoigtError::Mesh("Degenerate TET4 in electric solve".into()))?;
+                .ok_or_else(|| VoigtError::mesh("Degenerate TET4 in electric solve"))?;
             if det <= 0.0 {
-                return Err(VoigtError::Mesh("Inverted TET4 in electric solve".into()));
+                return Err(VoigtError::mesh("Inverted TET4 in electric solve"));
             }
             let vol = det / 6.0;
             let mut grad_v = Vec3::ZERO;
@@ -927,9 +913,9 @@ pub fn element_electric_field_and_joule(
                 let (_, dn) = tet10_shape(gp[0], gp[1], gp[2]);
                 let (j_inv, det) = jacobian_from_dn(&p, &dn)
                     .inverse()
-                    .ok_or_else(|| VoigtError::Mesh("Degenerate TET10 in electric solve".into()))?;
+                    .ok_or_else(|| VoigtError::mesh("Degenerate TET10 in electric solve"))?;
                 if det <= 0.0 {
-                    return Err(VoigtError::Mesh("Inverted TET10 in electric solve".into()));
+                    return Err(VoigtError::mesh("Inverted TET10 in electric solve"));
                 }
                 let wt = det * w;
                 vol += wt;
@@ -956,10 +942,10 @@ pub fn element_electric_field_and_joule(
                         let (j_inv, det) = jacobian_from_dn(&p, &dn)
                             .inverse()
                             .ok_or_else(|| {
-                                VoigtError::Mesh("Degenerate HEX8 in electric solve".into())
+                                VoigtError::mesh("Degenerate HEX8 in electric solve")
                             })?;
                         if det <= 0.0 {
-                            return Err(VoigtError::Mesh("Inverted HEX8 in electric solve".into()));
+                            return Err(VoigtError::mesh("Inverted HEX8 in electric solve"));
                         }
                         vol += det;
                         let mut grad_v = Vec3::ZERO;
@@ -1040,7 +1026,7 @@ pub fn element_stress_recovery(
             ];
             let (j_inv, det) = jacobian_from_dn(&p, &dn_ref)
                 .inverse()
-                .ok_or_else(|| VoigtError::Mesh("Degenerate TET4 in stress recovery".into()))?;
+                .ok_or_else(|| VoigtError::mesh("Degenerate TET4 in stress recovery"))?;
             let vol = det / 6.0;
             let mut grads = [[0.0; 3]; 4];
             for i in 0..4 {
@@ -1059,7 +1045,7 @@ pub fn element_stress_recovery(
             let (sf_c, dn_c) = tet10_shape(0.25, 0.25, 0.25);
             let (j_inv_c, det_c) = jacobian_from_dn(&p, &dn_c)
                 .inverse()
-                .ok_or_else(|| VoigtError::Mesh("Degenerate TET10 in stress recovery".into()))?;
+                .ok_or_else(|| VoigtError::mesh("Degenerate TET10 in stress recovery"))?;
             let mut grads_c = [[0.0; 3]; 10];
             for i in 0..10 {
                 grads_c[i] = j_inv_c.mul_vec(dn_c[i]);
@@ -1109,7 +1095,7 @@ pub fn element_stress_recovery(
             let (_, dn0) = hex8_shape(0.0, 0.0, 0.0);
             let (j0_inv, det0) = jacobian_from_dn(&p, &dn0)
                 .inverse()
-                .ok_or_else(|| VoigtError::Mesh("Degenerate HEX8 in stress recovery".into()))?;
+                .ok_or_else(|| VoigtError::mesh("Degenerate HEX8 in stress recovery"))?;
 
             // Recover internal incompatible DOFs `a` if enabled
             let mut a_dofs = [0.0; 9];
@@ -1406,7 +1392,7 @@ pub fn element_geometric_stiffness(
             ];
             let (j_inv, det) = jacobian_from_dn(&p, &dn_ref)
                 .inverse()
-                .ok_or_else(|| VoigtError::Mesh("Degenerate TET4 in K_G".into()))?;
+                .ok_or_else(|| VoigtError::mesh("Degenerate TET4 in K_G"))?;
             let mut grads = [[0.0; 3]; 4];
             for i in 0..4 {
                 grads[i] = j_inv.mul_vec(dn_ref[i]);
@@ -1422,7 +1408,7 @@ pub fn element_geometric_stiffness(
                 let (_, dn) = tet10_shape(gp[0], gp[1], gp[2]);
                 let (j_inv, det) = jacobian_from_dn(&p, &dn)
                     .inverse()
-                    .ok_or_else(|| VoigtError::Mesh("Degenerate TET10 in K_G".into()))?;
+                    .ok_or_else(|| VoigtError::mesh("Degenerate TET10 in K_G"))?;
                 let mut grads = [[0.0; 3]; 10];
                 for i in 0..10 {
                     grads[i] = j_inv.mul_vec(dn[i]);
@@ -1440,7 +1426,7 @@ pub fn element_geometric_stiffness(
                         let (_, dn) = hex8_shape(xi, eta, zeta);
                         let (j_inv, det) = jacobian_from_dn(&p, &dn)
                             .inverse()
-                            .ok_or_else(|| VoigtError::Mesh("Degenerate HEX8 in K_G".into()))?;
+                            .ok_or_else(|| VoigtError::mesh("Degenerate HEX8 in K_G"))?;
                         let mut grads = [[0.0; 3]; 8];
                         for i in 0..8 {
                             grads[i] = j_inv.mul_vec(dn[i]);

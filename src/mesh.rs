@@ -254,8 +254,9 @@ impl VolumeMesh {
                 Element::Tet4(n) => {
                     for f in &tet_faces {
                         let oriented = vec![n[f[0]], n[f[1]], n[f[2]]];
-                        let mut key = oriented.clone();
-                        key.sort_unstable();
+                        let mut k3 = [oriented[0], oriented[1], oriented[2]];
+                        crate::math::sort3_usize(&mut k3);
+                        let key = k3.to_vec();
                         face_map
                             .entry(key)
                             .and_modify(|e| e.0 += 1)
@@ -265,8 +266,9 @@ impl VolumeMesh {
                 Element::Tet10(n) => {
                     for f in &tet_faces {
                         let oriented = vec![n[f[0]], n[f[1]], n[f[2]]];
-                        let mut key = oriented.clone();
-                        key.sort_unstable();
+                        let mut k3 = [oriented[0], oriented[1], oriented[2]];
+                        crate::math::sort3_usize(&mut k3);
+                        let key = k3.to_vec();
                         face_map
                             .entry(key)
                             .and_modify(|e| e.0 += 1)
@@ -276,8 +278,9 @@ impl VolumeMesh {
                 Element::Hex8(n) => {
                     for f in &hex_faces {
                         let oriented = vec![n[f[0]], n[f[1]], n[f[2]], n[f[3]]];
-                        let mut key = oriented.clone();
-                        key.sort_unstable();
+                        let mut k4 = [oriented[0], oriented[1], oriented[2], oriented[3]];
+                        crate::math::sort4_usize(&mut k4);
+                        let key = k4.to_vec();
                         face_map
                             .entry(key)
                             .and_modify(|e| e.0 += 1)
@@ -317,7 +320,9 @@ impl VolumeMesh {
             });
         }
         // Deterministic ordering for reproducible reports & renders
-        faces.sort_by_key(|f| (f.element_idx, f.nodes[0], f.nodes[1]));
+        crate::math::compact_sort_by(&mut faces, |a, b| {
+            (a.element_idx, a.nodes[0], a.nodes[1]).cmp(&(b.element_idx, b.nodes[0], b.nodes[1]))
+        });
         self.surface_faces = faces;
     }
 
@@ -327,6 +332,18 @@ impl VolumeMesh {
     where
         F: FnMut(Vec3) -> Vec3,
     {
+        let cb: Option<&mut dyn FnMut(Vec3) -> Vec3> = match surface_project.as_mut() {
+            Some(f) => Some(f),
+            None => None,
+        };
+        self.elevate_tet4_to_tet10_dyn(cb)
+    }
+
+    #[inline(never)]
+    fn elevate_tet4_to_tet10_dyn(
+        &self,
+        mut surface_project: Option<&mut dyn FnMut(Vec3) -> Vec3>,
+    ) -> Result<VolumeMesh> {
         // Identify boundary edges to project curved midpoints when requested
         let mut boundary_edges: HashMap<(usize, usize), bool> = HashMap::new();
         for f in &self.surface_faces {
@@ -373,9 +390,7 @@ impl VolumeMesh {
                     ]));
                 }
                 _ => {
-                    return Err(VoigtError::Mesh(
-                        "elevate_tet4_to_tet10 requires a pure TET4 mesh".into(),
-                    ));
+                    return Err(VoigtError::mesh("elevate_tet4_to_tet10 requires a pure TET4 mesh"));
                 }
             }
         }

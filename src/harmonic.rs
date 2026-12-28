@@ -90,9 +90,7 @@ pub struct HarmonicResult {
 /// `q_r(omega) = (phi_r^T F_0) / ((omega_r^2 - omega^2) + i * 2 * zeta * omega_r * omega)`.
 pub fn solve_harmonic(mesh: &VolumeMesh, problem: &HarmonicProblem) -> Result<HarmonicResult> {
     if !(problem.damping_ratio.is_finite() && problem.damping_ratio > 0.0) {
-        return Err(VoigtError::InvalidInput(
-            "Harmonic damping ratio must be positive finite".into(),
-        ));
+        return Err(VoigtError::inv("Harmonic damping ratio must be positive finite"));
     }
     let t0 = Timer::now();
     let mut modal_prob = ModalProblem::new(problem.material.clone(), problem.num_modes.max(1));
@@ -139,7 +137,7 @@ pub fn solve_harmonic(mesh: &VolumeMesh, problem: &HarmonicProblem) -> Result<Ha
             }
         }
     }
-    freqs.sort_by(|a, b| a.total_cmp(b));
+    crate::math::compact_sort_f64(&mut freqs);
     freqs.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
 
     // Helper: evaluate complex modal coordinates (re, im) at circular frequency omega
@@ -920,7 +918,8 @@ pub struct HertzResult {
     pub passes: bool,
 }
 
-fn golden_section_max<F: Fn(f64) -> f64>(f: F, mut a: f64, mut b: f64, iters: usize) -> (f64, f64) {
+#[inline(never)]
+fn golden_section_max(f: &dyn Fn(f64) -> f64, mut a: f64, mut b: f64, iters: usize) -> (f64, f64) {
     let inv_phi = 0.5 * (5.0_f64.sqrt() - 1.0);
     let mut c = b - inv_phi * (b - a);
     let mut d = a + inv_phi * (b - a);
@@ -969,9 +968,7 @@ pub fn evaluate_hertz(
 ) -> Result<HertzResult> {
     let r1 = spec.r1_m;
     if !r1.is_finite() || r1 <= 0.0 {
-        return Err(VoigtError::InvalidInput(
-            "Hertz contact radius r1 must be positive".into(),
-        ));
+        return Err(VoigtError::inv("Hertz contact radius r1 must be positive"));
     }
     let force_n = spec.force_n.or(fallback_force_n).unwrap_or(0.0);
     if !force_n.is_finite() || force_n <= 0.0 {
@@ -987,16 +984,14 @@ pub fn evaluate_hertz(
     let nu2 = mat2.poissons_ratio;
     let inv_e_star = (1.0 - nu1 * nu1) / e1 + (1.0 - nu2 * nu2) / e2;
     if !inv_e_star.is_finite() || inv_e_star <= 0.0 {
-        return Err(VoigtError::InvalidInput(
-            "Invalid elastic constants for Hertz contact".into(),
-        ));
+        return Err(VoigtError::inv("Invalid elastic constants for Hertz contact"));
     }
     let e_star = 1.0 / inv_e_star;
 
     let r_star = match spec.contact_type {
         HertzContactType::PinInHole => {
             let r2 = spec.r2_m.ok_or_else(|| {
-                VoigtError::InvalidInput("Hertz pin_in_hole requires hole radius r2 > r1".into())
+                VoigtError::inv("Hertz pin_in_hole requires hole radius r2 > r1")
             })?;
             if !r2.is_finite() || r2 <= r1 {
                 return Err(VoigtError::InvalidInput(
@@ -1013,9 +1008,7 @@ pub fn evaluate_hertz(
                 (r1 * r2.abs()) / (r2.abs() - r1)
             }
             _ => {
-                return Err(VoigtError::InvalidInput(
-                    "Invalid counterface radius r2 for Hertz contact".into(),
-                ));
+                return Err(VoigtError::inv("Invalid counterface radius r2 for Hertz contact"));
             }
         },
     };
@@ -1048,16 +1041,14 @@ pub fn evaluate_hertz(
                     let sr = -(1.0 + nu_gov) * (1.0 - atan_term) + 0.5 * inv1z2;
                     0.5 * (sr - sz).abs()
                 };
-                let (zr, tr) = golden_section_max(tau_fn, 0.0, 2.0, 64);
+                let (zr, tr) = golden_section_max(&tau_fn, 0.0, 2.0, 64);
                 // On symmetry axis sigma_r == sigma_theta, so Von Mises = |sigma_r - sigma_z| = 2*tau_1
                 (a, area, p0, p_mean, delta, zr, tr, 2.0 * tr, None)
             }
             HertzContactType::Cylinder | HertzContactType::PinInHole => {
                 let length = spec.length_m.unwrap_or(0.01);
                 if !length.is_finite() || length <= 0.0 {
-                    return Err(VoigtError::InvalidInput(
-                        "Hertz line-contact length must be positive".into(),
-                    ));
+                    return Err(VoigtError::inv("Hertz line-contact length must be positive"));
                 }
                 let b = (4.0 * force_n * r_star / (pi * length * e_star)).sqrt();
                 let p0 = 2.0 * force_n / (pi * b * length);
@@ -1092,15 +1083,15 @@ pub fn evaluate_hertz(
                 };
                 // Search both low-z and analytical golden-ratio region to cover all nu in [0, 0.5]
                 let z_exact = (0.5 * (5.0_f64.sqrt() - 1.0)).sqrt();
-                let (z1, t1) = golden_section_max(tau_fn, 0.0, z_exact, 64);
-                let (z2, t2) = golden_section_max(tau_fn, 0.5, 1.5, 64);
+                let (z1, t1) = golden_section_max(&tau_fn, 0.0, z_exact, 64);
+                let (z2, t2) = golden_section_max(&tau_fn, 0.5, 1.5, 64);
                 let t_ex = tau_fn(z_exact);
                 let (mut zr, mut tr) = if t1 >= t2 { (z1, t1) } else { (z2, t2) };
                 if t_ex >= tr {
                     zr = z_exact;
                     tr = t_ex;
                 }
-                let (_, vmr) = golden_section_max(vm_fn, 0.0, 2.0, 64);
+                let (_, vmr) = golden_section_max(&vm_fn, 0.0, 2.0, 64);
                 (
                     b,
                     area,

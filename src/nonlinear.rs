@@ -155,12 +155,10 @@ fn precompute_tl_kinematics(mesh: &VolumeMesh) -> Result<(Vec<TlElemKinematics>,
                     [0.0, 0.0, 1.0],
                 ];
                 let (j_inv, det) = jacobian_from_dn(&p, &dn_ref).inverse().ok_or_else(|| {
-                    VoigtError::Mesh("Degenerate TET4 in nonlinear static solver".into())
+                    VoigtError::mesh("Degenerate TET4 in nonlinear static solver")
                 })?;
                 if det <= 0.0 {
-                    return Err(VoigtError::Mesh(
-                        "Inverted TET4 in nonlinear static solver".into(),
-                    ));
+                    return Err(VoigtError::mesh("Inverted TET4 in nonlinear static solver"));
                 }
                 let vol = det / 6.0;
                 let grads: Vec<[f64; 3]> = dn_ref.iter().map(|&dn| j_inv.mul_vec(dn)).collect();
@@ -183,12 +181,10 @@ fn precompute_tl_kinematics(mesh: &VolumeMesh) -> Result<(Vec<TlElemKinematics>,
                 for (gp, w) in tet_gauss_4() {
                     let (_, dn) = tet10_shape(gp[0], gp[1], gp[2]);
                     let (j_inv, det) = jacobian_from_dn(&p, &dn).inverse().ok_or_else(|| {
-                        VoigtError::Mesh("Degenerate TET10 in nonlinear static solver".into())
+                        VoigtError::mesh("Degenerate TET10 in nonlinear static solver")
                     })?;
                     if det <= 0.0 {
-                        return Err(VoigtError::Mesh(
-                            "Inverted TET10 in nonlinear static solver".into(),
-                        ));
+                        return Err(VoigtError::mesh("Inverted TET10 in nonlinear static solver"));
                     }
                     let wt = det * w;
                     vol += wt;
@@ -217,12 +213,10 @@ fn precompute_tl_kinematics(mesh: &VolumeMesh) -> Result<(Vec<TlElemKinematics>,
                     let zeta = zi * GAUSS_2_PTS[1];
                     let (_, dn) = hex8_shape(xi, eta, zeta);
                     let (j_inv, det) = jacobian_from_dn(&p, &dn).inverse().ok_or_else(|| {
-                        VoigtError::Mesh("Degenerate HEX8 in nonlinear static solver".into())
+                        VoigtError::mesh("Degenerate HEX8 in nonlinear static solver")
                     })?;
                     if det <= 0.0 {
-                        return Err(VoigtError::Mesh(
-                            "Inverted HEX8 in nonlinear static solver".into(),
-                        ));
+                        return Err(VoigtError::mesh("Inverted HEX8 in nonlinear static solver"));
                     }
                     vol += det;
                     weights0.push(det);
@@ -647,9 +641,7 @@ pub fn solve_nonlinear_static(
     let n_dof = 3 * n_nodes;
     let n_elem = mesh.num_elements();
     if n_elem == 0 || n_nodes == 0 {
-        return Err(VoigtError::Mesh(
-            "Cannot run nonlinear static solve on empty mesh".into(),
-        ));
+        return Err(VoigtError::mesh("Cannot run nonlinear static solve on empty mesh"));
     }
 
     let t_total = Timer::now();

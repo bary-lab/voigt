@@ -131,7 +131,7 @@ fn assemble_thermal_system(
     let n = mesh.num_nodes();
     let n_elem = mesh.num_elements();
     if n == 0 || n_elem == 0 {
-        return Err(VoigtError::Mesh("Cannot solve thermal on empty mesh".into()));
+        return Err(VoigtError::mesh("Cannot solve thermal on empty mesh"));
     }
 
     type ThChunk = Result<(Vec<(usize, usize, f64)>, Vec<(usize, usize, f64)>, Vec<f64>)>;
@@ -182,7 +182,7 @@ fn assemble_thermal_system(
         match bc {
             ThermalBC::FixedTemp { nodes, temp_c } => {
                 if !temp_c.is_finite() {
-                    return Err(VoigtError::InvalidInput("Non-finite fixed temperature".into()));
+                    return Err(VoigtError::inv("Non-finite fixed temperature"));
                 }
                 for &ni in nodes {
                     if ni >= n {
@@ -198,7 +198,7 @@ fn assemble_thermal_system(
                 flux_w_m2,
             } => {
                 if !flux_w_m2.is_finite() {
-                    return Err(VoigtError::InvalidInput("Non-finite heat flux".into()));
+                    return Err(VoigtError::inv("Non-finite heat flux"));
                 }
                 for &fi in face_indices {
                     let face = mesh.surface_faces.get(fi).ok_or_else(|| {
@@ -217,7 +217,7 @@ fn assemble_thermal_system(
                 power_w,
             } => {
                 if !power_w.is_finite() {
-                    return Err(VoigtError::InvalidInput("Non-finite thermal power".into()));
+                    return Err(VoigtError::inv("Non-finite thermal power"));
                 }
                 let area_sum: f64 = face_indices
                     .iter()
@@ -225,9 +225,7 @@ fn assemble_thermal_system(
                     .map(|f| f.area)
                     .sum();
                 if area_sum <= 1e-20 {
-                    return Err(VoigtError::InvalidInput(
-                        "TotalPower applied to zero-area face selection".into(),
-                    ));
+                    return Err(VoigtError::inv("TotalPower applied to zero-area face selection"));
                 }
                 let flux = *power_w / area_sum;
                 total_heat_in += *power_w;
@@ -313,7 +311,7 @@ fn assemble_thermal_system(
             }
             ThermalBC::VolumetricHeatGen { watts_per_m3 } => {
                 if !watts_per_m3.is_finite() {
-                    return Err(VoigtError::InvalidInput("Non-finite volumetric heat".into()));
+                    return Err(VoigtError::inv("Non-finite volumetric heat"));
                 }
                 for (ei, elem) in mesh.elements.iter().enumerate() {
                     let (q_loc, vol) = element_scalar_volumetric_load(elem, &mesh.nodes, *watts_per_m3)?;
@@ -336,9 +334,7 @@ fn assemble_thermal_system(
                 }
                 for (elem, &q_e) in mesh.elements.iter().zip(watts_per_m3_per_elem.iter()) {
                     if !q_e.is_finite() {
-                        return Err(VoigtError::InvalidInput(
-                            "Non-finite element volumetric heat".into(),
-                        ));
+                        return Err(VoigtError::inv("Non-finite element volumetric heat"));
                     }
                     if q_e == 0.0 {
                         continue;
@@ -818,9 +814,7 @@ pub fn solve_thermal_transient(
     theta: f64,
 ) -> Result<TransientThermalResult> {
     if !(dt_s.is_finite() && dt_s > 0.0) || num_steps == 0 {
-        return Err(VoigtError::InvalidInput(
-            "Transient thermal requires dt_s > 0 and num_steps >= 1".into(),
-        ));
+        return Err(VoigtError::inv("Transient thermal requires dt_s > 0 and num_steps >= 1"));
     }
     let theta = theta.clamp(0.5, 1.0);
     let t0 = Timer::now();
@@ -1097,9 +1091,7 @@ pub fn solve_electro_thermal(
     let n = mesh.num_nodes();
     let n_elem = mesh.num_elements();
     if n == 0 || n_elem == 0 {
-        return Err(VoigtError::Mesh(
-            "Cannot solve electro-thermal on empty mesh".into(),
-        ));
+        return Err(VoigtError::mesh("Cannot solve electro-thermal on empty mesh"));
     }
 
     // 1. Assemble 3D electrical conductance matrix K_e = int grad(N)^T sigma_e grad(N) dV
@@ -1115,9 +1107,7 @@ pub fn solve_electro_thermal(
         match bc {
             ElectricalBC::FixedVoltage { nodes, volts } => {
                 if !volts.is_finite() {
-                    return Err(VoigtError::InvalidInput(
-                        "Non-finite fixed voltage".into(),
-                    ));
+                    return Err(VoigtError::inv("Non-finite fixed voltage"));
                 }
                 for &ni in nodes {
                     if ni >= n {
@@ -1130,9 +1120,7 @@ pub fn solve_electro_thermal(
             }
             ElectricalBC::CurrentIn { face_indices, amps } => {
                 if !amps.is_finite() {
-                    return Err(VoigtError::InvalidInput(
-                        "Non-finite injected current".into(),
-                    ));
+                    return Err(VoigtError::inv("Non-finite injected current"));
                 }
                 let area_sum: f64 = face_indices
                     .iter()
@@ -1140,9 +1128,7 @@ pub fn solve_electro_thermal(
                     .map(|f| f.area)
                     .sum();
                 if area_sum <= 1e-20 {
-                    return Err(VoigtError::InvalidInput(
-                        "CurrentIn applied to zero-area face selection".into(),
-                    ));
+                    return Err(VoigtError::inv("CurrentIn applied to zero-area face selection"));
                 }
                 let j_in = *amps / area_sum;
                 for &fi in face_indices {
@@ -1362,7 +1348,7 @@ pub fn solve_darcy_seepage(mesh: &VolumeMesh, problem: &DarcyProblem) -> Result<
     let n = mesh.num_nodes();
     let n_elem = mesh.num_elements();
     if n == 0 || n_elem == 0 {
-        return Err(VoigtError::Mesh("Cannot solve Darcy seepage on empty mesh".into()));
+        return Err(VoigtError::mesh("Cannot solve Darcy seepage on empty mesh"));
     }
     if !(problem.viscosity_pa_s.is_finite() && problem.viscosity_pa_s > 0.0) {
         return Err(VoigtError::InvalidInput(format!(
@@ -1393,7 +1379,7 @@ pub fn solve_darcy_seepage(mesh: &VolumeMesh, problem: &DarcyProblem) -> Result<
         match bc {
             DarcyBC::FixedPressure { nodes, pressure_pa } => {
                 if !pressure_pa.is_finite() {
-                    return Err(VoigtError::InvalidInput("Non-finite fixed fluid pressure".into()));
+                    return Err(VoigtError::inv("Non-finite fixed fluid pressure"));
                 }
                 for &ni in nodes {
                     if ni >= n {
@@ -1409,7 +1395,7 @@ pub fn solve_darcy_seepage(mesh: &VolumeMesh, problem: &DarcyProblem) -> Result<
                 flow_m3_s,
             } => {
                 if !flow_m3_s.is_finite() {
-                    return Err(VoigtError::InvalidInput("Non-finite Darcy flow rate".into()));
+                    return Err(VoigtError::inv("Non-finite Darcy flow rate"));
                 }
                 let area_sum: f64 = face_indices
                     .iter()
@@ -1417,9 +1403,7 @@ pub fn solve_darcy_seepage(mesh: &VolumeMesh, problem: &DarcyProblem) -> Result<
                     .map(|f| f.area)
                     .sum();
                 if area_sum <= 1e-20 {
-                    return Err(VoigtError::InvalidInput(
-                        "FlowRateIn applied to zero-area face selection".into(),
-                    ));
+                    return Err(VoigtError::inv("FlowRateIn applied to zero-area face selection"));
                 }
                 let v_in = *flow_m3_s / area_sum;
                 for &fi in face_indices {
@@ -1442,9 +1426,7 @@ pub fn solve_darcy_seepage(mesh: &VolumeMesh, problem: &DarcyProblem) -> Result<
         }
     }
     if fixed_pairs.is_empty() {
-        return Err(VoigtError::SingularMatrix(
-            "Darcy seepage requires at least one fixed fluid_pressure reference boundary".into(),
-        ));
+        return Err(VoigtError::sing("Darcy seepage requires at least one fixed fluid_pressure reference boundary"));
     }
     k_orig.check_constraint_sufficiency(1, &fixed_dofs)?;
 

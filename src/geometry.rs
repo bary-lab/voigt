@@ -90,7 +90,7 @@ impl TriMesh {
     /// Load a binary or ASCII STL file with automatic format detection and vertex welding.
     pub fn from_stl_bytes(data: &[u8]) -> Result<Self> {
         if data.is_empty() {
-            return Err(VoigtError::Geometry("Empty STL input".into()));
+            return Err(VoigtError::geom("Empty STL input"));
         }
         // Check if binary STL matches expected byte length (84 + 50 * n_tri)
         let is_binary = if data.len() >= 84 {
@@ -107,9 +107,7 @@ impl TriMesh {
             match std::str::from_utf8(data) {
                 Ok(text) if text.trim_start().starts_with("solid") => Self::parse_ascii_stl(text),
                 _ if data.len() >= 84 => Self::parse_binary_stl(data),
-                _ => Err(VoigtError::Geometry(
-                    "Invalid STL data: neither valid binary nor ASCII STL".into(),
-                )),
+                _ => Err(VoigtError::geom("Invalid STL data: neither valid binary nor ASCII STL")),
             }
         }
     }
@@ -121,14 +119,14 @@ impl TriMesh {
 
     fn parse_binary_stl(data: &[u8]) -> Result<Self> {
         if data.len() < 84 {
-            return Err(VoigtError::Geometry("Binary STL shorter than 84 bytes".into()));
+            return Err(VoigtError::geom("Binary STL shorter than 84 bytes"));
         }
         let n_tri = u32::from_le_bytes([data[80], data[81], data[82], data[83]]) as usize;
         let needed = 84usize
             .checked_add(n_tri.checked_mul(50).ok_or_else(|| {
-                VoigtError::Geometry("Binary STL triangle count overflow".into())
+                VoigtError::geom("Binary STL triangle count overflow")
             })?)
-            .ok_or_else(|| VoigtError::Geometry("Binary STL size overflow".into()))?;
+            .ok_or_else(|| VoigtError::geom("Binary STL size overflow"))?;
         if data.len() < needed {
             return Err(VoigtError::Geometry(format!(
                 "Truncated binary STL: header claims {n_tri} triangles ({needed} bytes), got {} bytes",
@@ -145,9 +143,7 @@ impl TriMesh {
                 let z = f32::from_le_bytes([data[o + 8], data[o + 9], data[o + 10], data[o + 11]])
                     as f64;
                 if !(x.is_finite() && y.is_finite() && z.is_finite()) {
-                    return Err(VoigtError::Geometry(
-                        "Non-finite vertex coordinate in binary STL".into(),
-                    ));
+                    return Err(VoigtError::geom("Non-finite vertex coordinate in binary STL"));
                 }
                 Ok(Vec3::new(x, y, z))
             };
@@ -169,15 +165,15 @@ impl TriMesh {
                 if parts.len() >= 3 {
                     let x: f64 = parts[0]
                         .parse()
-                        .map_err(|_| VoigtError::Geometry("Invalid STL vertex x".into()))?;
+                        .map_err(|_| VoigtError::geom("Invalid STL vertex x"))?;
                     let y: f64 = parts[1]
                         .parse()
-                        .map_err(|_| VoigtError::Geometry("Invalid STL vertex y".into()))?;
+                        .map_err(|_| VoigtError::geom("Invalid STL vertex y"))?;
                     let z: f64 = parts[2]
                         .parse()
-                        .map_err(|_| VoigtError::Geometry("Invalid STL vertex z".into()))?;
+                        .map_err(|_| VoigtError::geom("Invalid STL vertex z"))?;
                     if !(x.is_finite() && y.is_finite() && z.is_finite()) {
-                        return Err(VoigtError::Geometry("Non-finite ASCII STL vertex".into()));
+                        return Err(VoigtError::geom("Non-finite ASCII STL vertex"));
                     }
                     cur.push(Vec3::new(x, y, z));
                     if cur.len() == 3 {
@@ -188,9 +184,7 @@ impl TriMesh {
             }
         }
         if raw_tris.is_empty() {
-            return Err(VoigtError::Geometry(
-                "ASCII STL contained zero triangles".into(),
-            ));
+            return Err(VoigtError::geom("ASCII STL contained zero triangles"));
         }
         Ok(Self::from_unindexed_triangles(&raw_tris, 1e-7))
     }
@@ -277,11 +271,11 @@ impl TriMesh {
                         .take(3)
                         .map(|s| {
                             s.parse::<f64>()
-                                .map_err(|_| VoigtError::Geometry("Invalid OBJ vertex".into()))
+                                .map_err(|_| VoigtError::geom("Invalid OBJ vertex"))
                         })
                         .collect::<Result<Vec<_>>>()?;
                     if coords.len() < 3 || !coords.iter().all(|c| c.is_finite()) {
-                        return Err(VoigtError::Geometry("Malformed OBJ vertex line".into()));
+                        return Err(VoigtError::geom("Malformed OBJ vertex line"));
                     }
                     vertices.push(Vec3::new(coords[0], coords[1], coords[2]));
                 }
@@ -291,22 +285,20 @@ impl TriMesh {
                         let v_str = tok.split('/').next().unwrap_or("");
                         let raw: isize = v_str
                             .parse()
-                            .map_err(|_| VoigtError::Geometry("Invalid OBJ face index".into()))?;
+                            .map_err(|_| VoigtError::geom("Invalid OBJ face index"))?;
                         let vid = if raw > 0 {
                             (raw - 1) as usize
                         } else if raw < 0 {
                             let base = vertices.len() as isize + raw;
                             if base < 0 {
-                                return Err(VoigtError::Geometry(
-                                    "OBJ negative index out of range".into(),
-                                ));
+                                return Err(VoigtError::geom("OBJ negative index out of range"));
                             }
                             base as usize
                         } else {
-                            return Err(VoigtError::Geometry("OBJ 0 index invalid".into()));
+                            return Err(VoigtError::geom("OBJ 0 index invalid"));
                         };
                         if vid >= vertices.len() {
-                            return Err(VoigtError::Geometry("OBJ face index out of range".into()));
+                            return Err(VoigtError::geom("OBJ face index out of range"));
                         }
                         idx_list.push(vid);
                     }
@@ -320,7 +312,7 @@ impl TriMesh {
             }
         }
         if triangles.is_empty() {
-            return Err(VoigtError::Geometry("OBJ file had no faces".into()));
+            return Err(VoigtError::geom("OBJ file had no faces"));
         }
         Ok(Self {
             vertices,
@@ -339,7 +331,7 @@ impl TriMesh {
         let nodes = root
             .get("nodes")
             .and_then(|v| v.as_array())
-            .ok_or_else(|| VoigtError::Geometry("bary.scene.v1 missing 'nodes' array".into()))?;
+            .ok_or_else(|| VoigtError::geom("bary.scene.v1 missing 'nodes' array"))?;
 
         let mut vertices = Vec::new();
         let mut triangles = Vec::new();
@@ -370,9 +362,7 @@ impl TriMesh {
             }
         }
         if triangles.is_empty() {
-            return Err(VoigtError::Geometry(
-                "bary.scene.v1 contained no meshInline triangles".into(),
-            ));
+            return Err(VoigtError::geom("bary.scene.v1 contained no meshInline triangles"));
         }
         Ok(Self {
             vertices,
@@ -486,7 +476,7 @@ impl<'a> TriMeshOracle<'a> {
             2
         };
         let mid = start + count / 2;
-        order[start..end].select_nth_unstable_by(mid - start, |&a, &b| {
+        crate::math::compact_sort_by(&mut order[start..end], |&a, &b| {
             let ca = tri_boxes[a].center().to_array()[axis];
             let cb = tri_boxes[b].center().to_array()[axis];
             ca.total_cmp(&cb)

@@ -339,7 +339,7 @@ pub fn assemble_structural_stiffness(
     };
     let n_elem = mesh.num_elements();
     if n_elem == 0 || n_nodes == 0 {
-        return Err(VoigtError::Mesh("Cannot assemble stiffness for empty mesh".into()));
+        return Err(VoigtError::mesh("Cannot assemble stiffness for empty mesh"));
     }
 
     // 1. Build nodal adjacency pattern directly from element connectivity (O(elems * m^2) tiny integers!)
@@ -351,7 +351,7 @@ pub fn assemble_structural_stiffness(
         }
     }
     for nbrs in &mut node_nbrs {
-        nbrs.sort_unstable();
+        crate::math::compact_sort_usize(nbrs);
         nbrs.dedup();
     }
 
@@ -495,9 +495,7 @@ pub fn assemble_structural_rhs(
                     total_area += face.area;
                 }
                 if total_area <= 1e-20 {
-                    return Err(VoigtError::InvalidInput(
-                        "TotalFaceForce applied to zero-area face selection".into(),
-                    ));
+                    return Err(VoigtError::inv("TotalFaceForce applied to zero-area face selection"));
                 }
                 let traction = *total_force * (1.0 / total_area);
                 apply_face_traction(mesh, face_indices, traction, &mut rhs)?;
@@ -523,9 +521,7 @@ pub fn assemble_structural_rhs(
             } => {
                 let up_hat = up_axis.normalized();
                 if up_hat.norm() < 0.5 {
-                    return Err(VoigtError::InvalidInput(
-                        "Hydrostatic up_axis must be non-zero".into(),
-                    ));
+                    return Err(VoigtError::inv("Hydrostatic up_axis must be non-zero"));
                 }
                 let rho_g = fluid_density * gravity;
                 for &fi in face_indices {
@@ -577,9 +573,7 @@ pub fn assemble_structural_rhs(
                 preload_n,
             } => {
                 if face_indices.is_empty() {
-                    return Err(VoigtError::InvalidInput(
-                        "BoltPreload applied to empty face selection".into(),
-                    ));
+                    return Err(VoigtError::inv("BoltPreload applied to empty face selection"));
                 }
                 let mut total_area = 0.0;
                 let mut sum_n = Vec3::ZERO;
@@ -595,9 +589,7 @@ pub fn assemble_structural_rhs(
                     center += face.centroid * face.area;
                 }
                 if total_area <= 1e-20 {
-                    return Err(VoigtError::InvalidInput(
-                        "BoltPreload applied to zero-area selection".into(),
-                    ));
+                    return Err(VoigtError::inv("BoltPreload applied to zero-area selection"));
                 }
                 center = center * (1.0 / total_area);
                 let align_ratio = sum_n.norm() / total_area;
@@ -1597,7 +1589,7 @@ pub fn solve_static(mesh: &VolumeMesh, problem: &StaticProblem) -> Result<Static
             }
         }
     }
-    check_dofs.sort_unstable();
+    crate::math::compact_sort_usize(&mut check_dofs);
     check_dofs.dedup();
     k_orig.check_constraint_sufficiency(3, &check_dofs)?;
 
@@ -1735,9 +1727,7 @@ pub fn solve_static_loadcases(
     loadcases: &[LoadcaseSpec],
 ) -> Result<LoadcaseEnvelopeResult> {
     if loadcases.is_empty() {
-        return Err(VoigtError::InvalidInput(
-            "solve_static_loadcases requires at least 1 loadcase".into(),
-        ));
+        return Err(VoigtError::inv("solve_static_loadcases requires at least 1 loadcase"));
     }
     mesh.validate_materials(&base_problem.material)?;
     let n_nodes = mesh.num_nodes();
@@ -2287,7 +2277,7 @@ pub(crate) fn compute_anchor_reactions(
             .copied()
             .filter(|&ni| ni < n_nodes && is_reaction_node[ni])
             .collect();
-        uniq.sort_unstable();
+        crate::math::compact_sort_usize(&mut uniq);
         uniq.dedup();
         if uniq.is_empty() {
             continue;
@@ -2695,7 +2685,7 @@ pub fn extract_cut_boundary_displacements(
             }
         }
     }
-    cut_nodes.sort_unstable();
+    crate::math::compact_sort_usize(&mut cut_nodes);
 
     let mut constraints = Vec::with_capacity(cut_nodes.len());
     for ni in cut_nodes {
@@ -2750,9 +2740,7 @@ pub fn solve_submodel(
     extra_constraints: Vec<NodeConstraint>,
 ) -> Result<SubmodelResult> {
     if cut_faces.is_empty() && extra_constraints.is_empty() {
-        return Err(VoigtError::InvalidInput(
-            "Submodel requires at least one cut-boundary face or constraint".into(),
-        ));
+        return Err(VoigtError::inv("Submodel requires at least one cut-boundary face or constraint"));
     }
     let cut_constraints =
         extract_cut_boundary_displacements(global_mesh, &global_result.raw_u, &sub_mesh, cut_faces)?;
@@ -2973,9 +2961,7 @@ fn invert_6x6_scaled(a: &[[f64; 6]; 6]) -> Result<[[f64; 6]; 6]> {
     for i in 0..6 {
         let d = a[i][i].abs();
         if !(d.is_finite() && d > 1e-30) {
-            return Err(VoigtError::SingularMatrix(
-                "6x6 port compliance matrix has zero/non-finite diagonal".into(),
-            ));
+            return Err(VoigtError::sing("6x6 port compliance matrix has zero/non-finite diagonal"));
         }
         scale[i] = d.sqrt();
     }
@@ -2998,9 +2984,7 @@ fn invert_6x6_scaled(a: &[[f64; 6]; 6]) -> Result<[[f64; 6]; 6]> {
             }
         }
         if best < 1e-14 {
-            return Err(VoigtError::SingularMatrix(
-                "6x6 port compliance matrix is singular (port may be collinear or constrained)".into(),
-            ));
+            return Err(VoigtError::sing("6x6 port compliance matrix is singular (port may be collinear or constrained)"));
         }
         if piv != col {
             aug.swap(col, piv);
@@ -3041,9 +3025,7 @@ pub fn solve_port_stiffness(
     let n_nodes = mesh.num_nodes();
     let n_dof = 3 * n_nodes;
     if n_nodes == 0 || mesh.num_elements() == 0 {
-        return Err(VoigtError::Mesh(
-            "Cannot extract port stiffness on empty mesh".into(),
-        ));
+        return Err(VoigtError::mesh("Cannot extract port stiffness on empty mesh"));
     }
     if problem.port_face_indices.is_empty() {
         return Err(VoigtError::InvalidInput(format!(
@@ -3171,7 +3153,7 @@ pub fn solve_port_stiffness(
     let mut is_fixed = vec![false; n_dof];
     for c in &problem.constraints {
         if c.node >= n_nodes {
-            return Err(VoigtError::InvalidInput("Constraint node out of range".into()));
+            return Err(VoigtError::inv("Constraint node out of range"));
         }
         for axis in 0..3 {
             if c.mask[axis] {

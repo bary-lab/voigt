@@ -64,6 +64,24 @@ pub fn num_threads() -> usize {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(never)]
+fn split_ranges(total: usize, min_parallel: usize) -> Option<Vec<(usize, usize)>> {
+    let nthreads = num_threads();
+    if nthreads <= 1 || total < min_parallel {
+        return None;
+    }
+    let chunk = total.div_ceil(nthreads);
+    let mut ranges = Vec::with_capacity(nthreads);
+    let mut start = 0;
+    while start < total {
+        let end = (start + chunk).min(total);
+        ranges.push((start, end));
+        start = end;
+    }
+    Some(ranges)
+}
+
 /// Zero-dependency multi-threaded chunked map using `std::thread::scope`
 /// (automatic sequential fallback on `wasm32-unknown-unknown`).
 pub fn parallel_range_map<R, F>(total: usize, min_parallel: usize, f: F) -> Vec<R>
@@ -78,19 +96,9 @@ where
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let nthreads = num_threads();
-        if nthreads <= 1 || total < min_parallel {
+        let Some(ranges) = split_ranges(total, min_parallel) else {
             return vec![f(0, total)];
-        }
-
-        let chunk = total.div_ceil(nthreads);
-        let mut ranges = Vec::with_capacity(nthreads);
-        let mut start = 0;
-        while start < total {
-            let end = (start + chunk).min(total);
-            ranges.push((start, end));
-            start = end;
-        }
+        };
         let n = ranges.len();
         let slots: Vec<Mutex<Option<R>>> = (0..n).map(|_| Mutex::new(None)).collect();
         spawn_n_workers(n, &|tid| {

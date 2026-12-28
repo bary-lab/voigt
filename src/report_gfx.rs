@@ -49,6 +49,46 @@ impl Default for ViewAngle {
     }
 }
 
+#[inline(never)]
+fn new_qhd_canvas() -> Canvas {
+    let mut canvas = Canvas::new(W_QHD, H_QHD, BG_TOP);
+    canvas.fill_gradient_rect(0, 108, W_QHD, H_QHD - 108, BG_TOP, BG_BOT);
+    canvas
+}
+
+#[inline(never)]
+fn deformed_cloud(mesh: &VolumeMesh, disps: &[Vec3], scale: f64) -> Vec<Vec3> {
+    let mut all_pts = mesh.nodes.clone();
+    for (p, &d) in mesh.nodes.iter().zip(disps.iter()) {
+        all_pts.push(*p + d * scale);
+    }
+    all_pts
+}
+
+#[inline(never)]
+fn qhd_mesh_opts(
+    colormap: Colormap,
+    scalar_min: f64,
+    scalar_max: f64,
+    deform_scale: f64,
+    show_undeformed_ghost: bool,
+    smooth_angle_deg: f64,
+) -> MeshRenderOptions {
+    MeshRenderOptions {
+        colormap,
+        scalar_min,
+        scalar_max,
+        deform_scale,
+        show_undeformed_ghost,
+        show_mesh_edges: false,
+        show_feature_edges: true,
+        show_iso_contours: true,
+        smooth_angle_deg,
+        ultra_quality: true,
+    }
+}
+
+#[inline(never)]
 fn draw_header(
     canvas: &mut Canvas,
     title: &str,
@@ -83,6 +123,7 @@ fn draw_header(
     );
 }
 
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn draw_colorbar(
     canvas: &mut Canvas,
@@ -172,6 +213,7 @@ fn draw_colorbar(
     }
 }
 
+#[inline(never)]
 fn draw_orientation_triad(canvas: &mut Canvas, cam: &OrthoCamera, ox: f64, oy: f64, len: f64) {
     let axes = [
         (Vec3::new(1.0, 0.0, 0.0), [248, 113, 113], "X"),
@@ -189,6 +231,7 @@ fn draw_orientation_triad(canvas: &mut Canvas, cam: &OrthoCamera, ox: f64, oy: f
     }
 }
 
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn draw_hotspot_callout(
     canvas: &mut Canvas,
@@ -283,6 +326,7 @@ fn draw_hotspot_callout(
     draw_text(canvas, line2, bx + 16.0, by + 42.0, 15.0, 1.85, TEXT_PRIMARY);
 }
 
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn draw_kpi_card(
     canvas: &mut Canvas,
@@ -385,10 +429,7 @@ pub fn render_static_report_png(
     colormap: Colormap,
     custom_deform_scale: Option<f64>,
 ) -> Result<()> {
-    let w = W_QHD;
-    let h = H_QHD;
-    let mut canvas = Canvas::new(w, h, BG_TOP);
-    canvas.fill_gradient_rect(0, 108, w, h - 108, BG_TOP, BG_BOT);
+    let mut canvas = new_qhd_canvas();
 
     let (badge_txt, badge_col) = if res.min_safety_factor >= 2.0 {
         (format!("FOS {:.2} - PASS", res.min_safety_factor), BADGE_PASS)
@@ -420,10 +461,7 @@ pub fn render_static_report_png(
 
     let deform_scale =
         custom_deform_scale.unwrap_or_else(|| auto_deform_scale(mesh, res.max_displacement));
-    let mut all_pts = mesh.nodes.clone();
-    for (p, &d) in mesh.nodes.iter().zip(res.displacements.iter()) {
-        all_pts.push(*p + d * deform_scale);
-    }
+    let all_pts = deformed_cloud(mesh, &res.displacements, deform_scale);
     let cam = OrthoCamera::auto_frame(&all_pts, vp, view.azimuth_deg, view.elevation_deg, 0.72);
 
     let vm_mpa: Vec<f64> = res.nodal_von_mises.iter().map(|&v| v * 1e-6).collect();
@@ -434,18 +472,7 @@ pub fn render_static_report_png(
         &vm_mpa,
         Some(&res.displacements),
         &cam,
-        &MeshRenderOptions {
-            colormap,
-            scalar_min: 0.0,
-            scalar_max: s_max,
-            deform_scale,
-            show_undeformed_ghost: true,
-            show_mesh_edges: false,
-            show_feature_edges: true,
-            show_iso_contours: true,
-            smooth_angle_deg: 66.0,
-            ultra_quality: true,
-        },
+        &qhd_mesh_opts(colormap, 0.0, s_max, deform_scale, true, 66.0),
     );
 
     // Secondary bottom-right orthographic side-elevation / hotspot zoom inset!
@@ -471,18 +498,7 @@ pub fn render_static_report_png(
         &vm_mpa,
         Some(&res.displacements),
         &cam_inset,
-        &MeshRenderOptions {
-            colormap,
-            scalar_min: 0.0,
-            scalar_max: s_max,
-            deform_scale,
-            show_undeformed_ghost: true,
-            show_mesh_edges: false,
-            show_feature_edges: true,
-            show_iso_contours: true,
-            smooth_angle_deg: 66.0,
-            ultra_quality: true,
-        },
+        &qhd_mesh_opts(colormap, 0.0, s_max, deform_scale, true, 66.0),
     );
     canvas.stroke_rect(inset_vp.x, inset_vp.y, inset_vp.w, inset_vp.h, ACCENT_CYAN);
     draw_text(
@@ -542,7 +558,7 @@ pub fn render_static_report_png(
 
     // Right sidebar panel
     let sx = 1858usize;
-    let sw = w - sx - 34;
+    let sw = W_QHD - sx - 34;
     canvas.fill_rect(sx, 136, sw, 1236, PANEL_BG);
     canvas.stroke_rect(sx, 136, sw, 1236, BORDER);
 
@@ -645,7 +661,7 @@ pub fn render_static_report_png(
     draw_text_right(
         &mut canvas,
         &format!("COLORMAP: {} | 2400X1440 QHD", colormap.name()),
-        (w - 34) as f64,
+        (W_QHD - 34) as f64,
         1396.0,
         15.0,
         1.75,
@@ -667,10 +683,7 @@ pub fn render_plastic_report_png(
     colormap: Colormap,
 ) -> Result<()> {
     let res = &pl.static_result;
-    let w = W_QHD;
-    let h = H_QHD;
-    let mut canvas = Canvas::new(w, h, BG_TOP);
-    canvas.fill_gradient_rect(0, 108, w, h - 108, BG_TOP, BG_BOT);
+    let mut canvas = new_qhd_canvas();
 
     let ep_pct = pl.max_eq_plastic_strain * 100.0;
     let (badge_txt, badge_col) = if ep_pct < 0.01 {
@@ -701,10 +714,7 @@ pub fn render_plastic_report_png(
     canvas.stroke_rect(vp.x, vp.y, vp.w, vp.h, BORDER);
 
     let deform_scale = auto_deform_scale(mesh, res.max_displacement);
-    let mut all_pts = mesh.nodes.clone();
-    for (p, &d) in mesh.nodes.iter().zip(res.displacements.iter()) {
-        all_pts.push(*p + d * deform_scale);
-    }
+    let all_pts = deformed_cloud(mesh, &res.displacements, deform_scale);
     let cam = OrthoCamera::auto_frame(&all_pts, vp, view.azimuth_deg, view.elevation_deg, 0.72);
     let ep_nodal_pct: Vec<f64> = pl.nodal_eq_plastic_strain.iter().map(|&e| e * 100.0).collect();
     let ep_max = ep_pct.max(1e-4);
@@ -715,18 +725,7 @@ pub fn render_plastic_report_png(
         &ep_nodal_pct,
         Some(&res.displacements),
         &cam,
-        &MeshRenderOptions {
-            colormap: Colormap::Inferno,
-            scalar_min: 0.0,
-            scalar_max: ep_max,
-            deform_scale,
-            show_undeformed_ghost: true,
-            show_mesh_edges: false,
-            show_feature_edges: true,
-            show_iso_contours: true,
-            smooth_angle_deg: 66.0,
-            ultra_quality: true,
-        },
+        &qhd_mesh_opts(Colormap::Inferno, 0.0, ep_max, deform_scale, true, 66.0),
     );
 
     // Inset: Von Mises stress field
@@ -753,18 +752,14 @@ pub fn render_plastic_report_png(
         &vm_mpa,
         Some(&res.displacements),
         &cam_inset,
-        &MeshRenderOptions {
+        &qhd_mesh_opts(
             colormap,
-            scalar_min: 0.0,
-            scalar_max: (res.max_von_mises * 1e-6).max(1e-3),
+            0.0,
+            (res.max_von_mises * 1e-6).max(1e-3),
             deform_scale,
-            show_undeformed_ghost: true,
-            show_mesh_edges: false,
-            show_feature_edges: true,
-            show_iso_contours: true,
-            smooth_angle_deg: 66.0,
-            ultra_quality: true,
-        },
+            true,
+            66.0,
+        ),
     );
     canvas.stroke_rect(inset_vp.x, inset_vp.y, inset_vp.w, inset_vp.h, ACCENT_CYAN);
     draw_text(
@@ -798,7 +793,7 @@ pub fn render_plastic_report_png(
     );
 
     let sx = 1858usize;
-    let sw = w - sx - 34;
+    let sw = W_QHD - sx - 34;
     canvas.fill_rect(sx, 136, sw, 1236, PANEL_BG);
     canvas.stroke_rect(sx, 136, sw, 1236, BORDER);
     draw_colorbar(
@@ -886,10 +881,7 @@ pub fn render_topopt_comparison_png(
     res: &TopOptResult,
     view: ViewAngle,
 ) -> Result<()> {
-    let w = W_QHD;
-    let h = H_QHD;
-    let mut canvas = Canvas::new(w, h, BG_TOP);
-    canvas.fill_gradient_rect(0, 108, w, h - 108, BG_TOP, BG_BOT);
+    let mut canvas = new_qhd_canvas();
 
     let badge = format!("MASS -{:.1}% | PASS", res.mass_reduction_pct);
     let subtitle = format!(
@@ -946,18 +938,7 @@ pub fn render_topopt_comparison_png(
         &base_vm,
         None,
         &cam_l,
-        &MeshRenderOptions {
-            colormap: Colormap::Turbo,
-            scalar_min: 0.0,
-            scalar_max: s_max,
-            deform_scale: 0.0,
-            show_undeformed_ghost: false,
-            show_mesh_edges: false,
-            show_feature_edges: true,
-            show_iso_contours: true,
-            smooth_angle_deg: 45.0,
-            ultra_quality: true,
-        },
+        &qhd_mesh_opts(Colormap::Turbo, 0.0, s_max, 0.0, false, 45.0),
     );
     draw_text(
         &mut canvas,
@@ -1054,7 +1035,7 @@ pub fn render_topopt_comparison_png(
 
     // Right shared colorbar panel
     let sx = 2002usize;
-    let sw = w - sx - 34;
+    let sw = W_QHD - sx - 34;
     canvas.fill_rect(sx, 136, sw, 1024, PANEL_BG);
     canvas.stroke_rect(sx, 136, sw, 1024, BORDER);
     draw_colorbar(
@@ -1196,10 +1177,7 @@ pub fn render_thermal_coupled_png(
     st: &StaticResult,
     view: ViewAngle,
 ) -> Result<()> {
-    let w = W_QHD;
-    let h = H_QHD;
-    let mut canvas = Canvas::new(w, h, BG_TOP);
-    canvas.fill_gradient_rect(0, 108, w, h - 108, BG_TOP, BG_BOT);
+    let mut canvas = new_qhd_canvas();
 
     let temp_ok = th.max_temp_c < mat.max_service_temp_c && st.min_safety_factor >= 1.5;
     let badge = if temp_ok {
@@ -1237,25 +1215,15 @@ pub fn render_thermal_coupled_png(
     canvas.fill_studio_backdrop(vp_l.x, vp_l.y, vp_l.w, vp_l.h, VP_TOP, VP_BOT, VP_GLOW);
     canvas.stroke_rect(vp_l.x, vp_l.y, vp_l.w, vp_l.h, BORDER);
     let cam_l = OrthoCamera::auto_frame(&mesh.nodes, vp_l, view.azimuth_deg, view.elevation_deg, 0.70);
-    render_mesh_contour(
-        &mut canvas,
-        mesh,
-        &th.temperatures_c,
-        None,
-        &cam_l,
-        &MeshRenderOptions {
-            colormap: Colormap::Inferno,
-            scalar_min: th.min_temp_c,
-            scalar_max: th.max_temp_c.max(th.min_temp_c + 0.1),
-            deform_scale: 0.0,
-            show_undeformed_ghost: false,
-            show_mesh_edges: false,
-            show_feature_edges: true,
-            show_iso_contours: true,
-            smooth_angle_deg: 50.0,
-            ultra_quality: true,
-        },
+    let t_opts = qhd_mesh_opts(
+        Colormap::Inferno,
+        th.min_temp_c,
+        th.max_temp_c.max(th.min_temp_c + 0.1),
+        0.0,
+        false,
+        50.0,
     );
+    render_mesh_contour(&mut canvas, mesh, &th.temperatures_c, None, &cam_l, &t_opts);
     // Underside CPU Die Baseplate Inset (reveals direct thermal source footprint!)
     let die_vp = Viewport {
         x: vp_l.x + vp_l.w - 310,
@@ -1273,25 +1241,7 @@ pub fn render_thermal_coupled_png(
         [44, 54, 82],
     );
     let cam_die = OrthoCamera::auto_frame(&mesh.nodes, die_vp, 32.0, -48.0, 0.78);
-    render_mesh_contour(
-        &mut canvas,
-        mesh,
-        &th.temperatures_c,
-        None,
-        &cam_die,
-        &MeshRenderOptions {
-            colormap: Colormap::Inferno,
-            scalar_min: th.min_temp_c,
-            scalar_max: th.max_temp_c.max(th.min_temp_c + 0.1),
-            deform_scale: 0.0,
-            show_undeformed_ghost: false,
-            show_mesh_edges: false,
-            show_feature_edges: true,
-            show_iso_contours: true,
-            smooth_angle_deg: 50.0,
-            ultra_quality: true,
-        },
-    );
+    render_mesh_contour(&mut canvas, mesh, &th.temperatures_c, None, &cam_die, &t_opts);
     canvas.stroke_rect(die_vp.x, die_vp.y, die_vp.w, die_vp.h, [251, 191, 36]);
     draw_text(
         &mut canvas,
@@ -1356,10 +1306,7 @@ pub fn render_thermal_coupled_png(
     canvas.fill_studio_backdrop(vp_r.x, vp_r.y, vp_r.w, vp_r.h, VP_TOP, VP_BOT, VP_GLOW);
     canvas.stroke_rect(vp_r.x, vp_r.y, vp_r.w, vp_r.h, BORDER);
     let d_scale = auto_deform_scale(mesh, st.max_displacement).min(120.0);
-    let mut pts_r = mesh.nodes.clone();
-    for (p, &d) in mesh.nodes.iter().zip(st.displacements.iter()) {
-        pts_r.push(*p + d * d_scale);
-    }
+    let pts_r = deformed_cloud(mesh, &st.displacements, d_scale);
     let cam_r = OrthoCamera::auto_frame(&pts_r, vp_r, view.azimuth_deg, view.elevation_deg, 0.72);
     let vm_mpa: Vec<f64> = st.nodal_von_mises.iter().map(|&v| v * 1e-6).collect();
     let s_max = (st.max_von_mises * 1e-6).max(1e-3);
@@ -1369,18 +1316,7 @@ pub fn render_thermal_coupled_png(
         &vm_mpa,
         Some(&st.displacements),
         &cam_r,
-        &MeshRenderOptions {
-            colormap: Colormap::Turbo,
-            scalar_min: 0.0,
-            scalar_max: s_max,
-            deform_scale: d_scale,
-            show_undeformed_ghost: true,
-            show_mesh_edges: false,
-            show_feature_edges: true,
-            show_iso_contours: true,
-            smooth_angle_deg: 50.0,
-            ultra_quality: true,
-        },
+        &qhd_mesh_opts(Colormap::Turbo, 0.0, s_max, d_scale, true, 50.0),
     );
     draw_text(
         &mut canvas,
@@ -1546,10 +1482,7 @@ pub fn render_modal_gallery_png(
     view: ViewAngle,
     excitation_hz: Option<f64>,
 ) -> Result<()> {
-    let w = W_QHD;
-    let h = H_QHD;
-    let mut canvas = Canvas::new(w, h, BG_TOP);
-    canvas.fill_gradient_rect(0, 108, w, h - 108, BG_TOP, BG_BOT);
+    let mut canvas = new_qhd_canvas();
 
     let f1 = modal.modes.first().map(|m| m.frequency_hz).unwrap_or(0.0);
     let (badge, bcol) = if let Some(f_ex) = excitation_hz {
@@ -1651,7 +1584,7 @@ pub fn render_modal_gallery_png(
 
     // Right sidebar
     let sx = 2012usize;
-    let sw = w - sx - 34;
+    let sw = W_QHD - sx - 34;
     canvas.fill_rect(sx, 136, sw, 1228, PANEL_BG);
     canvas.stroke_rect(sx, 136, sw, 1228, BORDER);
     draw_colorbar(

@@ -273,9 +273,7 @@ fn solve_reduced_spd_eigen(p: usize, k_sub: &[f64], m_sub: &[f64]) -> Result<(Ve
         }
         reg = if attempt == 0 { 1e-14 } else { reg * 100.0 };
         if attempt == 4 {
-            return Err(VoigtError::SingularMatrix(
-                "Reduced mass matrix became singular during modal subspace iteration".into(),
-            ));
+            return Err(VoigtError::sing("Reduced mass matrix became singular during modal subspace iteration"));
         }
     }
 
@@ -642,7 +640,7 @@ fn solve_modal_with_matrices(
     let mut is_fixed = vec![false; n_dof];
     for c in &problem.constraints {
         if c.node >= n_nodes {
-            return Err(VoigtError::InvalidInput("Constraint node out of range".into()));
+            return Err(VoigtError::inv("Constraint node out of range"));
         }
         for axis in 0..3 {
             if c.mask[axis] {
@@ -668,9 +666,7 @@ fn solve_modal_with_matrices(
     }
     let n_free = free_to_dof.len();
     if n_free == 0 {
-        return Err(VoigtError::InvalidInput(
-            "All DOFs are constrained; no free vibration modes exist".into(),
-        ));
+        return Err(VoigtError::inv("All DOFs are constrained; no free vibration modes exist"));
     }
 
     let k_ff = extract_free_submatrix(k_full, &dof_to_free, n_free);
@@ -911,9 +907,7 @@ pub fn solve_buckling(
         }
         let m = v_cols.len();
         if m == 0 {
-            return Err(VoigtError::InvalidInput(
-                "No compressive buckling modes exist under current load state".into(),
-            ));
+            return Err(VoigtError::inv("No compressive buckling modes exist under current load state"));
         }
         // Projected symmetric matrix H = V^T * S_G * V (eigenvalues are mu = 1/lambda_cr)
         let sg_v: Vec<Vec<f64>> = v_cols.iter().map(|v| sg_ff.mul_vec(v)).collect();
@@ -1068,9 +1062,7 @@ pub fn solve_acoustic_modes(
     let n_nodes = mesh.num_nodes();
     let n_elem = mesh.num_elements();
     if n_nodes == 0 || n_elem == 0 {
-        return Err(VoigtError::Mesh(
-            "Cannot run acoustic modal analysis on empty mesh".into(),
-        ));
+        return Err(VoigtError::mesh("Cannot run acoustic modal analysis on empty mesh"));
     }
     if !(problem.speed_of_sound_m_s.is_finite() && problem.speed_of_sound_m_s > 0.0) {
         return Err(VoigtError::InvalidInput(format!(
@@ -1147,9 +1139,7 @@ pub fn solve_acoustic_modes(
     }
     let n_free = free_to_node.len();
     if n_free < 2 {
-        return Err(VoigtError::InvalidInput(
-            "Insufficient free acoustic nodes to extract cavity eigenmodes".into(),
-        ));
+        return Err(VoigtError::inv("Insufficient free acoustic nodes to extract cavity eigenmodes"));
     }
 
     let k_ff = extract_free_submatrix(&k_full, &node_to_free, n_free);
