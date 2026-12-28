@@ -496,3 +496,18 @@
     - **`TET10`**：$K_{xx}$ 误差 **0.244%**、$C_{zz}$ 误差 **1.174%**、$C_{\theta y, My}$ 误差 **0.301%**、$|C_{z,My}|$ 误差 **0.766%**、互等误差 **`2.02e-11`**、求逆残差 **`2.63e-15`**；
     - 同步验证 `.vgt` DSL `solve: stiffness(face="right")` + `wasm_api` + 零 CDN HTML5 + MCP `voigt_eval` 全闭环。
   - 全量验收：`#![forbid(unsafe_code)]`、`PRODUCTION_UNWRAP_EXPECT_COUNT=0`、唯一依赖 `flate2`、`cargo clippy --all-targets -- -D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings` 零警告、`wasm32-unknown-unknown` 零警告、`cargo test` **75/75 全绿**（**36 项黄金解析基准**）、`release-lite` **1,125 KB**（`1,151,536 bytes` / `1.10 MiB`，仅 `+96 bytes`，严格 `<= 1.15 MiB`）、`release` **1.72 MiB**（`1,808,336 bytes`）。
+
+
+## v3.6.17 — 3D 多孔介质达西渗流与 Terzaghi 管涌安全审计（`solve: darcy`，第 37 项黄金解析基准）
+- **共享标量 FEM 装配与 3D 达西渗流求解器（`src/thermal.rs`）**：
+  - 提炼共享平行装配函数 `assemble_scalar_conductance`（同时服务直流电传导与达西渗流），新增 `darcy_medium_permeability` 介质预设库（`gravel`, `sandstone`, `sintered_bronze`, `carbon_gdl`, `concrete`, `clay`）、`DarcyBC`（`FixedPressure` / `FlowRateIn`）、`DarcyProblem`、`DarcyResult` 与 `solve_darcy_seepage`（覆盖 `TET4`/`TET10`/`HEX8` 与按单元异质渗透率 $\kappa_e$）。
+  - 精确输出每单元 3D 达西流速 $\mathbf{v}=-\frac{\kappa}{\mu}\nabla p$、总透水流量 $Q$（$\text{m}^3/\text{s}$ 与 `L/min`）、压降 $\Delta p$、等效体渗透率 $\kappa_{\text{eff}}$、峰值水力坡降 $i_{\max}=\|\nabla p\|/(\rho_w g)$ 以及 Terzaghi 管涌安全系数 $SF_{\text{piping}}=i_c / i_{\max}$。
+- **`.vgt` DSL 与全栈贯通（`src/dsl.rs`, `src/export.rs`, `src/audit.rs`, `src/main.rs`, `src/mcp.rs`）**：
+  - `.vgt` DSL 新增 `fluid_pressure(face=..., pa=...)`、`flow_rate(face=..., lpm=...)`、`permeability_region(box=[...], permeability=...)` 与 `solve: darcy(permeability=..., viscosity=..., medium=...)`（支持 `bar`/`lpm`/`L/min`/`m3/s`/`cP`/`mPa*s`/`Pa*s`/`darcy`/`D`/`mD`/`m2` 单位）。
+  - 结构化输出 `darcy_seepage` JSON、VTU（`PorePressure_Pa`, `DarcyVelocity_m_s`）、零 CDN HTML5 查看器、CLI、MCP 与 `wasm_api`，并在 $SF_{\text{piping}} < 2.0$ 或 `< 1.0` 时自动触发 `PIPING_RISK` 防渗改型建议。
+- **第 37 项黄金解析基准与全红线验收**：
+  - 新增 `golden_3d_darcy_seepage_and_heterogeneous_layers`：
+    - 均匀 3D 多孔岩芯（`0.5×0.1×0.1 m`, $\kappa=10^{-11}\,\text{m}^2$, $\Delta p=50\,\text{kPa}$）：流量 $Q=1.000000\times 10^{-5}\,\text{m}^3/\text{s}$、流速 $v=1.000000\times 10^{-3}\,\text{m/s}$、等效渗透率 $\kappa_{\text{eff}}=1.000000\times 10^{-11}\,\text{m}^2$，三项误差全部 **`0.00000%`**；
+    - 双层串联异质滤芯（左 $\kappa_1$、右 $\kappa_2=4\kappa_1$）：等效渗透率 `1.600000e-11`（精确调和平均，误差 **`0.00000%`**）、中界面压力 `10000.000 Pa`（精确解 `10000.000 Pa`，误差 **`0.00000%`**）；
+    - 同步验证 `FlowRateIn` Neumann 入口流量边界、Terzaghi `PIPING_RISK` 触发及 `.vgt` DSL + `wasm_api` + 零 CDN HTML5 + MCP `voigt_eval` 全链路闭环。
+  - 全量验收：`#![forbid(unsafe_code)]`、`PRODUCTION_UNWRAP_EXPECT_COUNT=0`、唯一依赖 `flate2`、`cargo clippy --all-targets -- -D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings` 零警告、`wasm32-unknown-unknown` 零警告、`cargo test` **76/76 全绿**（**37 项黄金解析基准**）、`release-lite` **1,141 KB**（`1,168,112 bytes` / `1.11 MiB`，严格 `<= 1.13 MiB` 且 `<= 1.15 MiB`）、`release` **1.76 MiB**（`1,841,392 bytes`）。

@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use crate::dsl::{AdaptiveStep, DslStatement, ExecutedSimulation, SimulationOutcome, SolveSpec};
 use crate::dynamics::TransientDynamicResult;
 use crate::export::{
-    acoustic_summary_json, creep_summary_json, electro_thermal_summary_json,
+    acoustic_summary_json, creep_summary_json, darcy_summary_json, electro_thermal_summary_json,
     fracture_result_to_json, hyperelastic_summary_json, laminate_audit_to_json,
     port_stiffness_summary_json, response_spectrum_summary_json,
 };
@@ -21,7 +21,7 @@ use crate::structural::{
     AnchorReaction, LoadcaseEnvelopeResult, PortStiffnessResult, StaticResult,
     StressLinearizationResult,
 };
-use crate::thermal::{ElectroThermalResult, ThermalResult};
+use crate::thermal::{DarcyResult, ElectroThermalResult, ThermalResult};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuditVerdict {
@@ -119,6 +119,7 @@ pub struct EngineeringAudit {
     pub hyperelastic: Option<Box<NonlinearStaticResult>>,
     pub acoustic: Option<Box<AcousticResult>>,
     pub port_stiffness: Option<Box<PortStiffnessResult>>,
+    pub darcy_seepage: Option<Box<DarcyResult>>,
     pub modal_mass_ratios_xyz: Option<[f64; 3]>,
     pub response_spectrum: Option<Box<ResponseSpectrumResult>>,
     pub hotspots: Vec<HotspotInfo>,
@@ -166,6 +167,7 @@ impl EngineeringAudit {
             hyperelastic: None,
             acoustic: None,
             port_stiffness: None,
+            darcy_seepage: None,
             modal_mass_ratios_xyz: None,
             response_spectrum: None,
             hotspots: Vec::new(),
@@ -344,6 +346,9 @@ impl EngineeringAudit {
         if let Some(ref ps) = self.port_stiffness {
             j_val(&mut m, "port_stiffness", port_stiffness_summary_json(ps));
         }
+        if let Some(ref dr) = self.darcy_seepage {
+            j_val(&mut m, "darcy_seepage", darcy_summary_json(dr));
+        }
         if let Some(mr) = self.modal_mass_ratios_xyz {
             j_val(&mut m, "cumulative_modal_mass_ratios_xyz", JsonValue::Array(mr.iter().map(|&v| JsonValue::Number(r4(v))).collect()));
         }
@@ -491,6 +496,7 @@ pub fn audit_executed_simulation(exec: &ExecutedSimulation) -> EngineeringAudit 
         }
         SimulationOutcome::Acoustic(ac) => audit_acoustic(&exec.spec.name, ac),
         SimulationOutcome::PortStiffness(ps) => audit_port_stiffness(&exec.spec.name, ps),
+        SimulationOutcome::Darcy(dr) => audit_darcy(&exec.spec.name, dr),
         SimulationOutcome::Harmonic(hm) => audit_harmonic(&exec.spec.name, hm),
         SimulationOutcome::TransientDynamic(td) => {
             let target = match exec.spec.solve {
@@ -1031,21 +1037,10 @@ pub fn audit_static(
         equilibrium_moment_residual_nm: Some(
             (res.applied_moment_sum + res.reaction_moment_sum).norm(),
         ),
-        governing_loadcase: None,
-        stress_linearization: Vec::new(),
-        bolt_joints: Vec::new(),
-        laminate_audit: None,
-        fracture_audit: None,
-        creep_audit: None,
-        electro_thermal: None,
-        hyperelastic: None,
-        acoustic: None,
-        port_stiffness: None,
-        modal_mass_ratios_xyz: None,
-        response_spectrum: None,
         hotspots,
         recommendations: recs,
         material_alternatives: alts,
+        ..EngineeringAudit::empty("", "")
     }
 }
 
@@ -1374,21 +1369,9 @@ pub fn audit_thermal(
             .map(|s| (s.applied_force_sum + s.reaction_force_sum).norm()),
         equilibrium_moment_residual_nm: coupled_static
             .map(|s| (s.applied_moment_sum + s.reaction_moment_sum).norm()),
-        governing_loadcase: None,
-        stress_linearization: Vec::new(),
-        bolt_joints: Vec::new(),
-        laminate_audit: None,
-        fracture_audit: None,
-        creep_audit: None,
-        electro_thermal: None,
-        hyperelastic: None,
-        acoustic: None,
-        port_stiffness: None,
-        modal_mass_ratios_xyz: None,
-        response_spectrum: None,
         hotspots,
         recommendations: recs,
-        material_alternatives: Vec::new(),
+        ..EngineeringAudit::empty("", "")
     }
 }
 
@@ -1407,6 +1390,48 @@ pub fn audit_port_stiffness(model_name: &str, ps: &PortStiffnessResult) -> Engin
     if ps.reciprocity_rel_err > 1e-4 {
         a.verdict = AuditVerdict::Warning;
         a.score_0_100 = 75;
+    }
+    a
+}
+
+/// Deterministic Geotechnical / Filtration Audit for 3D Darcy Porous Media Seepage & Piping Safety.
+pub fn audit_darcy(model_name: &str, dr: &DarcyResult) -> EngineeringAudit {
+    let mut a = EngineeringAudit::empty(model_name, "darcy_seepage");
+    a.target_safety_factor = 2.0;
+    a.min_safety_factor = Some(dr.piping_safety_factor);
+    a.darcy_seepage = Some(Box::new(dr.clone()));
+    if dr.piping_safety_factor < 1.0 {
+        a.verdict = AuditVerdict::Fail;
+        a.score_0_100 = 25;
+        a.recommendations.push(RedesignAction {
+            category: "PIPING_RISK".into(),
+            priority: "CRITICAL".into(),
+            summary: format!(
+                "Critical hydraulic piping risk: i_max={:.3} exceeds critical i_c={:.2} (SF={:.2}x < 1.0)",
+                dr.max_hydraulic_gradient, dr.critical_hydraulic_gradient, dr.piping_safety_factor
+            ),
+            quantitative_detail: format!(
+                "Seepage flow Q={:.3} L/min across dP={:.1} kPa (k_eff={:.3e} m^2). Lengthen seepage path, install a low-permeability cutoff wall, or add downstream weighted filter blanket.",
+                dr.total_flow_lpm,
+                dr.pressure_drop_pa * 1e-3,
+                dr.effective_permeability_m2
+            ),
+        });
+    } else if !dr.piping_passes {
+        a.verdict = AuditVerdict::Warning;
+        a.score_0_100 = 70;
+        a.recommendations.push(RedesignAction {
+            category: "PIPING_RISK".into(),
+            priority: "RECOMMENDED".into(),
+            summary: format!(
+                "Low piping safety margin: SF={:.2}x < 2.0 (i_max={:.3} vs i_c={:.2})",
+                dr.piping_safety_factor, dr.max_hydraulic_gradient, dr.critical_hydraulic_gradient
+            ),
+            quantitative_detail: format!(
+                "Increase seepage path length or add graded drainage filter to raise Terzaghi piping SF above 2.0 (Q={:.3} L/min).",
+                dr.total_flow_lpm
+            ),
+        });
     }
     a
 }
@@ -2156,6 +2181,7 @@ fn outcome_mass_kg(exec: &ExecutedSimulation) -> f64 {
         SimulationOutcome::PrestressedModal(pm) => pm.prestressed_modal.total_mass_kg,
         SimulationOutcome::Acoustic(ac) => ac.cavity_volume_m3 * 1.204,
         SimulationOutcome::PortStiffness(ps) => ps.total_mass_kg,
+        SimulationOutcome::Darcy(dr) => dr.total_volume_m3 * 1000.0,
         SimulationOutcome::Harmonic(hm) => hm.total_mass_kg,
         SimulationOutcome::TransientDynamic(td) => td.total_mass_kg,
         SimulationOutcome::RandomVibration(rv) => rv.total_mass_kg,

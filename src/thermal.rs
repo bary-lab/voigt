@@ -1050,6 +1050,42 @@ pub struct ElectroThermalResult {
     pub total_time_ms: f64,
 }
 
+/// Shared parallel 3D scalar conductance assembly `K = int grad(N)^T c_e grad(N) dV`
+/// reused by both DC electrical conduction (`c_e = sigma_e`) and Darcy seepage (`c_e = kappa_e / mu`).
+fn assemble_scalar_conductance(mesh: &VolumeMesh, elem_coeff: &[f64]) -> Result<CsrMatrix> {
+    let n = mesh.num_nodes();
+    let n_elem = mesh.num_elements();
+    type Chunk = Result<Vec<(usize, usize, f64)>>;
+    let chunks: Vec<Chunk> = parallel_range_map(n_elem, 128, |lo, hi| {
+        let mut kt = Vec::with_capacity((hi - lo) * 64);
+        for (ei, &coeff) in elem_coeff.iter().enumerate().take(hi).skip(lo) {
+            if !(coeff.is_finite() && coeff > 0.0) {
+                return Err(VoigtError::InvalidInput(format!(
+                    "Element {ei} scalar conductivity/mobility must be positive finite, got {coeff}"
+                )));
+            }
+            let elem = &mesh.elements[ei];
+            let (ke, _, _) = element_thermal_matrices(elem, &mesh.nodes, coeff, 0.0)?;
+            let en = elem.nodes();
+            let m = en.len();
+            for (a, &na) in en.iter().enumerate() {
+                for (b, &nb) in en.iter().enumerate() {
+                    let kv = ke[a * m + b];
+                    if kv != 0.0 {
+                        kt.push((na, nb, kv));
+                    }
+                }
+            }
+        }
+        Ok(kt)
+    });
+    let mut k_builder = TripletBuilder::with_capacity(n, n, n_elem * 64);
+    for ch in chunks {
+        k_builder.extend_from(ch?);
+    }
+    Ok(k_builder.build_csr())
+}
+
 /// Solve 3D steady DC electrical conduction -> exact volumetric Joule heat `q = sigma_e ||grad V||^2`
 /// -> steady 3D heat transfer (convection/radiation/Dirichlet) -> optional 3D thermo-elastic stress!
 pub fn solve_electro_thermal(
@@ -1068,39 +1104,10 @@ pub fn solve_electro_thermal(
 
     // 1. Assemble 3D electrical conductance matrix K_e = int grad(N)^T sigma_e grad(N) dV
     let t_elec = Timer::now();
-    type ElChunk = Result<Vec<(usize, usize, f64)>>;
-    let chunks: Vec<ElChunk> = parallel_range_map(n_elem, 128, |lo, hi| {
-        let mut kt = Vec::with_capacity((hi - lo) * 64);
-        for ei in lo..hi {
-            let elem = &mesh.elements[ei];
-            let mat_e = mesh.material_for_element(ei, &problem.material);
-            let sigma_e = mat_e.electrical_conductivity;
-            if !(sigma_e.is_finite() && sigma_e > 0.0) {
-                return Err(VoigtError::InvalidInput(format!(
-                    "Material '{}' electrical_conductivity must be positive finite, got {sigma_e}",
-                    mat_e.id
-                )));
-            }
-            let (ke, _, _) = element_thermal_matrices(elem, &mesh.nodes, sigma_e, 0.0)?;
-            let en = elem.nodes();
-            let m = en.len();
-            for (a, &na) in en.iter().enumerate() {
-                for (b, &nb) in en.iter().enumerate() {
-                    let kv = ke[a * m + b];
-                    if kv != 0.0 {
-                        kt.push((na, nb, kv));
-                    }
-                }
-            }
-        }
-        Ok(kt)
-    });
-
-    let mut k_builder = TripletBuilder::with_capacity(n, n, n_elem * 64);
-    for ch in chunks {
-        k_builder.extend_from(ch?);
-    }
-    let k_orig = k_builder.build_csr();
+    let elem_sigma: Vec<f64> = (0..n_elem)
+        .map(|ei| mesh.material_for_element(ei, &problem.material).electrical_conductivity)
+        .collect();
+    let k_orig = assemble_scalar_conductance(mesh, &elem_sigma)?;
 
     let mut rhs = vec![0.0; n];
     let mut fixed_map = vec![None::<f64>; n];
@@ -1264,5 +1271,280 @@ pub fn solve_electro_thermal(
         static_result,
         electrical_solve_time_ms,
         total_time_ms: t_total.elapsed_ms(),
+    })
+}
+
+/// Built-in porous media intrinsic permeability presets `kappa` [m^2].
+pub fn darcy_medium_permeability(medium: &str) -> Option<(f64, &'static str)> {
+    match medium.trim().to_ascii_lowercase().as_str() {
+        "gravel" => Some((1.0e-8, "gravel")),
+        "sandstone" | "sand" => Some((1.0e-12, "sandstone")),
+        "sintered_bronze" | "filter" | "bronze_filter" => Some((2.5e-11, "sintered_bronze")),
+        "carbon_gdl" | "gdl" | "fuel_cell" => Some((1.2e-11, "carbon_gdl")),
+        "concrete" => Some((1.0e-17, "concrete")),
+        "clay" | "cutoff_wall" => Some((1.0e-15, "clay")),
+        _ => None,
+    }
+}
+
+/// Boundary conditions for 3D steady Darcy porous media seepage `-div((kappa/mu) * grad(p)) = 0`.
+#[derive(Debug, Clone)]
+pub enum DarcyBC {
+    /// Fixed pore/fluid pressure `p = p_0` [Pa] on listed nodes.
+    FixedPressure { nodes: Vec<usize>, pressure_pa: f64 },
+    /// Prescribed inward volumetric flow rate `Q_in` [m^3/s] distributed uniformly on listed faces.
+    FlowRateIn { face_indices: Vec<usize>, flow_m3_s: f64 },
+}
+
+/// Complete specification for 3D Darcy Porous Media Seepage & Piping Safety analysis.
+#[derive(Debug, Clone)]
+pub struct DarcyProblem {
+    /// Default intrinsic permeability `kappa` [m^2] (e.g. `1e-12 m^2` for sandstone).
+    pub permeability_m2: f64,
+    /// Optional per-element heterogeneous permeability [m^2] (multi-layer filters, cutoff walls).
+    pub element_permeability_m2: Option<Vec<f64>>,
+    /// Fluid dynamic viscosity `mu` [Pa*s] (default: `1.002e-3` for 20 C water).
+    pub viscosity_pa_s: f64,
+    pub medium_name: String,
+    /// Fluid unit weight `rho * g` [Pa/m] for hydraulic gradient `i = ||grad p|| / (rho * g)` (default: `9806.65` water).
+    pub fluid_unit_weight_pa_m: f64,
+    /// Terzaghi critical hydraulic gradient `i_c` for piping safety factor `SF = i_c / i_max` (default: `1.0`).
+    pub critical_hydraulic_gradient: f64,
+    pub bcs: Vec<DarcyBC>,
+    pub pcg_tol: f64,
+    pub pcg_max_iters: usize,
+}
+
+impl DarcyProblem {
+    pub fn new(permeability_m2: f64, viscosity_pa_s: f64) -> Self {
+        Self {
+            permeability_m2,
+            element_permeability_m2: None,
+            viscosity_pa_s,
+            medium_name: "custom".into(),
+            fluid_unit_weight_pa_m: 9806.65,
+            critical_hydraulic_gradient: 1.0,
+            bcs: Vec::new(),
+            pcg_tol: 1e-10,
+            pcg_max_iters: 8000,
+        }
+    }
+}
+
+/// Complete results of a 3D Darcy Porous Media Seepage & Terzaghi Piping Safety solve.
+#[derive(Debug, Clone)]
+pub struct DarcyResult {
+    pub pressures_pa: Vec<f64>,
+    pub element_velocities_m_s: Vec<Vec3>,
+    pub nodal_velocities_m_s: Vec<Vec3>,
+    pub min_pressure_pa: f64,
+    pub max_pressure_pa: f64,
+    pub pressure_drop_pa: f64,
+    pub total_flow_m3_s: f64,
+    pub total_flow_lpm: f64,
+    pub max_darcy_velocity_m_s: f64,
+    pub effective_permeability_m2: f64,
+    pub max_hydraulic_gradient: f64,
+    pub critical_hydraulic_gradient: f64,
+    pub piping_safety_factor: f64,
+    pub piping_passes: bool,
+    pub medium: String,
+    pub viscosity_pa_s: f64,
+    pub total_volume_m3: f64,
+    pub solve_time_ms: f64,
+}
+
+/// Solve 3D steady Darcy porous media seepage `-div((kappa(x)/mu) * grad(p)) = 0`
+/// across `TET4`, `TET10`, and `HEX8` with optional heterogeneous per-element permeability
+/// and Terzaghi hydraulic-gradient piping safety audit.
+pub fn solve_darcy_seepage(mesh: &VolumeMesh, problem: &DarcyProblem) -> Result<DarcyResult> {
+    let t0 = Timer::now();
+    let n = mesh.num_nodes();
+    let n_elem = mesh.num_elements();
+    if n == 0 || n_elem == 0 {
+        return Err(VoigtError::Mesh("Cannot solve Darcy seepage on empty mesh".into()));
+    }
+    if !(problem.viscosity_pa_s.is_finite() && problem.viscosity_pa_s > 0.0) {
+        return Err(VoigtError::InvalidInput(format!(
+            "Darcy viscosity must be positive finite, got {}",
+            problem.viscosity_pa_s
+        )));
+    }
+    let elem_perm: Vec<f64> = if let Some(ref ep) = problem.element_permeability_m2 {
+        if ep.len() != n_elem {
+            return Err(VoigtError::InvalidInput(format!(
+                "element_permeability_m2 length {} != num_elements {n_elem}",
+                ep.len()
+            )));
+        }
+        ep.clone()
+    } else {
+        vec![problem.permeability_m2; n_elem]
+    };
+    let elem_mob: Vec<f64> = elem_perm
+        .iter()
+        .map(|&k| k / problem.viscosity_pa_s)
+        .collect();
+    let k_orig = assemble_scalar_conductance(mesh, &elem_mob)?;
+
+    let mut rhs = vec![0.0; n];
+    let mut fixed_map = vec![None::<f64>; n];
+    for bc in &problem.bcs {
+        match bc {
+            DarcyBC::FixedPressure { nodes, pressure_pa } => {
+                if !pressure_pa.is_finite() {
+                    return Err(VoigtError::InvalidInput("Non-finite fixed fluid pressure".into()));
+                }
+                for &ni in nodes {
+                    if ni >= n {
+                        return Err(VoigtError::InvalidInput(format!(
+                            "FixedPressure node {ni} out of range"
+                        )));
+                    }
+                    fixed_map[ni] = Some(*pressure_pa);
+                }
+            }
+            DarcyBC::FlowRateIn {
+                face_indices,
+                flow_m3_s,
+            } => {
+                if !flow_m3_s.is_finite() {
+                    return Err(VoigtError::InvalidInput("Non-finite Darcy flow rate".into()));
+                }
+                let area_sum: f64 = face_indices
+                    .iter()
+                    .filter_map(|&fi| mesh.surface_faces.get(fi))
+                    .map(|f| f.area)
+                    .sum();
+                if area_sum <= 1e-20 {
+                    return Err(VoigtError::InvalidInput(
+                        "FlowRateIn applied to zero-area face selection".into(),
+                    ));
+                }
+                let v_in = *flow_m3_s / area_sum;
+                for &fi in face_indices {
+                    let face = &mesh.surface_faces[fi];
+                    let w = v_in * face.area / face.nodes.len() as f64;
+                    for &ni in &face.nodes {
+                        rhs[ni] += w;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut fixed_pairs = Vec::new();
+    let mut fixed_dofs = Vec::new();
+    for (ni, p) in fixed_map.into_iter().enumerate() {
+        if let Some(pv) = p {
+            fixed_pairs.push((ni, pv));
+            fixed_dofs.push(ni);
+        }
+    }
+    if fixed_pairs.is_empty() {
+        return Err(VoigtError::SingularMatrix(
+            "Darcy seepage requires at least one fixed fluid_pressure reference boundary".into(),
+        ));
+    }
+    k_orig.check_constraint_sufficiency(1, &fixed_dofs)?;
+
+    let mut k_bc = k_orig.clone();
+    k_bc.apply_dirichlet(&mut rhs, &fixed_pairs);
+    let mut pressures = vec![0.0; n];
+    for &(dof, val) in &fixed_pairs {
+        pressures[dof] = val;
+    }
+    let _ = solve_scalar_spd(&k_bc, &rhs, &mut pressures, problem.pcg_tol, problem.pcg_max_iters)?;
+
+    // Exact total volumetric flow rate Q = sum_{r_i > 0} (K_orig * p)_i [m^3/s]
+    let mut nodal_q = vec![0.0; n];
+    k_orig.spmv(&pressures, &mut nodal_q);
+    let total_flow_m3_s: f64 = nodal_q.iter().copied().filter(|&v| v > 0.0).sum();
+    let total_flow_lpm = total_flow_m3_s * 60_000.0;
+
+    let mut min_p = f64::INFINITY;
+    let mut max_p = f64::NEG_INFINITY;
+    for &p in &pressures {
+        min_p = min_p.min(p);
+        max_p = max_p.max(p);
+    }
+    let pressure_drop_pa = (max_p - min_p).max(0.0);
+
+    // Recover per-element 3D Darcy velocity v = -(kappa/mu)*grad(p) & hydraulic gradient i = ||grad p||/(rho*g)
+    let mut elem_vels = Vec::with_capacity(n_elem);
+    let mut nodal_v_num = vec![Vec3::ZERO; n];
+    let mut nodal_v_den = vec![0.0; n];
+    let mut max_v = 0.0_f64;
+    let mut max_grad_p = 0.0_f64;
+    let mut flow_dir_sum = Vec3::ZERO;
+    let mut total_vol = 0.0;
+
+    for (ei, elem) in mesh.elements.iter().enumerate() {
+        let mob = elem_mob[ei];
+        let (neg_grad_p, _diss, vol_e) =
+            element_electric_field_and_joule(elem, &mesh.nodes, &pressures, mob)?;
+        let vel = neg_grad_p * mob;
+        elem_vels.push(vel);
+        total_vol += vol_e;
+        flow_dir_sum += vel * vol_e;
+        max_v = max_v.max(vel.norm());
+        max_grad_p = max_grad_p.max(neg_grad_p.norm());
+        for &ni in elem.nodes() {
+            nodal_v_num[ni] += vel * vol_e;
+            nodal_v_den[ni] += vol_e;
+        }
+    }
+    let nodal_vels: Vec<Vec3> = nodal_v_num
+        .iter()
+        .zip(nodal_v_den.iter())
+        .map(|(&v, &w)| if w > 1e-30 { v * (1.0 / w) } else { Vec3::ZERO })
+        .collect();
+
+    // Effective bulk permeability along dominant macroscopic flow direction:
+    // k_eff = Q * mu * L_flow / (A_eff * dP), where A_eff = V_total / L_flow.
+    let bb = mesh.bbox();
+    let span = bb.max - bb.min;
+    let d_hat = flow_dir_sum.normalized();
+    let l_flow = if d_hat.norm() > 0.5 {
+        (span.x * d_hat.x.abs() + span.y * d_hat.y.abs() + span.z * d_hat.z.abs()).max(1e-9)
+    } else {
+        span.x.max(span.y).max(span.z).max(1e-9)
+    };
+    let a_eff = (total_vol / l_flow).max(1e-18);
+    let effective_permeability_m2 = if pressure_drop_pa > 1e-12 && total_flow_m3_s > 0.0 {
+        total_flow_m3_s * problem.viscosity_pa_s * l_flow / (a_eff * pressure_drop_pa)
+    } else {
+        problem.permeability_m2
+    };
+
+    let unit_wt = problem.fluid_unit_weight_pa_m.max(1.0);
+    let max_hydraulic_gradient = max_grad_p / unit_wt;
+    let i_c = problem.critical_hydraulic_gradient.max(1e-6);
+    let piping_safety_factor = if max_hydraulic_gradient > 1e-12 {
+        (i_c / max_hydraulic_gradient).min(999.0)
+    } else {
+        999.0
+    };
+    let piping_passes = piping_safety_factor >= 2.0;
+
+    Ok(DarcyResult {
+        pressures_pa: pressures,
+        element_velocities_m_s: elem_vels,
+        nodal_velocities_m_s: nodal_vels,
+        min_pressure_pa: min_p,
+        max_pressure_pa: max_p,
+        pressure_drop_pa,
+        total_flow_m3_s,
+        total_flow_lpm,
+        max_darcy_velocity_m_s: max_v,
+        effective_permeability_m2,
+        max_hydraulic_gradient,
+        critical_hydraulic_gradient: i_c,
+        piping_safety_factor,
+        piping_passes,
+        medium: problem.medium_name.clone(),
+        viscosity_pa_s: problem.viscosity_pa_s,
+        total_volume_m3: total_vol,
+        solve_time_ms: t0.elapsed_ms(),
     })
 }

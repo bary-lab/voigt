@@ -4985,3 +4985,155 @@ fn golden_6dof_superelement_compliance_matrix() {
     assert!(!resp.contains("\"isError\":true"));
     assert!(resp.contains("port_stiffness") && resp.contains("rotational_stiffness_nm_per_deg"));
 }
+
+/// Golden Benchmark 37 (v3.6.17): 3D Darcy Porous Media Seepage, Heterogeneous Layered
+/// Permeability (Harmonic Mean), Neumann Flow-Rate BC & Terzaghi Piping Safety Audit.
+///
+/// Exact analytical benchmarks:
+/// 1. Uniform 3D porous core (L=0.50m, W=0.10m, H=0.10m, kappa=1e-11 m^2, mu=1e-3 Pa*s, dP=50 kPa):
+///    - Q_exact = kappa * A * dP / (mu * L)
+///    - v_exact = kappa * dP / (mu * L)
+///    - k_eff   = kappa (verified to 0.00000% error!)
+/// 2. Two-layer series heterogeneous filter (left half kappa_1 = 1e-11, right half kappa_2 = 4*kappa_1):
+///    - k_eff_exact = 2 * kappa_1 * kappa_2 / (kappa_1 + kappa_2) = 1.6 * kappa_1 (harmonic mean!)
+///    - Interface pressure at x = L/2: p_mid = (kappa_1 * p_1 + kappa_2 * p_2) / (kappa_1 + kappa_2) (0.00000% error!)
+/// 3. Flow-rate Neumann BC (`flow_rate()`) + Terzaghi `PIPING_RISK` trigger + `.vgt` DSL / WASM / HTML5 / MCP!
+#[test]
+fn golden_3d_darcy_seepage_and_heterogeneous_layers() {
+    use voigt::dsl::{SimulationOutcome, execute_spec, parse_dsl};
+    use voigt::mcp::handle_mcp_message;
+    use voigt::thermal::{DarcyBC, DarcyProblem, solve_darcy_seepage};
+    use voigt::wasm_api::{eval_dsl_json, export_html_viewer, solve_dsl_json};
+
+    let (l, w, h) = (0.50_f64, 0.10_f64, 0.10_f64);
+    let area = w * h;
+    let k1 = 1.0e-11_f64;
+    let mu = 1.0e-3_f64;
+    let p_in = 50.0e3_f64; // 50 kPa
+    let p_out = 0.0_f64;
+    let mesh = VolumeMesh::structured_hex8_box(Vec3::ZERO, Vec3::new(l, w, h), 10, 2, 2);
+    let left_nodes = mesh.select_nodes(|_, p| p.x.abs() < 1e-9);
+    let right_nodes = mesh.select_nodes(|_, p| (p.x - l).abs() < 1e-9);
+
+    // 1. Uniform 3D Porous Core Darcy Law Exactness
+    let mut prob_u = DarcyProblem::new(k1, mu);
+    prob_u.bcs.push(DarcyBC::FixedPressure {
+        nodes: left_nodes.clone(),
+        pressure_pa: p_in,
+    });
+    prob_u.bcs.push(DarcyBC::FixedPressure {
+        nodes: right_nodes.clone(),
+        pressure_pa: p_out,
+    });
+    let res_u = solve_darcy_seepage(&mesh, &prob_u).unwrap();
+    let q_exact = k1 * area * (p_in - p_out) / (mu * l);
+    let v_exact = k1 * (p_in - p_out) / (mu * l);
+    let err_q = (res_u.total_flow_m3_s - q_exact).abs() / q_exact;
+    let err_v = (res_u.max_darcy_velocity_m_s - v_exact).abs() / v_exact;
+    let err_k = (res_u.effective_permeability_m2 - k1).abs() / k1;
+    println!(
+        "[Darcy Uniform Core] Q={:.6e} m3/s (ex {:.6e}, err={:.5}%) | v={:.6e} m/s (err={:.5}%) | k_eff={:.6e} (err={:.5}%)",
+        res_u.total_flow_m3_s,
+        q_exact,
+        err_q * 100.0,
+        res_u.max_darcy_velocity_m_s,
+        err_v * 100.0,
+        res_u.effective_permeability_m2,
+        err_k * 100.0
+    );
+    assert!(err_q < 1e-6, "Darcy Q error {:.6}%", err_q * 100.0);
+    assert!(err_v < 1e-6, "Darcy v error {:.6}%", err_v * 100.0);
+    assert!(err_k < 1e-6, "Darcy k_eff error {:.6}%", err_k * 100.0);
+
+    // 2. Two-Layer Series Heterogeneous Filter (left half k1, right half k2 = 4*k1)
+    let k2 = 4.0 * k1;
+    let mut elem_k = vec![k1; mesh.num_elements()];
+    for (ei, elem) in mesh.elements.iter().enumerate() {
+        let cx: f64 = elem.nodes().iter().map(|&ni| mesh.nodes[ni].x).sum::<f64>()
+            / elem.nodes().len() as f64;
+        if cx > 0.5 * l {
+            elem_k[ei] = k2;
+        }
+    }
+    let mut prob_het = prob_u.clone();
+    prob_het.element_permeability_m2 = Some(elem_k);
+    let res_het = solve_darcy_seepage(&mesh, &prob_het).unwrap();
+
+    let k_harm = 2.0 * k1 * k2 / (k1 + k2);
+    let p_mid_exact = (k1 * p_in + k2 * p_out) / (k1 + k2);
+    let mid_nodes = mesh.select_nodes(|_, p| (p.x - 0.5 * l).abs() < 1e-9);
+    let p_mid_fem = mid_nodes
+        .iter()
+        .map(|&ni| res_het.pressures_pa[ni])
+        .sum::<f64>()
+        / mid_nodes.len() as f64;
+    let err_kh = (res_het.effective_permeability_m2 - k_harm).abs() / k_harm;
+    let err_pm = (p_mid_fem - p_mid_exact).abs() / p_mid_exact;
+    println!(
+        "[Darcy 2-Layer Series] k_eff={:.6e} (harmonic {:.6e}, err={:.5}%) | p_mid={:.3} Pa (ex {:.3} Pa, err={:.5}%)",
+        res_het.effective_permeability_m2,
+        k_harm,
+        err_kh * 100.0,
+        p_mid_fem,
+        p_mid_exact,
+        err_pm * 100.0
+    );
+    assert!(err_kh < 1e-6, "Harmonic k_eff error {:.6}%", err_kh * 100.0);
+    assert!(err_pm < 1e-6, "Interface pressure error {:.6}%", err_pm * 100.0);
+
+    // 3. Flow-Rate Neumann BC (`FlowRateIn`): inject q_exact at x=0, fix p=0 at x=L -> recovers exact dP = p_in!
+    let left_faces = mesh.select_faces(|f| f.centroid.x.abs() < 1e-6 && f.normal.x < -0.5);
+    let mut prob_q = DarcyProblem::new(k1, mu);
+    prob_q.bcs.push(DarcyBC::FlowRateIn {
+        face_indices: left_faces,
+        flow_m3_s: q_exact,
+    });
+    prob_q.bcs.push(DarcyBC::FixedPressure {
+        nodes: right_nodes,
+        pressure_pa: 0.0,
+    });
+    let res_q = solve_darcy_seepage(&mesh, &prob_q).unwrap();
+    let err_dp_q = (res_q.pressure_drop_pa - p_in).abs() / p_in;
+    assert!(err_dp_q < 1e-6, "FlowRateIn dP error {:.6}%", err_dp_q * 100.0);
+
+    // 4. End-to-End `.vgt` DSL (`fluid_pressure`, `permeability_region`, `solve: darcy`) + Terzaghi `PIPING_RISK` + WASM + HTML5 + MCP
+    //    High head 1 bar (100 kPa) across 0.5m dam core -> i_max > 20 >> i_c=1.0 -> triggers PIPING_RISK!
+    let dsl_darcy = r#"model "earth_dam_seepage" {
+  geometry: box(500mm, 100mm, 100mm)
+  mesh: hex8(size=50mm)
+  fluid_pressure(face="left", pa=1bar)
+  fluid_pressure(face="right", pa=0Pa)
+  permeability_region(box=[250mm, 0mm, 0mm, 500mm, 100mm, 100mm], permeability=4e-11)
+  solve: darcy(permeability=1e-11, viscosity=1mPa*s)
+}"#;
+    let exec = execute_spec(parse_dsl(dsl_darcy).unwrap(), None).unwrap();
+    match &exec.outcome {
+        SimulationOutcome::Darcy(dr) => {
+            assert!((dr.effective_permeability_m2 - k_harm).abs() / k_harm < 1e-5);
+            assert!(!dr.piping_passes && dr.piping_safety_factor < 1.0);
+        }
+        _ => panic!("Expected SimulationOutcome::Darcy"),
+    }
+
+    let s_json = solve_dsl_json(dsl_darcy);
+    assert!(s_json.contains("\"ok\":true") && s_json.contains("\"darcy_seepage\""));
+    assert!(s_json.contains("\"effective_permeability_m2\"") && s_json.contains("\"piping_safety_factor\""));
+
+    let e_json = eval_dsl_json(dsl_darcy);
+    assert!(e_json.contains("\"ok\":true") && e_json.contains("PIPING_RISK"));
+
+    let html = export_html_viewer(dsl_darcy).unwrap();
+    assert!(html.contains("3D Darcy Seepage") && html.contains("Piping SF"));
+    assert!(!html.contains("https://") && !html.contains("http://"));
+
+    let escaped = dsl_darcy
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n");
+    let req = format!(
+        r#"{{"jsonrpc":"2.0","id":170,"method":"tools/call","params":{{"name":"voigt_eval","arguments":{{"dsl":"{escaped}"}}}}}}"#
+    );
+    let resp = handle_mcp_message(&req).unwrap().to_json_string();
+    assert!(!resp.contains("\"isError\":true"));
+    assert!(resp.contains("darcy_seepage") && resp.contains("PIPING_RISK"));
+}

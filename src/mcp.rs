@@ -680,6 +680,31 @@ fn tool_render(args: &JsonValue) -> Result<JsonValue> {
                 view,
             )?;
         }
+        SimulationOutcome::Darcy(dr) => {
+            let th_dummy = crate::thermal::ThermalResult {
+                temperatures_c: dr.pressures_pa.iter().map(|&p| p * 1e-3).collect(),
+                min_temp_c: dr.min_pressure_pa * 1e-3,
+                max_temp_c: dr.max_pressure_pa * 1e-3,
+                avg_temp_c: 0.5 * (dr.min_pressure_pa + dr.max_pressure_pa) * 1e-3,
+                max_temp_node: 0,
+                max_temp_pos: Vec3::ZERO,
+                total_heat_in_w: 0.0,
+                total_heat_convected_w: 0.0,
+                total_heat_radiated_w: 0.0,
+                assembly_time_ms: 0.0,
+                solve_time_ms: dr.solve_time_ms,
+                iterations: 1,
+                relative_residual: 0.0,
+            };
+            render_thermal_fallback(
+                path,
+                &format!("{} (DARCY SEEPAGE)", exec.spec.name.to_uppercase()),
+                &exec.mesh,
+                &exec.material,
+                &th_dummy,
+                view,
+            )?;
+        }
         SimulationOutcome::Harmonic(hm) => {
             // Render harmonic peak amplitude envelope using static report template
             let dummy = crate::structural::StaticResult {

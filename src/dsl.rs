@@ -44,8 +44,9 @@ use crate::structural::{
     solve_static_loadcases, solve_submodel,
 };
 use crate::thermal::{
-    ElectricalBC, ElectroThermalProblem, ElectroThermalResult, ThermalBC, ThermalProblem,
-    ThermalResult, solve_electro_thermal, solve_thermal_steady, solve_thermo_elastic,
+    DarcyBC, DarcyProblem, DarcyResult, ElectricalBC, ElectroThermalProblem, ElectroThermalResult,
+    ThermalBC, ThermalProblem, ThermalResult, darcy_medium_permeability, solve_darcy_seepage,
+    solve_electro_thermal, solve_thermal_steady, solve_thermo_elastic,
 };
 use crate::topopt::{TopOptConfig, TopOptResult, run_topology_optimization};
 
@@ -102,6 +103,12 @@ pub enum SolveSpec {
     },
     PortStiffness {
         port_anchor: String,
+    },
+    Darcy {
+        permeability_m2: f64,
+        viscosity_pa_s: f64,
+        medium: String,
+        critical_gradient: f64,
     },
     Harmonic {
         freq_min_hz: f64,
@@ -247,6 +254,19 @@ pub enum DslStatement {
     PressureRelease {
         anchor: String,
     },
+    FluidPressure {
+        anchor: String,
+        pressure_pa: f64,
+    },
+    FlowRate {
+        anchor: String,
+        flow_m3_s: f64,
+    },
+    PermeabilityRegion {
+        min: Vec3,
+        max: Vec3,
+        permeability_m2: f64,
+    },
 }
 
 /// Box-bounded multi-material region specification (`region(box=[x0,y0,z0, x1,y1,z1], material=...)`).
@@ -302,6 +322,7 @@ pub enum SimulationOutcome {
     PrestressedModal(Box<PrestressedModalResult>),
     Acoustic(Box<AcousticResult>),
     PortStiffness(Box<PortStiffnessResult>),
+    Darcy(Box<DarcyResult>),
     Harmonic(Box<HarmonicResult>),
     TransientDynamic(Box<TransientDynamicResult>),
     RandomVibration(Box<RandomVibResult>),
@@ -759,6 +780,57 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
                     let port_anchor = get_anchor(&args, line_no + 1)?;
                     solve = SolveSpec::PortStiffness { port_anchor };
                     explicit_solve = true;
+                }
+                "darcy" | "seepage" | "porous" => {
+                    solve = parse_darcy_spec(&args, line_no + 1)?;
+                    explicit_solve = true;
+                }
+                "fluid_pressure" | "pore_pressure" => {
+                    let anchor = get_anchor(&args, line_no + 1)?;
+                    let p_pa = opt_arg_f64(&args, &["pa", "pressure", "value", "p"], line_no + 1)?
+                        .ok_or_else(|| {
+                            parse_err_line(line_no + 1, "fluid_pressure() requires pa=... or value=...")
+                        })?;
+                    statements.push(DslStatement::FluidPressure {
+                        anchor,
+                        pressure_pa: p_pa,
+                    });
+                }
+                "flow_rate" | "inflow" => {
+                    let anchor = get_anchor(&args, line_no + 1)?;
+                    let q_m3_s = if let Some(lpm) = opt_arg_f64(&args, &["lpm"], line_no + 1)? {
+                        // If user wrote lpm=12 (bare number), convert L/min -> m^3/s; if lpm=12lpm unit already scaled!
+                        let raw = args.get("lpm").map(|s| s.to_ascii_lowercase()).unwrap_or_default();
+                        if raw.ends_with("lpm") || raw.ends_with("l/min") || raw.ends_with("m3/s") {
+                            lpm
+                        } else {
+                            lpm / 60_000.0
+                        }
+                    } else {
+                        opt_arg_f64(&args, &["q", "flow", "value", "m3_s"], line_no + 1)?
+                            .ok_or_else(|| {
+                                parse_err_line(line_no + 1, "flow_rate() requires lpm=... or value=...")
+                            })?
+                    };
+                    statements.push(DslStatement::FlowRate {
+                        anchor,
+                        flow_m3_s: q_m3_s,
+                    });
+                }
+                "permeability_region" | "porous_region" => {
+                    let box_str = args
+                        .get("box")
+                        .ok_or_else(|| parse_err_line(line_no + 1, "permeability_region() requires box=[...]"))?;
+                    let (bmin, bmax) = parse_box6_expr(box_str, line_no + 1)?;
+                    let perm = opt_arg_f64(&args, &["permeability", "k", "kappa"], line_no + 1)?
+                        .ok_or_else(|| {
+                            parse_err_line(line_no + 1, "permeability_region() requires permeability=...")
+                        })?;
+                    statements.push(DslStatement::PermeabilityRegion {
+                        min: bmin.min_comp(bmax),
+                        max: bmin.max_comp(bmax),
+                        permeability_m2: perm,
+                    });
                 }
                 "joule_heating" | "electro_thermal" | "joule" => {
                     let ref_t = opt_arg_f64(&args, &["ref_temp", "t_ref"], line_no + 1)?
@@ -1499,6 +1571,8 @@ fn run_solve_on_mesh(
     let mut thermal_bcs = Vec::new();
     let mut electrical_bcs = Vec::new();
     let mut pressure_release_nodes = Vec::new();
+    let mut darcy_bcs = Vec::new();
+    let mut perm_regions: Vec<(Vec3, Vec3, f64)> = Vec::new();
     let mut point_masses = Vec::new();
 
     for stmt in &spec.statements {
@@ -1696,6 +1770,30 @@ fn run_solve_on_mesh(
             DslStatement::PressureRelease { anchor } => {
                 let nodes = resolve_anchor_nodes(mesh, holes, anchor)?;
                 pressure_release_nodes.extend(nodes);
+            }
+            DslStatement::FluidPressure {
+                anchor,
+                pressure_pa,
+            } => {
+                let nodes = resolve_anchor_nodes(mesh, holes, anchor)?;
+                darcy_bcs.push(DarcyBC::FixedPressure {
+                    nodes,
+                    pressure_pa: *pressure_pa,
+                });
+            }
+            DslStatement::FlowRate { anchor, flow_m3_s } => {
+                let faces = resolve_anchor_faces(mesh, holes, anchor)?;
+                darcy_bcs.push(DarcyBC::FlowRateIn {
+                    face_indices: faces,
+                    flow_m3_s: *flow_m3_s,
+                });
+            }
+            DslStatement::PermeabilityRegion {
+                min,
+                max,
+                permeability_m2,
+            } => {
+                perm_regions.push((*min, *max, *permeability_m2));
             }
         }
     }
@@ -1931,6 +2029,41 @@ fn run_solve_on_mesh(
             prob.constraints = constraints;
             prob.foundations = foundations;
             SimulationOutcome::PortStiffness(Box::new(solve_port_stiffness(mesh, &prob)?))
+        }
+        SolveSpec::Darcy {
+            permeability_m2,
+            viscosity_pa_s,
+            medium,
+            critical_gradient,
+        } => {
+            let mut prob = DarcyProblem::new(*permeability_m2, *viscosity_pa_s);
+            prob.medium_name = medium.clone();
+            prob.critical_hydraulic_gradient = *critical_gradient;
+            prob.bcs = darcy_bcs;
+            if !perm_regions.is_empty() {
+                let mut ep = vec![*permeability_m2; mesh.num_elements()];
+                for (ei, elem) in mesh.elements.iter().enumerate() {
+                    let en = elem.nodes();
+                    let mut c = Vec3::ZERO;
+                    for &ni in en {
+                        c += mesh.nodes[ni];
+                    }
+                    c = c * (1.0 / en.len().max(1) as f64);
+                    for &(bmin, bmax, k_reg) in &perm_regions {
+                        if c.x >= bmin.x - 1e-9
+                            && c.x <= bmax.x + 1e-9
+                            && c.y >= bmin.y - 1e-9
+                            && c.y <= bmax.y + 1e-9
+                            && c.z >= bmin.z - 1e-9
+                            && c.z <= bmax.z + 1e-9
+                        {
+                            ep[ei] = k_reg;
+                        }
+                    }
+                }
+                prob.element_permeability_m2 = Some(ep);
+            }
+            SimulationOutcome::Darcy(Box::new(solve_darcy_seepage(mesh, &prob)?))
         }
         SolveSpec::Harmonic {
             freq_min_hz,
@@ -2570,6 +2703,7 @@ fn parse_solve_expr(val: &str, line_no: usize) -> Result<SolveSpec> {
                 let port_anchor = get_anchor(&map, line_no)?;
                 Ok(SolveSpec::PortStiffness { port_anchor })
             }
+            "darcy" | "seepage" | "porous" => parse_darcy_spec(&map, line_no),
             "topopt" | "simp" => {
                 let vf = opt_arg_f64(&map, &["volume", "volume_fraction"], line_no)?
                     .unwrap_or(0.55);
@@ -2624,6 +2758,12 @@ fn parse_solve_expr(val: &str, line_no: usize) -> Result<SolveSpec> {
                 num_modes: 6,
                 speed_of_sound_m_s: 343.0,
                 medium: "air".into(),
+            }),
+            "darcy" | "seepage" | "porous" => Ok(SolveSpec::Darcy {
+                permeability_m2: 1.0e-12,
+                viscosity_pa_s: 1.002e-3,
+                medium: "sandstone".into(),
+                critical_gradient: 1.0,
             }),
             "prestressed_modal" | "stress_stiffened_modal" | "prestress_modal" => {
                 Ok(SolveSpec::PrestressedModal {
@@ -2704,6 +2844,39 @@ fn parse_acoustic_spec(
         num_modes: modes.max(1),
         speed_of_sound_m_s: c_sound,
         medium,
+    })
+}
+
+fn parse_darcy_spec(
+    map: &std::collections::BTreeMap<String, String>,
+    line_no: usize,
+) -> Result<SolveSpec> {
+    let (mut perm, mut medium) = (1.0e-12_f64, "sandstone".to_string());
+    if let Some(m_raw) = map.get("medium").or_else(|| map.get("porous")) {
+        let m_clean = unquote(m_raw).unwrap_or_else(|| m_raw.clone());
+        if let Some((k_p, name)) = darcy_medium_permeability(&m_clean) {
+            perm = k_p;
+            medium = name.to_string();
+        } else {
+            return Err(parse_err_line(
+                line_no,
+                "unknown porous medium (expected gravel, sandstone, sintered_bronze, carbon_gdl, concrete, clay)",
+            ));
+        }
+    }
+    if let Some(k_ov) = opt_arg_f64(map, &["permeability", "k", "kappa"], line_no)? {
+        perm = k_ov;
+        if map.get("medium").is_none() && map.get("porous").is_none() {
+            medium = "custom".into();
+        }
+    }
+    let visc = opt_arg_f64(map, &["viscosity", "mu"], line_no)?.unwrap_or(1.002e-3);
+    let ic = opt_arg_f64(map, &["critical_gradient", "ic"], line_no)?.unwrap_or(1.0);
+    Ok(SolveSpec::Darcy {
+        permeability_m2: perm,
+        viscosity_pa_s: visc,
+        medium,
+        critical_gradient: ic,
     })
 }
 
@@ -3067,6 +3240,7 @@ pub fn inspect_dsl(dsl_text: &str, _base_dir: Option<&Path>) -> Result<DslDiagno
         SolveSpec::PrestressedModal { .. } => "prestressed_modal",
         SolveSpec::Acoustic { .. } => "acoustic",
         SolveSpec::PortStiffness { .. } => "port_stiffness",
+        SolveSpec::Darcy { .. } => "darcy_seepage",
         SolveSpec::Harmonic { .. } => "harmonic",
         SolveSpec::TransientDynamic { .. } => "transient_dynamic",
         SolveSpec::RandomVibration { .. } => "random_vibration",
@@ -3128,6 +3302,16 @@ pub fn inspect_dsl(dsl_text: &str, _base_dir: Option<&Path>) -> Result<DslDiagno
         DslStatement::PressureRelease { anchor } => {
             bcs.push(format!("pressure_release({anchor}=0Pa)"));
         }
+        DslStatement::FluidPressure {
+            anchor,
+            pressure_pa,
+        } => {
+            bcs.push(format!("fluid_pressure({anchor}={pressure_pa:.1}Pa)"));
+        }
+        DslStatement::FlowRate { anchor, flow_m3_s } => {
+            loads.push(format!("flow_rate({anchor}={:.3}L/min)", flow_m3_s * 60_000.0));
+        }
+        DslStatement::PermeabilityRegion { .. } => {}
         DslStatement::CurrentIn { anchor, amps } => {
             loads.push(format!("current({anchor}={amps:.2}A)"));
         }
@@ -3626,10 +3810,14 @@ pub fn parse_value_with_unit(raw: &str, line_no: usize) -> Result<f64> {
     let mult = match unit {
         "" | "m" | "s" | "N" | "Pa" | "W" | "C" | "degC" | "K" | "kg" | "Hz" | "W/m2" | "W/m2K"
         | "deg" | "%" | "kg/m3" | "m/s" | "m/s2" | "rpm" | "rad/s" | "N/m3" | "Pa/m" | "V"
-        | "A" | "S/m" | "Ohm" => 1.0,
+        | "A" | "S/m" | "Ohm" | "m3/s" | "Pa*s" | "m2" => 1.0,
         "um" | "uV" | "uA" => 1e-6,
-        "mm" | "ms" | "mN" | "g" | "mV" | "mA" => 1e-3,
+        "mm" | "ms" | "mN" | "g" | "mV" | "mA" | "mPa*s" | "cP" => 1e-3,
         "cm" => 1e-2,
+        "lpm" | "L/min" => 1.0 / 60_000.0,
+        "bar" => 1e5,
+        "D" | "darcy" => 9.869_233e-13,
+        "mD" => 9.869_233e-16,
         "kN" | "kPa" | "kW" | "kPa/m" | "kV" | "kA" => 1e3,
         "MPa" | "MPa/m" | "MS/m" => 1e6,
         "GPa" | "N/mm3" => 1e9,

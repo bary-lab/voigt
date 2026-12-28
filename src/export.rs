@@ -21,7 +21,7 @@ use crate::structural::{
     LoadcaseEnvelopeResult, PortStiffnessResult, StaticResult, StressLinearizationResult,
     SubmodelResult,
 };
-use crate::thermal::{ElectroThermalResult, ThermalResult};
+use crate::thermal::{DarcyResult, ElectroThermalResult, ThermalResult};
 use crate::topopt::TopOptResult;
 
 /// Named point/cell data bundle for VTK XML `.vtu` UnstructuredGrid export (ParaView native).
@@ -359,6 +359,19 @@ pub fn vtu_fields_from_acoustic(ac: &AcousticResult) -> VtuFields {
         ));
     }
     f
+}
+
+/// Build VTU field bundle from a 3D Darcy Porous Media Seepage solve.
+pub fn vtu_fields_from_darcy(dr: &DarcyResult) -> VtuFields {
+    let vel_mag: Vec<f64> = dr.nodal_velocities_m_s.iter().map(|v| v.norm()).collect();
+    VtuFields {
+        point_scalars: vec![
+            ("PorePressure_Pa".into(), dr.pressures_pa.clone()),
+            ("DarcyVelocityMag_m_s".into(), vel_mag),
+        ],
+        point_vectors: vec![("DarcyVelocity_m_s".into(), dr.nodal_velocities_m_s.clone())],
+        cell_scalars: Vec::new(),
+    }
 }
 
 /// Build VTU field bundle from a 6-DOF Superelement Port Stiffness solve (6 unit-load fields).
@@ -1848,6 +1861,30 @@ pub fn format_html_for_executed(exec: &ExecutedSimulation) -> String {
             };
             format_html_viewer(&exec.mesh, &mag_mm, Some(u_show), &meta)
         }
+        SimulationOutcome::Darcy(dr) => {
+            let p_kpa: Vec<f64> = dr.pressures_pa.iter().map(|&p| p * 1e-3).collect();
+            let meta = HtmlViewerMeta {
+                title,
+                analysis: format!("3D Darcy Seepage ({})", dr.medium),
+                material: format!("mu={:.2e} Pa*s", dr.viscosity_pa_s),
+                field_name: "Pore Pressure".into(),
+                unit: "kPa".into(),
+                min_val: dr.min_pressure_pa * 1e-3,
+                max_val: dr.max_pressure_pa * 1e-3,
+                fos: Some(dr.piping_safety_factor),
+                zz_error_pct: None,
+                max_disp_mm: 0.0,
+                hotspot_mm: [0.0; 3],
+                default_deform_scale: 0.0,
+                solver: "3D Darcy Scalar Conduction".into(),
+                extra_kpi: Some((
+                    "Flow / Piping SF".into(),
+                    format!("{:.3} L/min | {:.2}x", dr.total_flow_lpm, dr.piping_safety_factor),
+                )),
+                extra_svg: None,
+            };
+            format_html_viewer(&exec.mesh, &p_kpa, None, &meta)
+        }
         SimulationOutcome::PrestressedModal(pm) => {
             let m1 = &pm.prestressed_modal.modes[0];
             let mag: Vec<f64> = m1.displacements.iter().map(|d| d.norm()).collect();
@@ -2437,6 +2474,42 @@ pub fn port_stiffness_result_to_json(
     JsonValue::Object(m)
 }
 
+/// Compact structured JSON summary for 3D Darcy Porous Media Seepage.
+pub fn darcy_summary_json(dr: &DarcyResult) -> JsonValue {
+    let mut m = BTreeMap::new();
+    j_str(&mut m, "medium", &dr.medium);
+    j_num(&mut m, "viscosity_pa_s", dr.viscosity_pa_s);
+    j_r4(&mut m, "min_pressure_pa", dr.min_pressure_pa);
+    j_r4(&mut m, "max_pressure_pa", dr.max_pressure_pa);
+    j_r4(&mut m, "pressure_drop_pa", dr.pressure_drop_pa);
+    j_num(&mut m, "total_flow_m3_s", dr.total_flow_m3_s);
+    j_r6(&mut m, "total_flow_lpm", dr.total_flow_lpm);
+    j_num(&mut m, "max_darcy_velocity_m_s", dr.max_darcy_velocity_m_s);
+    j_num(&mut m, "effective_permeability_m2", dr.effective_permeability_m2);
+    j_r4(&mut m, "max_hydraulic_gradient", dr.max_hydraulic_gradient);
+    j_r4(&mut m, "critical_hydraulic_gradient", dr.critical_hydraulic_gradient);
+    j_r4(&mut m, "piping_safety_factor", dr.piping_safety_factor);
+    j_bool(&mut m, "piping_passes", dr.piping_passes);
+    JsonValue::Object(m)
+}
+
+/// Full JSON report for a 3D Darcy Porous Media Seepage solve.
+pub fn darcy_result_to_json(
+    model_name: &str,
+    mesh: &VolumeMesh,
+    dr: &DarcyResult,
+) -> JsonValue {
+    let mut m = BTreeMap::new();
+    j_str(&mut m, "schema", "voigt.report.v1");
+    j_str(&mut m, "analysis", "darcy_seepage");
+    j_str(&mut m, "model", model_name);
+    j_num(&mut m, "nodes", mesh.num_nodes() as f64);
+    j_num(&mut m, "elements", mesh.num_elements() as f64);
+    j_val(&mut m, "darcy_seepage", darcy_summary_json(dr));
+    j_r4(&mut m, "solve_time_ms", dr.solve_time_ms);
+    JsonValue::Object(m)
+}
+
 pub fn modal_result_to_json(
     model_name: &str,
     mesh: &VolumeMesh,
@@ -2548,6 +2621,7 @@ pub fn write_vtu_for_executed(path: &Path, exec: &ExecutedSimulation) -> Result<
         SimulationOutcome::PortStiffness(ps) => {
             write_vtu(path, &exec.mesh, &vtu_fields_from_port_stiffness(ps))
         }
+        SimulationOutcome::Darcy(dr) => write_vtu(path, &exec.mesh, &vtu_fields_from_darcy(dr)),
         SimulationOutcome::Harmonic(hm) => {
             write_vtu(path, &exec.mesh, &vtu_fields_from_harmonic(hm))
         }
@@ -2607,6 +2681,7 @@ pub fn executed_simulation_to_json(exec: &ExecutedSimulation) -> JsonValue {
         SimulationOutcome::PortStiffness(ps) => {
             port_stiffness_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, ps)
         }
+        SimulationOutcome::Darcy(dr) => darcy_result_to_json(&exec.spec.name, &exec.mesh, dr),
         SimulationOutcome::Harmonic(hm) => {
             harmonic_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, hm)
         }

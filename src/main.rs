@@ -533,6 +533,19 @@ fn run_cli() -> Result<()> {
                         ps.solve_time_ms
                     );
                 }
+                SimulationOutcome::Darcy(dr) => {
+                    println!(
+                        "  [Darcy Seepage ({})] dP={:.2} kPa | Q={:.4} L/min | v_max={:.3e} m/s | k_eff={:.3e} m^2 | i_max={:.3} (Piping SF={:.2}x) ({:.1} ms)",
+                        dr.medium,
+                        dr.pressure_drop_pa * 1e-3,
+                        dr.total_flow_lpm,
+                        dr.max_darcy_velocity_m_s,
+                        dr.effective_permeability_m2,
+                        dr.max_hydraulic_gradient,
+                        dr.piping_safety_factor,
+                        dr.solve_time_ms
+                    );
+                }
                 SimulationOutcome::Harmonic(hm) => {
                     println!(
                         "  [Harmonic FRF] peak={:.2} Hz | peak_amp={:.4} mm | static={:.4} mm | Q={:.1}x (zeta={:.3}, {} pts, {:.1} ms)",
