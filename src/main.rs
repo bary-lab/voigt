@@ -12,8 +12,8 @@ use voigt::dsl::{
 use voigt::element::audit_mesh_quality;
 use voigt::error::Result;
 use voigt::export::{
-    attach_adaptive_history_json, attach_fatigue_json, attach_laminate_json, attach_scl_json,
-    attach_submodel_json, harmonic_result_to_json,
+    attach_adaptive_history_json, attach_fatigue_json, attach_fracture_json, attach_laminate_json,
+    attach_scl_json, attach_submodel_json, harmonic_result_to_json,
     loadcase_envelope_result_to_json, modal_result_to_json, nonlinear_static_result_to_json,
     plastic_result_to_json, prestressed_modal_result_to_json, random_vib_result_to_json,
     response_spectrum_result_to_json, static_result_to_json, thermal_result_to_json,
@@ -577,6 +577,21 @@ fn run_cli() -> Result<()> {
             attach_scl_json(&mut report_json, &exec.scl_results);
             attach_submodel_json(&mut report_json, exec.submodel_result.as_deref());
             attach_laminate_json(&mut report_json, exec.laminate_audit.as_ref());
+            attach_fracture_json(&mut report_json, exec.fracture_audit.as_ref());
+            if let Some(ref fr) = exec.fracture_audit {
+                println!(
+                    "  [LEFM Fracture] {} crack a0={:.2} mm -> ac={:.2} mm | K_I={:.2}/{:.1} MPa*m^0.5 (SF_K={:.2}x) | Paris N_prop={:.2e} (NDT={:.2e}, arrested={})",
+                    fr.crack_type.as_str(),
+                    fr.initial_crack_mm,
+                    fr.critical_crack_mm,
+                    fr.k_i_mpa_sqrt_m,
+                    fr.k_ic_mpa_sqrt_m,
+                    fr.fracture_safety_factor,
+                    fr.propagation_cycles,
+                    fr.inspection_interval_cycles,
+                    fr.arrested
+                );
+            }
             if let Some(ref la) = exec.laminate_audit {
                 println!(
                     "  [Laminate CLT] {} plies ({:.2} mm, sym={} bal={}) | Ex={:.2} Ey={:.2} Gxy={:.2} GPa nu={:.3} | FPF ply #{} ({:.0}deg) RF={:.2}x [{}]",

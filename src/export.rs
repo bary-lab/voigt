@@ -7,7 +7,7 @@ use crate::dsl::{AdaptiveStep, ExecutedSimulation, SimulationOutcome};
 use crate::dynamics::TransientDynamicResult;
 use crate::element::audit_mesh_quality;
 use crate::error::Result;
-use crate::harmonic::{FatigueResult, HarmonicResult, evaluate_fatigue};
+use crate::harmonic::{FatigueResult, FractureResult, HarmonicResult, evaluate_fatigue};
 use crate::json::JsonValue;
 use crate::material::{LaminateAudit, Material};
 use crate::math::Vec3;
@@ -1327,6 +1327,107 @@ pub fn attach_laminate_json(report: &mut JsonValue, la: Option<&LaminateAudit>) 
     }
 }
 
+/// Serialize a Linear Elastic Fracture Mechanics (LEFM) & Paris crack-growth result into JSON.
+pub fn fracture_result_to_json(fr: &FractureResult) -> JsonValue {
+    let mut m = BTreeMap::new();
+    m.insert(
+        "crack_type".into(),
+        JsonValue::String(fr.crack_type.as_str().into()),
+    );
+    m.insert(
+        "sigma_max_mpa".into(),
+        JsonValue::Number(round4(fr.sigma_max_mpa)),
+    );
+    m.insert(
+        "delta_sigma_mpa".into(),
+        JsonValue::Number(round4(fr.delta_sigma_mpa)),
+    );
+    m.insert(
+        "stress_ratio_r".into(),
+        JsonValue::Number(round4(fr.stress_ratio_r)),
+    );
+    m.insert(
+        "initial_crack_mm".into(),
+        JsonValue::Number(round4(fr.initial_crack_mm)),
+    );
+    m.insert("width_mm".into(), JsonValue::Number(round4(fr.width_mm)));
+    m.insert(
+        "geometry_factor_y0".into(),
+        JsonValue::Number(round4(fr.geometry_factor_y0)),
+    );
+    if let Some(yd) = fr.y_deep_point {
+        m.insert("y_deep_point".into(), JsonValue::Number(round4(yd)));
+    }
+    if let Some(ys) = fr.y_surface_point {
+        m.insert("y_surface_point".into(), JsonValue::Number(round4(ys)));
+    }
+    m.insert(
+        "k_i_mpa_sqrt_m".into(),
+        JsonValue::Number(round4(fr.k_i_mpa_sqrt_m)),
+    );
+    m.insert(
+        "delta_k_0_mpa_sqrt_m".into(),
+        JsonValue::Number(round4(fr.delta_k_0_mpa_sqrt_m)),
+    );
+    m.insert(
+        "k_ic_mpa_sqrt_m".into(),
+        JsonValue::Number(round4(fr.k_ic_mpa_sqrt_m)),
+    );
+    m.insert(
+        "dk_th_mpa_sqrt_m".into(),
+        JsonValue::Number(round4(fr.dk_th_mpa_sqrt_m)),
+    );
+    m.insert("paris_c".into(), JsonValue::Number(fr.paris_c));
+    m.insert("paris_m".into(), JsonValue::Number(round4(fr.paris_m)));
+    m.insert(
+        "fracture_safety_factor".into(),
+        JsonValue::Number(round4(fr.fracture_safety_factor)),
+    );
+    m.insert(
+        "critical_crack_mm".into(),
+        JsonValue::Number(round4(fr.critical_crack_mm)),
+    );
+    m.insert("arrested".into(), JsonValue::Bool(fr.arrested));
+    m.insert("unstable_now".into(), JsonValue::Bool(fr.unstable_now));
+    m.insert(
+        "propagation_cycles".into(),
+        JsonValue::Number(fr.propagation_cycles.round()),
+    );
+    m.insert(
+        "inspection_interval_cycles".into(),
+        JsonValue::Number(fr.inspection_interval_cycles.round()),
+    );
+    let curve_arr: Vec<JsonValue> = fr
+        .growth_curve
+        .iter()
+        .map(|p| {
+            let mut pm = BTreeMap::new();
+            pm.insert("cycles".into(), JsonValue::Number(p.cycles.round()));
+            pm.insert(
+                "crack_length_mm".into(),
+                JsonValue::Number(round4(p.crack_length_mm)),
+            );
+            pm.insert(
+                "delta_k_mpa_sqrt_m".into(),
+                JsonValue::Number(round4(p.delta_k_mpa_sqrt_m)),
+            );
+            JsonValue::Object(pm)
+        })
+        .collect();
+    m.insert("growth_curve".into(), JsonValue::Array(curve_arr));
+    JsonValue::Object(m)
+}
+
+/// Attach LEFM fracture mechanics & Paris crack growth audit to any JSON report.
+pub fn attach_fracture_json(report: &mut JsonValue, fr: Option<&FractureResult>) {
+    let Some(f) = fr else {
+        return;
+    };
+    if let JsonValue::Object(map) = report {
+        map.insert("fracture_audit".into(), fracture_result_to_json(f));
+    }
+}
+
 /// Serialize a Pre-Stressed / Stress-Stiffened Modal solve comparing base vs loaded frequencies.
 pub fn prestressed_modal_result_to_json(
     model_name: &str,
@@ -1741,12 +1842,24 @@ pub fn format_html_for_executed(exec: &ExecutedSimulation) -> String {
                 ],
                 default_deform_scale: auto_deform_scale(&exec.mesh, r.max_displacement),
                 solver: r.solver_name.clone(),
-                extra_kpi: extra.or_else(|| {
-                    exec.spec.fatigue.map(|fs| {
-                        let fr = evaluate_fatigue(&exec.material, r.max_von_mises, fs);
-                        ("Goodman FoS".into(), format!("{:.2}x", fr.goodman_fos))
+                extra_kpi: extra
+                    .or_else(|| {
+                        exec.fracture_audit.as_ref().map(|fr| {
+                            (
+                                "LEFM K_I / SF_K".into(),
+                                format!(
+                                    "{:.2} MPa*m^0.5 (SF {:.2}x)",
+                                    fr.k_i_mpa_sqrt_m, fr.fracture_safety_factor
+                                ),
+                            )
+                        })
                     })
-                }),
+                    .or_else(|| {
+                        exec.spec.fatigue.map(|fs| {
+                            let fr = evaluate_fatigue(&exec.material, r.max_von_mises, fs);
+                            ("Goodman FoS".into(), format!("{:.2}x", fr.goodman_fos))
+                        })
+                    }),
                 extra_svg: None,
             };
             format_html_viewer(&exec.mesh, &vm, Some(&r.displacements), &meta)

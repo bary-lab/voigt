@@ -5,7 +5,10 @@ use crate::dynamics::{
 };
 use crate::error::{Result, VoigtError};
 use crate::geometry::{NamedHole, ParametricPart, SdfNode, TriMesh, builtin_part};
-use crate::harmonic::{FatigueSpec, HarmonicProblem, HarmonicResult, solve_harmonic};
+use crate::harmonic::{
+    CrackType, FatigueSpec, FractureResult, FractureSpec, HarmonicProblem, HarmonicResult,
+    evaluate_fracture, solve_harmonic,
+};
 use crate::json::JsonValue;
 use crate::material::{
     LaminateAudit, LaminateProperties, LaminateSpec, Material, evaluate_laminate_fpf_on_stresses,
@@ -238,6 +241,7 @@ pub struct SimulationSpec {
     pub material_regions: Vec<MaterialRegionSpec>,
     pub adaptive: Option<AdaptiveConfig>,
     pub fatigue: Option<FatigueSpec>,
+    pub fracture: Option<FractureSpec>,
     pub statements: Vec<DslStatement>,
     pub loadcases: Vec<DslLoadcase>,
     pub scl_lines: Vec<SclSpec>,
@@ -274,6 +278,7 @@ pub struct ExecutedSimulation {
     pub submodel_result: Option<Box<SubmodelResult>>,
     pub laminate: Option<LaminateProperties>,
     pub laminate_audit: Option<LaminateAudit>,
+    pub fracture_audit: Option<FractureResult>,
 }
 
 /// Parse a compact Voigt `.vgt` simulation DSL script.
@@ -289,6 +294,7 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
     let mut material_regions = Vec::new();
     let mut adaptive: Option<AdaptiveConfig> = None;
     let mut fatigue: Option<FatigueSpec> = None;
+    let mut fracture: Option<FractureSpec> = None;
     let mut statements = Vec::new();
     let mut loadcases: Vec<DslLoadcase> = Vec::new();
     let mut scl_lines: Vec<SclSpec> = Vec::new();
@@ -419,6 +425,11 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
                 }
                 "fatigue" => {
                     fatigue = Some(parse_fatigue_args(val, line_no + 1)?);
+                }
+                "fracture" => {
+                    let args_str = split_call(val).map(|(_, a)| a).unwrap_or(val);
+                    let map = parse_named_args(args_str, line_no + 1)?;
+                    fracture = Some(parse_fracture_spec(&map, line_no + 1)?);
                 }
                 "gravity" => {
                     let v = parse_vec3_expr(val, line_no + 1)?;
@@ -742,6 +753,9 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
                 "spectrum" | "response_spectrum" | "srs" => {
                     solve = parse_spectrum_spec(&args, line_no + 1)?;
                 }
+                "fracture" | "lefm" => {
+                    fracture = Some(parse_fracture_spec(&args, line_no + 1)?);
+                }
                 "region" => {
                     let box_str = args.get("box").ok_or_else(|| {
                         VoigtError::Parse(format!(
@@ -979,6 +993,7 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
         material_regions,
         adaptive,
         fatigue,
+        fracture,
         statements,
         loadcases,
         scl_lines,
@@ -1367,6 +1382,35 @@ pub fn execute_spec(spec: SimulationSpec, base_dir: Option<&Path>) -> Result<Exe
         None
     };
 
+    // Evaluate Linear Elastic Fracture Mechanics (LEFM) K_I & Paris-Erdogan crack growth if requested
+    let fracture_audit = if let Some(ref f_spec) = spec.fracture {
+        let peak_p1: Option<f64> = match &final_outcome {
+            SimulationOutcome::Static(r) => Some(r.max_principal_stress.max(0.0)),
+            SimulationOutcome::LoadcaseEnvelope(env) => env
+                .cases
+                .get(env.governing_loadcase_idx)
+                .map(|c| c.result.max_principal_stress.max(0.0)),
+            SimulationOutcome::NonlinearStatic(nl) => {
+                Some(nl.static_result.max_principal_stress.max(0.0))
+            }
+            SimulationOutcome::Plastic(pl) => {
+                Some(pl.static_result.max_principal_stress.max(0.0))
+            }
+            SimulationOutcome::ThermoElastic(_, st) => Some(st.max_principal_stress.max(0.0)),
+            SimulationOutcome::PrestressedModal(pm) => {
+                Some(pm.preload_static.max_principal_stress.max(0.0))
+            }
+            SimulationOutcome::ResponseSpectrum(rs) => Some(rs.max_von_mises_pa),
+            SimulationOutcome::TopOpt(tp) => {
+                Some(tp.optimized_static.max_principal_stress.max(0.0))
+            }
+            _ => None,
+        };
+        peak_p1.map(|s1| evaluate_fracture(&material, s1, f_spec))
+    } else {
+        None
+    };
+
     Ok(ExecutedSimulation {
         spec,
         material,
@@ -1378,6 +1422,7 @@ pub fn execute_spec(spec: SimulationSpec, base_dir: Option<&Path>) -> Result<Exe
         submodel_result,
         laminate: laminate_props,
         laminate_audit,
+        fracture_audit,
     })
 }
 
@@ -3245,6 +3290,108 @@ fn parse_spectrum_points_expr(s: &str, line_no: usize) -> Result<Vec<SpectrumPoi
         )));
     }
     Ok(pts)
+}
+
+fn parse_fracture_spec(
+    map: &std::collections::HashMap<String, String>,
+    line_no: usize,
+) -> Result<FractureSpec> {
+    let crack_type = match map
+        .get("type")
+        .or_else(|| map.get("crack"))
+        .or_else(|| map.get("mode"))
+        .map(|s| unquote(s).unwrap_or_else(|| s.clone()).to_ascii_lowercase())
+        .unwrap_or_else(|| "edge".into())
+        .as_str()
+    {
+        "through" | "center" | "centre" | "cct" => CrackType::Through,
+        "edge" | "sent" | "single_edge" => CrackType::Edge,
+        "surface" | "semi_elliptical" | "elliptical" | "newman_raju" => CrackType::Surface,
+        other => {
+            return Err(VoigtError::Parse(format!(
+                "Line {line_no}: unknown fracture crack type '{other}' (expected through, edge, or surface)"
+            )));
+        }
+    };
+
+    let parse_len = |raw: &str, mm_threshold: f64| -> Result<f64> {
+        let trimmed = raw.trim();
+        let has_unit = trimmed
+            .bytes()
+            .any(|b| b.is_ascii_alphabetic() && b != b'e' && b != b'E');
+        let v = parse_value_with_unit(trimmed, line_no)?;
+        if !has_unit && v >= mm_threshold {
+            Ok(v * 1e-3)
+        } else {
+            Ok(v)
+        }
+    };
+
+    let initial_crack_m = if let Some(s) = map.get("a0").or_else(|| map.get("crack_size")) {
+        parse_len(s, 0.05)?
+    } else {
+        0.5e-3
+    };
+    let width_m = if let Some(s) = map
+        .get("width")
+        .or_else(|| map.get("w"))
+        .or_else(|| map.get("thickness"))
+    {
+        parse_len(s, 2.0)?
+    } else {
+        0.0
+    };
+    let aspect_ratio_a_over_c = map
+        .get("aspect")
+        .or_else(|| map.get("a_over_c"))
+        .map(|s| parse_value_with_unit(s, line_no))
+        .transpose()?
+        .unwrap_or(0.5);
+    let stress_ratio_r = map
+        .get("r_ratio")
+        .or_else(|| map.get("r"))
+        .or_else(|| map.get("stress_ratio"))
+        .map(|s| parse_value_with_unit(s, line_no))
+        .transpose()?
+        .unwrap_or(0.1);
+    let nominal_stress_pa = map
+        .get("stress")
+        .or_else(|| map.get("sigma"))
+        .map(|s| parse_value_with_unit(s, line_no))
+        .transpose()?;
+    let k_ic_override = map
+        .get("k_ic")
+        .or_else(|| map.get("kic"))
+        .map(|s| parse_value_with_unit(s, line_no))
+        .transpose()?;
+    let dk_th_override = map
+        .get("dk_th")
+        .or_else(|| map.get("k_th"))
+        .map(|s| parse_value_with_unit(s, line_no))
+        .transpose()?;
+    let paris_c_override = map
+        .get("paris_c")
+        .or_else(|| map.get("c"))
+        .map(|s| parse_value_with_unit(s, line_no))
+        .transpose()?;
+    let paris_m_override = map
+        .get("paris_m")
+        .or_else(|| map.get("m"))
+        .map(|s| parse_value_with_unit(s, line_no))
+        .transpose()?;
+
+    Ok(FractureSpec {
+        crack_type,
+        initial_crack_m,
+        width_m,
+        aspect_ratio_a_over_c,
+        stress_ratio_r,
+        nominal_stress_pa,
+        k_ic_override,
+        dk_th_override,
+        paris_c_override,
+        paris_m_override,
+    })
 }
 
 /// Parse a numeric literal with optional SI engineering unit suffix (mm, cm, m, N, kN, Pa, MPa, GPa, W, C, K, kg, g, Hz, W/m2, W/m2K).

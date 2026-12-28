@@ -389,3 +389,18 @@
     - 平坦 10g 加速度谱单阶主导模态：最大谱位移 `0.16138 mm`（误差 **0.00000%**）、基底剪力 `96.9226 N`（误差 **0.00000%**）；
     - 对称/近对称方截面悬臂梁 45° 对角激励：退化双频 $\rho_{12}=\mathbf{1.000000}$ 且 CQC 基底剪力严格旋转不变；近退化方梁 CQC/SRSS 基底剪力比 `1.41421` vs $\sqrt{2}=1.41421$（误差 **0.0006%**）、角点 Von Mises 应力比 `1.41410`（误差 **0.0078%**），完整验证 `.vgt` DSL `spectrum()` + `MODAL_MASS_INSUFFICIENT` + WASM API + MCP。
   - 全量验收：`#![forbid(unsafe_code)]`、`PRODUCTION_UNWRAP_EXPECT_COUNT=0`、唯一依赖 `flate2`、`cargo clippy --all-targets -- -D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings` 零警告、`wasm32-unknown-unknown` 零警告、`cargo test` **68/68 全绿**、`release-lite` **1,060 KB**（`1,085,024 bytes` / `1.03 MiB`，严格 `<= 1.15 MB`）、`release` **1.63 MiB**（`1,709,104 bytes`）。
+
+
+## v3.6.10 — 线弹性断裂力学（LEFM $K_I / a_c$）与自适应 RK4 Paris 疲劳裂纹扩展损伤容限审计（`fracture()`）
+- **材料断裂韧性与 Paris 律参数库 + 三类工业标准裂纹几何修正（`src/harmonic.rs`）**：
+  - 新增 `MaterialFractureProps` 与 `material_fracture_props`（内置 `Al6061_T6`, `Al7075_T6`, `Ti_6Al_4V`, `Steel_4140`/4340, `Steel_304`/316L, Inconel 718, `Copper_C110`, `CFRP` 及工程聚合物的手册 $K_{Ic}$、$\Delta K_{\text{th}}$ 与 Paris $(C, m)$，并支持 DSL 显式覆盖）。
+  - 实现 `lefm_geometry_factor` 三类标准裂纹几何因子：`through`（中心穿透裂纹 + 有限宽 Feddersen $\sqrt{\sec(\pi a/W)}$）、`edge`（单边裂纹 Tada-Paris-Irwin 精确公式，$a/W\to 0$ 严格趋于 `1.1215`）、`surface`（Newman-Raju 1981 半椭圆表面裂纹，同步输出最深点 $\phi=\pi/2$ 与表面端点 $\phi=0$ 修正因子）。
+- **自适应 RK4 Paris-Erdogan 疲劳裂纹扩展积分与全链路集成（`src/harmonic.rs`, `src/dsl.rs`, `src/export.rs`, `src/audit.rs`, `src/main.rs`, `src/mcp.rs`, `src/wasm_api.rs`）**：
+  - 实现 `evaluate_fracture`：自动从 3D FEA 热点提取最大第一主应力 $\sigma_1$，精确求根计算临界裂纹长度 $a_c$、脆断安全系数 $SF_K=K_{Ic}/K_I$、门槛止裂判定（$\Delta K_0 \le \Delta K_{\text{th}} \Rightarrow \text{arrested}$），并在对数坐标 $u=\ln a$ 下以带 Richardson 外推的自适应 RK4 积分 Paris 方程求剩余寿命 $N_{\text{prop}}$、航空推荐 NDT 检查周期 $N_{\text{inspect}}=N_{\text{prop}}/2$ 与裂纹增长曲线 `growth_curve`。
+  - 在 `.vgt` DSL 新增 `fracture(type=through|edge|surface, a0=0.5, width=..., r_ratio=0.1, k_ic=..., paris_c=..., paris_m=...)`，将 `fracture_audit` 完整接入 `eval` JSON、CLI 报告、MCP、零 CDN HTML5 查看器与 `wasm_api`（含 `FRACTURE_CRITICAL` / `CRACK_LIFE_LOW` 自动审计建议）。
+- **黄金解析基准与全红线验收**：
+  - 新增 `golden_lefm_fracture_and_paris_crack_growth`：
+    - 无限大板中心穿透裂纹（$Y=1.0, m=3.2$）：临界裂纹长度 `11.8977 mm`（误差 **0.00000%**）、自适应 RK4 Paris 寿命 `165461.75` vs 闭式解析积分 `165461.75`（误差 **0.000000%**）、推荐检测周期 `82730.87`；
+    - 单边裂纹小裂纹极限 `Y(a/W->0) = 1.121500`（误差 **0.00000%**），同步验证 Newman-Raju 表面裂纹与 $\Delta K < \Delta K_{\text{th}}$ 裂纹止裂；
+    - 3D 实体 `.vgt` 单轴拉伸模型端到端传入第一主应力 $\sigma_1 = 150\,\text{MPa}$ 并验证 JSON / 零 CDN HTML5 / WASM API / MCP 全闭环。
+  - 全量验收：`#![forbid(unsafe_code)]`、`PRODUCTION_UNWRAP_EXPECT_COUNT=0`、唯一依赖 `flate2`、`cargo clippy --all-targets -- -D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings` 零警告、`wasm32-unknown-unknown` 零警告、`cargo test` **69/69 全绿**、`release-lite` **1,076 KB**（`1,101,584 bytes` / `1.05 MiB`，严格 `<= 1.15 MB`）、`release` **1.66 MiB**（`1,742,144 bytes`）。

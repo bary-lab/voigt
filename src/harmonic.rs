@@ -410,6 +410,437 @@ pub fn evaluate_fatigue(mat: &Material, sigma_max_pa: f64, spec: FatigueSpec) ->
     }
 }
 
+/// Standard Linear Elastic Fracture Mechanics (LEFM) crack geometry models.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CrackType {
+    /// Center through-thickness crack of half-length `a` (total `2a`) in plate of width `W` (Feddersen secant correction).
+    Through,
+    /// Single-edge crack of depth `a` in plate of width `W` (Tada-Paris-Irwin exact formula, Y -> 1.1215).
+    Edge,
+    /// Semi-elliptical surface crack of depth `a` and aspect ratio `a/c` in thickness `t = W` (Newman-Raju 1981).
+    Surface,
+}
+
+impl CrackType {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            CrackType::Through => "through",
+            CrackType::Edge => "edge",
+            CrackType::Surface => "surface",
+        }
+    }
+}
+
+/// Handbook fracture toughness & Paris-Erdogan crack growth constants for a material.
+#[derive(Debug, Clone, Copy)]
+pub struct MaterialFractureProps {
+    /// Plane-strain fracture toughness K_Ic [MPa*sqrt(m)].
+    pub k_ic_mpa_sqrt_m: f64,
+    /// Fatigue crack propagation threshold Delta K_th [MPa*sqrt(m)].
+    pub dk_th_mpa_sqrt_m: f64,
+    /// Paris law coefficient C [m/cycle / (MPa*sqrt(m))^m].
+    pub paris_c: f64,
+    /// Paris law exponent m [dimensionless].
+    pub paris_m: f64,
+}
+
+/// Return handbook LEFM fracture toughness and Paris-Erdogan constants for built-in alloys & composites.
+pub fn material_fracture_props(mat: &Material) -> MaterialFractureProps {
+    let id = mat.id.to_ascii_lowercase();
+    if id.contains("al6061") {
+        MaterialFractureProps {
+            k_ic_mpa_sqrt_m: 29.0,
+            dk_th_mpa_sqrt_m: 3.0,
+            paris_c: 2.0e-11,
+            paris_m: 3.2,
+        }
+    } else if id.contains("al7075") {
+        MaterialFractureProps {
+            k_ic_mpa_sqrt_m: 24.0,
+            dk_th_mpa_sqrt_m: 2.5,
+            paris_c: 5.0e-11,
+            paris_m: 3.3,
+        }
+    } else if id.contains("ti_6al_4v") || id.contains("ti6") {
+        MaterialFractureProps {
+            k_ic_mpa_sqrt_m: 75.0,
+            dk_th_mpa_sqrt_m: 4.5,
+            paris_c: 1.5e-11,
+            paris_m: 3.1,
+        }
+    } else if id.contains("steel_4140") || id.contains("4340") {
+        MaterialFractureProps {
+            k_ic_mpa_sqrt_m: 60.0,
+            dk_th_mpa_sqrt_m: 5.0,
+            paris_c: 6.9e-12,
+            paris_m: 3.0,
+        }
+    } else if id.contains("steel_304") || id.contains("316") {
+        MaterialFractureProps {
+            k_ic_mpa_sqrt_m: 110.0,
+            dk_th_mpa_sqrt_m: 6.0,
+            paris_c: 3.5e-12,
+            paris_m: 3.1,
+        }
+    } else if id.contains("inconel") || id.contains("718") {
+        MaterialFractureProps {
+            k_ic_mpa_sqrt_m: 95.0,
+            dk_th_mpa_sqrt_m: 5.5,
+            paris_c: 4.0e-12,
+            paris_m: 3.2,
+        }
+    } else if id.contains("copper") {
+        MaterialFractureProps {
+            k_ic_mpa_sqrt_m: 45.0,
+            dk_th_mpa_sqrt_m: 3.5,
+            paris_c: 1.0e-11,
+            paris_m: 3.3,
+        }
+    } else if id.contains("cfrp") {
+        MaterialFractureProps {
+            k_ic_mpa_sqrt_m: 35.0,
+            dk_th_mpa_sqrt_m: 4.0,
+            paris_c: 1.0e-12,
+            paris_m: 4.5,
+        }
+    } else {
+        // Engineering polymers (PLA, PETG, ABS, Nylon PA12)
+        MaterialFractureProps {
+            k_ic_mpa_sqrt_m: 3.5,
+            dk_th_mpa_sqrt_m: 0.5,
+            paris_c: 1.0e-9,
+            paris_m: 3.8,
+        }
+    }
+}
+
+/// Configuration for LEFM & Paris-Erdogan fatigue crack growth damage-tolerance audit.
+#[derive(Debug, Clone, Copy)]
+pub struct FractureSpec {
+    pub crack_type: CrackType,
+    /// Initial NDT-detectable crack depth/half-length a0 [m] (default 0.5 mm = 5e-4 m).
+    pub initial_crack_m: f64,
+    /// Finite plate width / wall thickness W [m] (<= 0 means infinite plate).
+    pub width_m: f64,
+    /// Semi-elliptical surface crack aspect ratio a/c (default 0.5).
+    pub aspect_ratio_a_over_c: f64,
+    /// Cyclic stress ratio R = sigma_min / sigma_max (default 0.1).
+    pub stress_ratio_r: f64,
+    /// Optional nominal tensile stress override [Pa]; if None, uses FEA peak 1st principal stress sigma_1.
+    pub nominal_stress_pa: Option<f64>,
+    /// Optional material property overrides.
+    pub k_ic_override: Option<f64>,
+    pub dk_th_override: Option<f64>,
+    pub paris_c_override: Option<f64>,
+    pub paris_m_override: Option<f64>,
+}
+
+impl Default for FractureSpec {
+    fn default() -> Self {
+        Self {
+            crack_type: CrackType::Edge,
+            initial_crack_m: 0.5e-3,
+            width_m: 0.0,
+            aspect_ratio_a_over_c: 0.5,
+            stress_ratio_r: 0.1,
+            nominal_stress_pa: None,
+            k_ic_override: None,
+            dk_th_override: None,
+            paris_c_override: None,
+            paris_m_override: None,
+        }
+    }
+}
+
+/// One sampled point on the Paris crack-growth curve `a(N)`.
+#[derive(Debug, Clone, Copy)]
+pub struct CrackGrowthPoint {
+    pub cycles: f64,
+    pub crack_length_mm: f64,
+    pub delta_k_mpa_sqrt_m: f64,
+}
+
+/// Complete LEFM fracture mechanics & Paris-Erdogan damage-tolerance audit result.
+#[derive(Debug, Clone)]
+pub struct FractureResult {
+    pub crack_type: CrackType,
+    pub sigma_max_mpa: f64,
+    pub delta_sigma_mpa: f64,
+    pub stress_ratio_r: f64,
+    pub initial_crack_mm: f64,
+    pub width_mm: f64,
+    pub geometry_factor_y0: f64,
+    pub y_deep_point: Option<f64>,
+    pub y_surface_point: Option<f64>,
+    pub k_i_mpa_sqrt_m: f64,
+    pub delta_k_0_mpa_sqrt_m: f64,
+    pub k_ic_mpa_sqrt_m: f64,
+    pub dk_th_mpa_sqrt_m: f64,
+    pub paris_c: f64,
+    pub paris_m: f64,
+    /// Brittle fracture safety factor SF_K = K_Ic / K_I(a0).
+    pub fracture_safety_factor: f64,
+    /// Critical unstable crack length a_c where K_I(a_c) = K_Ic [mm].
+    pub critical_crack_mm: f64,
+    /// True if Delta K(a0) <= Delta K_th (no fatigue crack propagation).
+    pub arrested: bool,
+    /// True if a0 >= a_c or K_I(a0) >= K_Ic (immediate unstable fracture).
+    pub unstable_now: bool,
+    /// Remaining fatigue crack propagation cycles N_prop from a0 to a_c (1e12 if arrested).
+    pub propagation_cycles: f64,
+    /// Recommended aerospace NDT inspection interval N_inspect = N_prop / 2.
+    pub inspection_interval_cycles: f64,
+    pub growth_curve: Vec<CrackGrowthPoint>,
+}
+
+/// Compute exact LEFM dimensionless geometry correction factor `Y(a/W)`.
+/// For `CrackType::Surface` (Newman-Raju 1981), returns `(Y_governing, Some(Y_deep), Some(Y_surface))`.
+pub fn lefm_geometry_factor(
+    crack_type: CrackType,
+    a_m: f64,
+    width_m: f64,
+    aspect_ratio: f64,
+) -> (f64, Option<f64>, Option<f64>) {
+    let xi = if width_m > 1e-12 {
+        (a_m / width_m).clamp(0.0, 0.94)
+    } else {
+        0.0
+    };
+    match crack_type {
+        CrackType::Through => {
+            if xi <= 1e-12 {
+                (1.0, None, None)
+            } else {
+                // Feddersen finite-width secant correction: sqrt(sec(pi * a / W))
+                let arg = (std::f64::consts::PI * xi.min(0.475)).min(1.52);
+                let y = (1.0 / arg.cos().max(1e-6)).sqrt();
+                (y, None, None)
+            }
+        }
+        CrackType::Edge => {
+            // Tada-Paris-Irwin single-edge tension formula (exact Y(0) = 1.1215, valid to xi -> 0.94)
+            if xi <= 1e-12 {
+                (1.1215, None, None)
+            } else {
+                let half_pi_xi = 0.5 * std::f64::consts::PI * xi;
+                let tan_term = (half_pi_xi.tan() / half_pi_xi).sqrt();
+                let sin_term = (1.0 - half_pi_xi.sin()).powi(3);
+                let y = tan_term * (0.7515 + 2.02 * xi + 0.37 * sin_term)
+                    / half_pi_xi.cos().max(1e-6);
+                (y, None, None)
+            }
+        }
+        CrackType::Surface => {
+            // Newman-Raju (1981) NASA TP-1578 semi-elliptical surface crack under tension
+            let ac = aspect_ratio.clamp(0.05, 1.0);
+            let at = xi.min(0.85);
+            let q = 1.0 + 1.464 * ac.powf(1.65);
+            let m1 = 1.13 - 0.09 * ac;
+            let m2 = -0.54 + 0.89 / (0.2 + ac);
+            let m3 = 0.5 - 1.0 / (0.65 + ac) + 14.0 * (1.0 - ac).powi(24);
+            let f_base = m1 + m2 * at * at + m3 * at.powi(4);
+            let inv_sqrt_q = 1.0 / q.sqrt();
+            // Deepest point phi = pi/2 (g = 1.0, f_phi = 1.0)
+            let y_deep = (f_base * inv_sqrt_q).max(0.1);
+            // Surface tip phi = 0 (g = 1 + 0.1 + 0.35*(a/t)^2, f_phi = sqrt(a/c))
+            let g_surf = 1.1 + 0.35 * at * at;
+            let y_surf = (f_base * g_surf * ac.sqrt() * inv_sqrt_q).max(0.1);
+            (y_deep.max(y_surf), Some(y_deep), Some(y_surf))
+        }
+    }
+}
+
+/// Evaluate LEFM stress intensity factor K_I, brittle fracture safety factor SF_K, exact critical
+/// crack length a_c, and adaptive RK4 Paris-Erdogan fatigue crack propagation life N_prop.
+pub fn evaluate_fracture(
+    mat: &Material,
+    peak_principal_stress_pa: f64,
+    spec: &FractureSpec,
+) -> FractureResult {
+    let base = material_fracture_props(mat);
+    let k_ic = spec.k_ic_override.unwrap_or(base.k_ic_mpa_sqrt_m).max(0.1);
+    let dk_th = spec.dk_th_override.unwrap_or(base.dk_th_mpa_sqrt_m).max(0.0);
+    let paris_c = spec.paris_c_override.unwrap_or(base.paris_c).max(1e-30);
+    let paris_m = spec.paris_m_override.unwrap_or(base.paris_m).max(0.5);
+
+    let sigma_max_mpa = (spec
+        .nominal_stress_pa
+        .unwrap_or(peak_principal_stress_pa)
+        * 1e-6)
+        .max(0.0);
+    let r_clamped = spec.stress_ratio_r.clamp(-1.0, 0.99);
+    // Effective cyclic stress range Delta_sigma = (1 - R) * sigma_max (tensile closure for R < 0 -> sigma_max)
+    let r_eff = r_clamped.max(0.0);
+    let delta_sigma_mpa = ((1.0 - r_eff) * sigma_max_mpa).max(0.0);
+    let a0 = spec.initial_crack_m.max(1e-7);
+    let w = spec.width_m.max(0.0);
+    let ac_ratio = spec.aspect_ratio_a_over_c.clamp(0.05, 1.0);
+
+    let (y0, y_deep, y_surf) = lefm_geometry_factor(spec.crack_type, a0, w, ac_ratio);
+    let k_of_a = |a: f64| -> f64 {
+        let (y, _, _) = lefm_geometry_factor(spec.crack_type, a, w, ac_ratio);
+        y * sigma_max_mpa * (std::f64::consts::PI * a).sqrt()
+    };
+
+    let k_i_0 = k_of_a(a0);
+    let dk_0 = y0 * delta_sigma_mpa * (std::f64::consts::PI * a0).sqrt();
+    let sf_k = if k_i_0 > 1e-12 {
+        (k_ic / k_i_0).min(999.0)
+    } else {
+        999.0
+    };
+
+    // Exact critical unstable crack length a_c solving K_I(a_c) = K_Ic
+    let a_limit = if w > 1e-12 {
+        match spec.crack_type {
+            CrackType::Through => 0.475 * w,
+            CrackType::Edge => 0.92 * w,
+            CrackType::Surface => 0.85 * w,
+        }
+    } else {
+        1.0e4
+    };
+
+    let a_c = if sigma_max_mpa <= 1e-9 {
+        a_limit
+    } else if spec.crack_type == CrackType::Through && w <= 1e-12 {
+        // Exact closed-form infinite center crack: a_c = (K_Ic / sigma)^2 / pi
+        (k_ic / sigma_max_mpa).powi(2) / std::f64::consts::PI
+    } else if k_of_a(a_limit) <= k_ic {
+        a_limit
+    } else {
+        let mut lo = 1e-12_f64;
+        let mut hi = a_limit;
+        for _ in 0..70 {
+            let mid = 0.5 * (lo + hi);
+            if k_of_a(mid) < k_ic {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        0.5 * (lo + hi)
+    };
+
+    let unstable_now = k_i_0 >= k_ic || a0 >= a_c;
+    let arrested = !unstable_now && (delta_sigma_mpa <= 1e-12 || dk_0 <= dk_th);
+
+    let mut growth_curve = Vec::new();
+    let propagation_cycles = if unstable_now {
+        growth_curve.push(CrackGrowthPoint {
+            cycles: 0.0,
+            crack_length_mm: a0 * 1e3,
+            delta_k_mpa_sqrt_m: dk_0,
+        });
+        0.0
+    } else if arrested {
+        growth_curve.push(CrackGrowthPoint {
+            cycles: 0.0,
+            crack_length_mm: a0 * 1e3,
+            delta_k_mpa_sqrt_m: dk_0,
+        });
+        1.0e12
+    } else {
+        // Adaptive RK4 integration of dN/du = a / (C * (Delta K(a))^m) in log-crack coordinate u = ln(a)
+        let dn_du = |u: f64| -> f64 {
+            let a = u.exp();
+            let (y, _, _) = lefm_geometry_factor(spec.crack_type, a, w, ac_ratio);
+            let dk = (y * delta_sigma_mpa * (std::f64::consts::PI * a).sqrt()).max(1e-15);
+            a / (paris_c * dk.powf(paris_m))
+        };
+        let rk4_step = |u: f64, du: f64| -> f64 {
+            let k1 = dn_du(u);
+            let k2 = dn_du(u + 0.5 * du);
+            let k3 = dn_du(u + 0.5 * du);
+            let k4 = dn_du(u + du);
+            (du / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
+        };
+
+        let u0 = a0.ln();
+        let uc = a_c.ln();
+        let n_sample_segs = 12usize;
+        let du_seg = (uc - u0) / n_sample_segs as f64;
+        let mut total_n = 0.0_f64;
+
+        growth_curve.push(CrackGrowthPoint {
+            cycles: 0.0,
+            crack_length_mm: a0 * 1e3,
+            delta_k_mpa_sqrt_m: dk_0,
+        });
+
+        for seg in 0..n_sample_segs {
+            let mut u = u0 + seg as f64 * du_seg;
+            let u_end = if seg + 1 == n_sample_segs {
+                uc
+            } else {
+                u0 + (seg + 1) as f64 * du_seg
+            };
+            let mut h = (u_end - u) * 0.25;
+            let mut sub_iters = 0usize;
+            while u < u_end - 1e-15 && sub_iters < 4000 {
+                sub_iters += 1;
+                if u + h > u_end {
+                    h = u_end - u;
+                }
+                let full = rk4_step(u, h);
+                let half = rk4_step(u, 0.5 * h) + rk4_step(u + 0.5 * h, 0.5 * h);
+                let err = (half - full).abs();
+                let tol = 1e-9 * half.abs().max(1.0);
+                if err <= tol || h <= 1e-12 * (uc - u0) {
+                    // Richardson extrapolation (5th-order local accuracy)
+                    total_n += half + (half - full) / 15.0;
+                    u += h;
+                    if err < 0.05 * tol {
+                        h = (h * 2.0).min(u_end - u);
+                    }
+                } else {
+                    h *= 0.5;
+                }
+            }
+            let a_cur = u_end.exp();
+            let (y_cur, _, _) = lefm_geometry_factor(spec.crack_type, a_cur, w, ac_ratio);
+            let dk_cur = y_cur * delta_sigma_mpa * (std::f64::consts::PI * a_cur).sqrt();
+            growth_curve.push(CrackGrowthPoint {
+                cycles: total_n,
+                crack_length_mm: a_cur * 1e3,
+                delta_k_mpa_sqrt_m: dk_cur,
+            });
+        }
+        total_n
+    };
+
+    let inspection_interval_cycles = if arrested {
+        1.0e12
+    } else {
+        0.5 * propagation_cycles
+    };
+
+    FractureResult {
+        crack_type: spec.crack_type,
+        sigma_max_mpa,
+        delta_sigma_mpa,
+        stress_ratio_r: r_clamped,
+        initial_crack_mm: a0 * 1e3,
+        width_mm: w * 1e3,
+        geometry_factor_y0: y0,
+        y_deep_point: y_deep,
+        y_surface_point: y_surf,
+        k_i_mpa_sqrt_m: k_i_0,
+        delta_k_0_mpa_sqrt_m: dk_0,
+        k_ic_mpa_sqrt_m: k_ic,
+        dk_th_mpa_sqrt_m: dk_th,
+        paris_c,
+        paris_m,
+        fracture_safety_factor: sf_k,
+        critical_crack_mm: a_c * 1e3,
+        arrested,
+        unstable_now,
+        propagation_cycles,
+        inspection_interval_cycles,
+        growth_curve,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

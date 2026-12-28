@@ -2,9 +2,11 @@ use std::collections::BTreeMap;
 
 use crate::dsl::{AdaptiveStep, DslStatement, ExecutedSimulation, SimulationOutcome, SolveSpec};
 use crate::dynamics::TransientDynamicResult;
-use crate::export::{laminate_audit_to_json, response_spectrum_summary_json};
+use crate::export::{
+    fracture_result_to_json, laminate_audit_to_json, response_spectrum_summary_json,
+};
 use crate::geometry::NamedHole;
-use crate::harmonic::{FatigueResult, HarmonicResult, evaluate_fatigue};
+use crate::harmonic::{FatigueResult, FractureResult, HarmonicResult, evaluate_fatigue};
 use crate::json::JsonValue;
 use crate::material::{LaminateAudit, Material, builtin_materials};
 use crate::math::Vec3;
@@ -106,6 +108,7 @@ pub struct EngineeringAudit {
     pub stress_linearization: Vec<StressLinearizationResult>,
     pub bolt_joints: Vec<BoltJointAudit>,
     pub laminate_audit: Option<LaminateAudit>,
+    pub fracture_audit: Option<FractureResult>,
     pub modal_mass_ratios_xyz: Option<[f64; 3]>,
     pub response_spectrum: Option<Box<ResponseSpectrumResult>>,
     pub hotspots: Vec<HotspotInfo>,
@@ -304,6 +307,9 @@ impl EngineeringAudit {
         }
         if let Some(ref la) = self.laminate_audit {
             m.insert("laminate_audit".into(), laminate_audit_to_json(la));
+        }
+        if let Some(ref fr) = self.fracture_audit {
+            m.insert("fracture_audit".into(), fracture_result_to_json(fr));
         }
         if let Some(mr) = self.modal_mass_ratios_xyz {
             m.insert(
@@ -627,6 +633,61 @@ pub fn audit_executed_simulation(exec: &ExecutedSimulation) -> EngineeringAudit 
             });
         }
     }
+    if let Some(ref fr) = exec.fracture_audit {
+        if fr.unstable_now || fr.fracture_safety_factor < 1.5 {
+            if fr.unstable_now || fr.fracture_safety_factor < 1.0 {
+                audit.verdict = AuditVerdict::Fail;
+                audit.score_0_100 = audit.score_0_100.min(25);
+            } else if audit.verdict == AuditVerdict::Pass {
+                audit.verdict = AuditVerdict::Warning;
+                audit.score_0_100 = audit.score_0_100.min(68);
+            }
+            audit.recommendations.insert(
+                0,
+                RedesignAction {
+                    category: "FRACTURE_CRITICAL".into(),
+                    priority: if fr.unstable_now || fr.fracture_safety_factor < 1.0 {
+                        "CRITICAL"
+                    } else {
+                        "RECOMMENDED"
+                    }
+                    .into(),
+                    summary: format!(
+                        "LEFM {} crack (a0={:.2} mm): K_I={:.2} MPa*m^0.5 vs K_Ic={:.1} (SF_K={:.2}x, a_c={:.2} mm)",
+                        fr.crack_type.as_str(),
+                        fr.initial_crack_mm,
+                        fr.k_i_mpa_sqrt_m,
+                        fr.k_ic_mpa_sqrt_m,
+                        fr.fracture_safety_factor,
+                        fr.critical_crack_mm
+                    ),
+                    quantitative_detail: format!(
+                        "Reduce peak tensile principal stress ({:.1} MPa), tighten NDT flaw detection below {:.2} mm, or upgrade to higher-toughness alloy (e.g. Ti_6Al_4V K_Ic=75).",
+                        fr.sigma_max_mpa,
+                        (fr.critical_crack_mm * 0.25).max(0.1)
+                    ),
+                },
+            );
+        } else if !fr.arrested && fr.propagation_cycles < 1.0e5 {
+            if audit.verdict == AuditVerdict::Pass {
+                audit.verdict = AuditVerdict::Warning;
+                audit.score_0_100 = audit.score_0_100.min(72);
+            }
+            audit.recommendations.push(RedesignAction {
+                category: "CRACK_LIFE_LOW".into(),
+                priority: "RECOMMENDED".into(),
+                summary: format!(
+                    "Paris crack growth life N_prop={:.2e} cycles (NDT inspection interval {:.2e} cycles)",
+                    fr.propagation_cycles, fr.inspection_interval_cycles
+                ),
+                quantitative_detail: format!(
+                    "Delta_K0={:.2} MPa*m^0.5 exceeds threshold {:.2}. Schedule periodic NDT inspection every {:.0} cycles or lower cyclic stress range.",
+                    fr.delta_k_0_mpa_sqrt_m, fr.dk_th_mpa_sqrt_m, fr.inspection_interval_cycles
+                ),
+            });
+        }
+        audit.fracture_audit = Some(fr.clone());
+    }
     if let Some(f_spec) = exec.spec.fatigue {
         if let Some(vm_mpa) = audit.max_von_mises_mpa {
             let fres = evaluate_fatigue(&exec.material, vm_mpa * 1e6, f_spec);
@@ -931,6 +992,7 @@ pub fn audit_static(
         stress_linearization: Vec::new(),
         bolt_joints: Vec::new(),
         laminate_audit: None,
+        fracture_audit: None,
         modal_mass_ratios_xyz: None,
         response_spectrum: None,
         hotspots,
@@ -1109,6 +1171,7 @@ pub fn audit_thermal(
         stress_linearization: Vec::new(),
         bolt_joints: Vec::new(),
         laminate_audit: None,
+        fracture_audit: None,
         modal_mass_ratios_xyz: None,
         response_spectrum: None,
         hotspots,
@@ -1242,6 +1305,7 @@ pub fn audit_modal(
         stress_linearization: Vec::new(),
         bolt_joints: Vec::new(),
         laminate_audit: None,
+        fracture_audit: None,
         modal_mass_ratios_xyz: Some(modal.cumulative_mass_ratios),
         response_spectrum: None,
         hotspots: Vec::new(),
@@ -1313,6 +1377,7 @@ pub fn audit_harmonic(model_name: &str, hm: &HarmonicResult) -> EngineeringAudit
         stress_linearization: Vec::new(),
         bolt_joints: Vec::new(),
         laminate_audit: None,
+        fracture_audit: None,
         modal_mass_ratios_xyz: None,
         response_spectrum: None,
         hotspots: Vec::new(),
@@ -1392,6 +1457,7 @@ pub fn audit_transient_dynamic(
         stress_linearization: Vec::new(),
         bolt_joints: Vec::new(),
         laminate_audit: None,
+        fracture_audit: None,
         modal_mass_ratios_xyz: None,
         response_spectrum: None,
         hotspots: vec![HotspotInfo {
@@ -1488,6 +1554,7 @@ pub fn audit_random_vibration(
         stress_linearization: Vec::new(),
         bolt_joints: Vec::new(),
         laminate_audit: None,
+        fracture_audit: None,
         modal_mass_ratios_xyz: None,
         response_spectrum: None,
         hotspots: vec![HotspotInfo {
@@ -1654,6 +1721,7 @@ pub fn audit_response_spectrum(
         stress_linearization: Vec::new(),
         bolt_joints: Vec::new(),
         laminate_audit: None,
+        fracture_audit: None,
         modal_mass_ratios_xyz: Some(rs.modal_result.cumulative_mass_ratios),
         response_spectrum: Some(Box::new(rs.clone())),
         hotspots: vec![HotspotInfo {

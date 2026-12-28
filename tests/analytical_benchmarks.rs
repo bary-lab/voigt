@@ -3747,3 +3747,134 @@ fn golden_response_spectrum_srss_cqc_and_modal_mass() {
     assert!(!resp.contains("\"isError\":true"));
     assert!(resp.contains("response_spectrum") && resp.contains("base_shear_n"));
 }
+
+#[test]
+fn golden_lefm_fracture_and_paris_crack_growth() {
+    use std::f64::consts::PI;
+    use voigt::dsl::{execute_spec, parse_dsl};
+    use voigt::harmonic::{
+        CrackType, FractureSpec, evaluate_fracture, lefm_geometry_factor, material_fracture_props,
+    };
+    use voigt::mcp::handle_mcp_message;
+    use voigt::wasm_api::{eval_dsl_json, export_html_viewer, solve_dsl_json};
+
+    let al = lookup_material("Al6061_T6").unwrap();
+    let props = material_fracture_props(&al); // K_Ic=29.0, dK_th=3.0, C=2e-11, m=3.2
+
+    // 1. Infinite Plate Center Through-Crack (Y = 1.0, m = 3.2 != 2):
+    //    sigma_max = 150 MPa, R = 0.1 => delta_sigma = 135 MPa, a0 = 0.5 mm
+    let sigma_mpa = 150.0_f64;
+    let r_ratio = 0.1_f64;
+    let dsigma_mpa = (1.0 - r_ratio) * sigma_mpa;
+    let a0 = 0.5e-3_f64;
+    let spec_inf = FractureSpec {
+        crack_type: CrackType::Through,
+        initial_crack_m: a0,
+        width_m: 0.0, // infinite plate => Y = 1.0 exact
+        aspect_ratio_a_over_c: 0.5,
+        stress_ratio_r: r_ratio,
+        nominal_stress_pa: None,
+        k_ic_override: None,
+        dk_th_override: None,
+        paris_c_override: None,
+        paris_m_override: None,
+    };
+    let fr = evaluate_fracture(&al, sigma_mpa * 1e6, &spec_inf);
+    let ac_exact = (props.k_ic_mpa_sqrt_m / sigma_mpa).powi(2) / PI;
+    let exp_p = 1.0 - 0.5 * props.paris_m;
+    let n_exact = (ac_exact.powf(exp_p) - a0.powf(exp_p))
+        / (props.paris_c * (dsigma_mpa * PI.sqrt()).powf(props.paris_m) * exp_p);
+
+    let err_ac = (fr.critical_crack_mm - ac_exact * 1e3).abs() / (ac_exact * 1e3);
+    let err_n = (fr.propagation_cycles - n_exact).abs() / n_exact;
+    let err_insp = (fr.inspection_interval_cycles - 0.5 * n_exact).abs() / (0.5 * n_exact);
+    println!(
+        "[LEFM Infinite Through-Crack] Y={:.5} | a_c={:.4} mm (exact {:.4}, err={:.5}%) | N_prop={:.2} (exact {:.2}, err={:.6}%) | N_insp={:.2}",
+        fr.geometry_factor_y0,
+        fr.critical_crack_mm,
+        ac_exact * 1e3,
+        err_ac * 100.0,
+        fr.propagation_cycles,
+        n_exact,
+        err_n * 100.0,
+        fr.inspection_interval_cycles
+    );
+    assert!((fr.geometry_factor_y0 - 1.0).abs() < 1e-12);
+    assert!(err_ac < 1e-6, "Critical crack a_c err {:.6}%", err_ac * 100.0);
+    assert!(err_n < 1e-4, "Paris RK4 N_prop err {:.6}% >= 0.01%", err_n * 100.0);
+    assert!(err_insp < 1e-4);
+    assert!(!fr.arrested && !fr.unstable_now);
+    assert!(fr.growth_curve.len() >= 10);
+
+    // 2. Single-Edge Crack Limit Y(a/W -> 0) = 1.1215 + Newman-Raju Surface Crack + Threshold Arrest
+    let (y_edge_lim, _, _) = lefm_geometry_factor(CrackType::Edge, 1e-7, 1.0, 0.5);
+    let err_y_edge = (y_edge_lim - 1.1215).abs() / 1.1215;
+    println!("[LEFM Edge Small-Crack Limit] Y(a/W->0)={:.6} (exact 1.1215, err={:.5}%)", y_edge_lim, err_y_edge * 100.0);
+    assert!(err_y_edge < 1e-3, "Edge small-crack limit err {:.5}% >= 0.1%", err_y_edge * 100.0);
+
+    let fr_surf = evaluate_fracture(
+        &al,
+        150.0e6,
+        &FractureSpec {
+            crack_type: CrackType::Surface,
+            initial_crack_m: 1.0e-3,
+            width_m: 10.0e-3,
+            aspect_ratio_a_over_c: 0.5,
+            stress_ratio_r: 0.1,
+            ..Default::default()
+        },
+    );
+    assert!(fr_surf.y_deep_point.is_some() && fr_surf.y_surface_point.is_some());
+    assert!(fr_surf.critical_crack_mm > fr_surf.initial_crack_mm);
+
+    // Low stress => Delta K < Delta K_th (3.0 MPa*sqrt(m)) => arrested = true!
+    let fr_arr = evaluate_fracture(&al, 40.0e6, &spec_inf);
+    assert!(
+        fr_arr.delta_k_0_mpa_sqrt_m < props.dk_th_mpa_sqrt_m && fr_arr.arrested,
+        "Expected crack arrest when dK0={:.2} < dK_th={:.2}",
+        fr_arr.delta_k_0_mpa_sqrt_m,
+        props.dk_th_mpa_sqrt_m
+    );
+
+    // 3. End-to-End 3D Solid FEA `.vgt` Tension Bar -> FEA 1st Principal Stress -> `fracture(...)` -> JSON / HTML5 / WASM / MCP!
+    //    200mm x 20mm x 20mm bar (A = 400 mm^2), Fx = 60,000 N => exact sigma_1 = 150.000 MPa!
+    let dsl_frac = r#"model "damage_tolerant_lug_bar" {
+  geometry: box(200mm, 20mm, 20mm)
+  mesh: hex8(size=10mm)
+  material: Al6061_T6
+  fix(face="left", axes="x")
+  fix(face="bottom", axes="y")
+  fix(face="back", axes="z")
+  load(face="right", force=[60000N, 0, 0])
+  fracture(type=through, a0=0.5, width=0, r_ratio=0.1)
+  solve: static(safety_factor=1.5)
+}"#;
+    let exec = execute_spec(parse_dsl(dsl_frac).unwrap(), None).unwrap();
+    let f_aud = exec.fracture_audit.as_ref().expect("fracture_audit present");
+    let err_s1 = (f_aud.sigma_max_mpa - sigma_mpa).abs() / sigma_mpa;
+    let err_n_3d = (f_aud.propagation_cycles - n_exact).abs() / n_exact;
+    assert!(err_s1 < 1e-4, "3D FEA sigma_1 err {:.5}%", err_s1 * 100.0);
+    assert!(err_n_3d < 2e-4, "3D FEA Paris N_prop err {:.5}%", err_n_3d * 100.0);
+
+    let s_json = solve_dsl_json(dsl_frac);
+    assert!(s_json.contains("\"ok\":true") && s_json.contains("\"fracture_audit\""));
+    assert!(s_json.contains("\"propagation_cycles\"") && s_json.contains("\"inspection_interval_cycles\""));
+
+    let e_json = eval_dsl_json(dsl_frac);
+    assert!(e_json.contains("\"ok\":true") && e_json.contains("\"fracture_audit\""));
+
+    let html = export_html_viewer(dsl_frac).unwrap();
+    assert!(html.contains("LEFM K_I / SF_K"));
+    assert!(!html.contains("https://") && !html.contains("http://"));
+
+    let escaped = dsl_frac
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n");
+    let req = format!(
+        r#"{{"jsonrpc":"2.0","id":101,"method":"tools/call","params":{{"name":"voigt_eval","arguments":{{"dsl":"{escaped}"}}}}}}"#
+    );
+    let resp = handle_mcp_message(&req).unwrap().to_json_string();
+    assert!(!resp.contains("\"isError\":true"));
+    assert!(resp.contains("fracture_audit") && resp.contains("critical_crack_mm"));
+}
