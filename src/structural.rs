@@ -265,6 +265,19 @@ impl StaticProblem {
     }
 }
 
+/// Per-material-region mass, volume, peak stress, and true per-material Safety Factor summary.
+#[derive(Debug, Clone)]
+pub struct MaterialRegionSummary {
+    pub material_index: usize,
+    pub material_id: String,
+    pub element_count: usize,
+    pub volume_m3: f64,
+    pub mass_kg: f64,
+    pub yield_strength_mpa: f64,
+    pub max_von_mises_mpa: f64,
+    pub min_safety_factor: f64,
+}
+
 /// Complete post-processed results of a 3D linear static structural solve.
 #[derive(Debug, Clone)]
 pub struct StaticResult {
@@ -310,6 +323,8 @@ pub struct StaticResult {
     pub reaction_moment_sum: Vec3,
     /// Per-boundary-anchor 6-DOF reaction forces and moments `[Fx, Fy, Fz, Mx, My, Mz]`.
     pub anchor_reactions: Vec<AnchorReaction>,
+    /// Per-material-region summary (populated for multi-material assemblies).
+    pub material_regions: Vec<MaterialRegionSummary>,
     pub assembly_time_ms: f64,
     pub solve_time_ms: f64,
     pub iterations: usize,
@@ -415,26 +430,21 @@ pub fn assemble_structural_stiffness(
                 let enodes = mesh.elements[ei].nodes();
                 for (a, &na) in enodes.iter().enumerate() {
                     let nbrs_a = &node_nbrs[na];
-                    let base_row0 = row_ptr[3 * na];
-                    let base_row1 = row_ptr[3 * na + 1];
-                    let base_row2 = row_ptr[3 * na + 2];
+                    let rows = [row_ptr[3 * na], row_ptr[3 * na + 1], row_ptr[3 * na + 2]];
                     for (b, &nb) in enodes.iter().enumerate() {
                         let Ok(pos) = nbrs_a.binary_search(&nb) else {
                             continue;
                         };
                         let c_off = 3 * pos;
-                        let r0 = (3 * a) * dim + 3 * b;
-                        let r1 = (3 * a + 1) * dim + 3 * b;
-                        let r2 = (3 * a + 2) * dim + 3 * b;
-                        values[base_row0 + c_off] += ke[r0] * scale;
-                        values[base_row0 + c_off + 1] += ke[r0 + 1] * scale;
-                        values[base_row0 + c_off + 2] += ke[r0 + 2] * scale;
-                        values[base_row1 + c_off] += ke[r1] * scale;
-                        values[base_row1 + c_off + 1] += ke[r1 + 1] * scale;
-                        values[base_row1 + c_off + 2] += ke[r1 + 2] * scale;
-                        values[base_row2 + c_off] += ke[r2] * scale;
-                        values[base_row2 + c_off + 1] += ke[r2 + 1] * scale;
-                        values[base_row2 + c_off + 2] += ke[r2 + 2] * scale;
+                        for (ri, &base_row) in rows.iter().enumerate() {
+                            let r_ke = (3 * a + ri) * dim + 3 * b;
+                            for (dst, &src) in values[base_row + c_off..base_row + c_off + 3]
+                                .iter_mut()
+                                .zip(&ke[r_ke..r_ke + 3])
+                            {
+                                *dst += src * scale;
+                            }
+                        }
                     }
                 }
             }
@@ -2093,7 +2103,11 @@ fn postprocess_static_solution(
     let mut nodal_acc = vec![[0.0; 6]; n_nodes];
     let mut nodal_wt = vec![0.0; n_nodes];
     let mut exact_mass_kg = 0.0;
-    let mut elem_min_fos = 999.0_f64;
+    let n_mats = if multi { mesh.materials.len() } else { 1 };
+    let mut reg_elems = vec![0usize; n_mats];
+    let mut reg_vol = vec![0.0_f64; n_mats];
+    let mut reg_mass = vec![0.0_f64; n_mats];
+    let mut reg_max_vm = vec![0.0_f64; n_mats];
 
     for (ei, elem) in mesh.elements.iter().enumerate() {
         let scale = problem
@@ -2101,12 +2115,13 @@ fn postprocess_static_solution(
             .as_ref()
             .map(|s| s[ei])
             .unwrap_or(1.0);
-        let mat_e = mesh.material_for_element(ei, &problem.material);
-        let d_e = if multi {
-            &d_table[mesh.material_index_for_element(ei)]
+        let mi = if multi {
+            mesh.material_index_for_element(ei)
         } else {
-            &d_table[0]
+            0
         };
+        let mat_e = mesh.material_for_element(ei, &problem.material);
+        let d_e = &d_table[mi];
         let (center_s, node_s_list, vol) = element_stress_recovery(
             elem,
             &mesh.nodes,
@@ -2116,11 +2131,19 @@ fn postprocess_static_solution(
             nodal_dt,
             problem.incompatible_modes,
         )?;
-        exact_mass_kg += vol * mat_e.density * scale;
+        let e_mass = vol * mat_e.density * scale;
+        exact_mass_kg += e_mass;
         let scaled_center = StressTensor::from_voigt(center_s.voigt.map(|v| v * scale));
         let c_vm = scaled_center.von_mises();
-        if c_vm > 1e-6 {
-            elem_min_fos = elem_min_fos.min(mat_e.yield_strength / c_vm);
+        if multi {
+            reg_elems[mi] += 1;
+            reg_vol[mi] += vol;
+            reg_mass[mi] += e_mass;
+            let mut local_peak = c_vm;
+            for ns in &node_s_list {
+                local_peak = local_peak.max(ns.von_mises() * scale);
+            }
+            reg_max_vm[mi] = reg_max_vm[mi].max(local_peak);
         }
         elem_vm.push(c_vm);
         elem_stresses.push(scaled_center);
@@ -2193,6 +2216,32 @@ fn postprocess_static_solution(
         problem.element_stiffness_scale.as_deref(),
     )?;
 
+    let mut material_regions = Vec::new();
+    let mut multi_min_fos = 999.0_f64;
+    if multi {
+        for (mi, mat_m) in mesh.materials.iter().enumerate() {
+            if reg_elems[mi] == 0 {
+                continue;
+            }
+            let r_fos = if reg_max_vm[mi] > 1e-6 {
+                (mat_m.yield_strength / reg_max_vm[mi]).min(999.0)
+            } else {
+                999.0
+            };
+            multi_min_fos = multi_min_fos.min(r_fos);
+            material_regions.push(MaterialRegionSummary {
+                material_index: mi,
+                material_id: mat_m.id.clone(),
+                element_count: reg_elems[mi],
+                volume_m3: reg_vol[mi],
+                mass_kg: reg_mass[mi],
+                yield_strength_mpa: mat_m.yield_strength * 1e-6,
+                max_von_mises_mpa: reg_max_vm[mi] * 1e-6,
+                min_safety_factor: r_fos,
+            });
+        }
+    }
+
     let yield_s = problem.material.yield_strength;
     let vm_fos = if max_vm > 1e-6 {
         yield_s / max_vm
@@ -2201,8 +2250,8 @@ fn postprocess_static_solution(
     };
     let min_safety_factor = if let Some(tw_fos) = min_tsai_wu_fos {
         tw_fos
-    } else if multi {
-        vm_fos.min(elem_min_fos)
+    } else if multi && !material_regions.is_empty() {
+        multi_min_fos
     } else {
         vm_fos
     };
@@ -2248,6 +2297,7 @@ fn postprocess_static_solution(
         applied_moment_sum,
         reaction_moment_sum,
         anchor_reactions,
+        material_regions,
         assembly_time_ms,
         solve_time_ms,
         iterations: total_iters,

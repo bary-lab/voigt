@@ -8,8 +8,9 @@ use crate::export::{
     acoustic_summary_json, adaptive_history_json, creep_summary_json, darcy_summary_json,
     electro_thermal_summary_json, fatigue_summary_json, fracture_result_to_json,
     hertz_result_to_json, hyperelastic_summary_json, laminate_audit_to_json,
-    param_optimize_summary_json, piezo_summary_json, port_stiffness_summary_json,
-    psd_fatigue_summary_json, response_spectrum_summary_json, thermal_shock_summary_json,
+    material_regions_json, param_optimize_summary_json, piezo_summary_json,
+    port_stiffness_summary_json, psd_fatigue_summary_json, response_spectrum_summary_json,
+    thermal_shock_summary_json,
 };
 use crate::geometry::NamedHole;
 use crate::harmonic::{FatigueResult, FractureResult, HarmonicResult, HertzResult, evaluate_fatigue};
@@ -23,8 +24,8 @@ use crate::piezo::PiezoResult;
 use crate::plastic::{CreepResult, PlasticResult};
 use crate::random_vib::{PsdFatigueResult, RandomVibResult, ResponseSpectrumResult};
 use crate::structural::{
-    AnchorReaction, LoadcaseEnvelopeResult, PortStiffnessResult, StaticResult,
-    StressLinearizationResult,
+    AnchorReaction, LoadcaseEnvelopeResult, MaterialRegionSummary, PortStiffnessResult,
+    StaticResult, StressLinearizationResult,
 };
 use crate::thermal::{DarcyResult, ElectroThermalResult, ThermalResult, ThermalShockResult};
 
@@ -165,6 +166,7 @@ pub struct EngineeringAudit {
     pub psd_fatigue: Option<Box<PsdFatigueResult>>,
     pub thermal_shock: Option<Box<ThermalShockResult>>,
     pub piezoelectric: Option<Box<PiezoResult>>,
+    pub material_regions: Vec<MaterialRegionSummary>,
     pub modal_mass_ratios_xyz: Option<[f64; 3]>,
     pub response_spectrum: Option<Box<ResponseSpectrumResult>>,
     pub hotspots: Vec<HotspotInfo>,
@@ -218,6 +220,7 @@ impl EngineeringAudit {
             psd_fatigue: None,
             thermal_shock: None,
             piezoelectric: None,
+            material_regions: Vec::new(),
             modal_mass_ratios_xyz: None,
             response_spectrum: None,
             hotspots: Vec::new(),
@@ -353,6 +356,9 @@ impl EngineeringAudit {
         }
         if let Some(ref pz) = self.piezoelectric {
             j_val(&mut m, "piezoelectric", piezo_summary_json(pz));
+        }
+        if !self.material_regions.is_empty() {
+            j_val(&mut m, "material_regions", material_regions_json(&self.material_regions));
         }
         if let Some(mr) = self.modal_mass_ratios_xyz {
             j_val(&mut m, "cumulative_modal_mass_ratios_xyz", JsonValue::Array(mr.iter().map(|&v| JsonValue::Number(r4(v))).collect()));
@@ -643,6 +649,9 @@ pub fn audit_executed_simulation(exec: &ExecutedSimulation) -> EngineeringAudit 
     };
     audit.adaptive_history = exec.adaptive_history.clone();
     audit.stress_linearization = exec.scl_results.clone();
+    if let Some(st) = crate::dsl::primary_static_result(&exec.outcome) {
+        audit.material_regions = st.material_regions.clone();
+    }
     if let Some(ref la) = exec.laminate_audit {
         if !la.is_symmetric {
             if audit.verdict == AuditVerdict::Pass {

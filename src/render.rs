@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::io::Write;
 use std::path::Path;
 
@@ -1003,7 +1002,7 @@ fn extract_crease_edges(
     angle_deg: f64,
 ) -> Vec<(usize, usize)> {
     let cos_thresh = angle_deg.to_radians().cos();
-    let mut edge_normals: HashMap<(usize, usize), Vec<Vec3>> = HashMap::new();
+    let mut edge_normals: Vec<((usize, usize), Vec3)> = Vec::with_capacity(faces.len() * 4);
     for f in faces {
         let p0 = nodes[f.nodes[0]];
         let p1 = nodes[f.nodes[1]];
@@ -1014,14 +1013,22 @@ fn extract_crease_edges(
             let a = f.nodes[i];
             let b = f.nodes[(i + 1) % k];
             let key = if a < b { (a, b) } else { (b, a) };
-            edge_normals.entry(key).or_default().push(nrm);
+            edge_normals.push((key, nrm));
         }
     }
+    crate::math::compact_sort_by(&mut edge_normals, |a, b| a.0.cmp(&b.0));
     let mut creases = Vec::new();
-    for (edge, nrms) in edge_normals {
-        if nrms.len() == 1 || (nrms.len() >= 2 && nrms[0].dot(nrms[1]) < cos_thresh) {
-            creases.push(edge);
+    let mut i = 0usize;
+    while i < edge_normals.len() {
+        let mut end = i + 1;
+        while end < edge_normals.len() && edge_normals[end].0 == edge_normals[i].0 {
+            end += 1;
         }
+        let cnt = end - i;
+        if cnt == 1 || (cnt >= 2 && edge_normals[i].1.dot(edge_normals[i + 1].1) < cos_thresh) {
+            creases.push(edge_normals[i].0);
+        }
+        i = end;
     }
     creases
 }

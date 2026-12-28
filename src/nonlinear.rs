@@ -1242,6 +1242,7 @@ pub fn solve_nonlinear_static(
         applied_moment_sum,
         reaction_moment_sum,
         anchor_reactions,
+        material_regions: Vec::new(),
         assembly_time_ms,
         solve_time_ms,
         iterations: total_nr_iterations,

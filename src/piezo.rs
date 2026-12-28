@@ -636,12 +636,16 @@ pub fn solve_piezoelectric(mesh: &VolumeMesh, problem: &PiezoProblem) -> Result<
 
     // Pre-factor mechanical K_uu_bc ONCE via PreparedLinearSolver
     let mut k_uu_bc = k_uu_orig.clone();
-    let mut rhs_eff: Vec<f64> = (0..n_dof).map(|i| f_ext[i] + f_u_from_phi_d[i]).collect();
+    let mut rhs_eff: Vec<f64> = f_ext
+        .iter()
+        .zip(f_u_from_phi_d.iter())
+        .map(|(&a, &b)| a + b)
+        .collect();
     if let Some(ref ps) = phi_pre {
         let phi_from_d = solve_phi(&k_pp_ff, ps, &r_phi_eff)?;
         let kup_phi = k_up_f.mul_vec(&phi_from_d);
-        for i in 0..n_dof {
-            rhs_eff[i] -= kup_phi[i];
+        for (dst, &v) in rhs_eff.iter_mut().zip(kup_phi.iter()) {
+            *dst -= v;
         }
     }
     k_uu_bc.apply_dirichlet(&mut rhs_eff, &fixed_u_pairs);
@@ -663,8 +667,8 @@ pub fn solve_piezoelectric(mesh: &VolumeMesh, problem: &PiezoProblem) -> Result<
             let q = k_pu_f.mul_vec(v);
             let phi_q = solve_phi(&k_pp_ff, ps, &q)?;
             let corr = k_up_f.mul_vec(&phi_q);
-            for i in 0..n_dof {
-                out[i] += corr[i];
+            for (dst, &c) in out.iter_mut().zip(corr.iter()) {
+                *dst += c;
             }
             Ok(out)
         };
@@ -683,9 +687,13 @@ pub fn solve_piezoelectric(mesh: &VolumeMesh, problem: &PiezoProblem) -> Result<
                     break;
                 }
                 let alpha = rz_old / p_ap;
-                for i in 0..n_dof {
-                    u[i] += alpha * p[i];
-                    r[i] -= alpha * ap[i];
+                for ((ui, ri), (&pi, &api)) in u
+                    .iter_mut()
+                    .zip(r.iter_mut())
+                    .zip(p.iter().zip(ap.iter()))
+                {
+                    *ui += alpha * pi;
+                    *ri -= alpha * api;
                 }
                 rel_res = norm2(&r) / b_norm;
                 if rel_res <= problem.pcg_tol.max(1e-12) {
@@ -695,8 +703,8 @@ pub fn solve_piezoelectric(mesh: &VolumeMesh, problem: &PiezoProblem) -> Result<
                 let _ = mech_pre.solve(&k_uu_bc, &r, &mut z, 1e-13, problem.pcg_max_iters)?;
                 let rz_new = dot_slice(&r, &z);
                 let beta = rz_new / rz_old.max(1e-30);
-                for i in 0..n_dof {
-                    p[i] = z[i] + beta * p[i];
+                for (pi, &zi) in p.iter_mut().zip(z.iter()) {
+                    *pi = zi + beta * *pi;
                 }
                 rz_old = rz_new;
             }
@@ -707,26 +715,23 @@ pub fn solve_piezoelectric(mesh: &VolumeMesh, problem: &PiezoProblem) -> Result<
     }
 
     // 5. Recover exact nodal electric potentials phi [V]
-    let mut voltages_v = vec![0.0; n_nodes];
     let phi_free_sol = if let Some(ref ps) = phi_pre {
         let mut rhs_p = r_phi_eff;
         let kpu_u = k_pu_f.mul_vec(&u);
-        for i in 0..n_phi_free {
-            rhs_p[i] += kpu_u[i];
+        for (dst, &v) in rhs_p.iter_mut().zip(kpu_u.iter()) {
+            *dst += v;
         }
         solve_phi(&k_pp_ff, ps, &rhs_p)?
     } else {
         Vec::new()
     };
-    for i in 0..n_nodes {
-        voltages_v[i] = if let Some(v) = fixed_phi[i] {
-            v
-        } else if let Some(pf) = node_phi_free[i] {
-            phi_free_sol[pf]
-        } else {
-            0.0
-        };
-    }
+    let voltages_v: Vec<f64> = fixed_phi
+        .iter()
+        .zip(node_phi_free.iter())
+        .map(|(&fp, &np)| {
+            fp.or_else(|| np.map(|pf| phi_free_sol[pf])).unwrap_or(0.0)
+        })
+        .collect();
     let solve_time_ms = t_solve.elapsed_ms();
 
     // 6. Recover true piezoelectric Cauchy stresses (sigma = C^E * eps - e^T * E) & electric field E = -grad(phi)
@@ -790,13 +795,9 @@ pub fn solve_piezoelectric(mesh: &VolumeMesh, problem: &PiezoProblem) -> Result<
     let mut max_vm_node = 0usize;
     let mut max_p1 = f64::NEG_INFINITY;
     let mut min_p3 = f64::INFINITY;
-    for i in 0..n_nodes {
-        let inv = 1.0 / nodal_cnt[i].max(1) as f64;
-        let mut s = [0.0; 6];
-        for c in 0..6 {
-            s[c] = nodal_sum[i][c] * inv;
-        }
-        let st = StressTensor::from_voigt(s);
+    for (i, (ns, &cnt)) in nodal_sum.iter().zip(nodal_cnt.iter()).enumerate() {
+        let inv = 1.0 / cnt.max(1) as f64;
+        let st = StressTensor::from_voigt(ns.map(|v| v * inv));
         let vm = st.von_mises();
         if vm > max_vm {
             max_vm = vm;
@@ -812,8 +813,8 @@ pub fn solve_piezoelectric(mesh: &VolumeMesh, problem: &PiezoProblem) -> Result<
     let mut displacements = Vec::with_capacity(n_nodes);
     let mut max_disp = 0.0_f64;
     let mut max_disp_node = 0usize;
-    for i in 0..n_nodes {
-        let d = Vec3::new(u[3 * i], u[3 * i + 1], u[3 * i + 2]);
+    for (i, ch) in u.chunks_exact(3).enumerate() {
+        let d = Vec3::new(ch[0], ch[1], ch[2]);
         let dm = d.norm();
         if dm > max_disp {
             max_disp = dm;
@@ -832,10 +833,12 @@ pub fn solve_piezoelectric(mesh: &VolumeMesh, problem: &PiezoProblem) -> Result<
         let mut m_sum = Vec3::ZERO;
         let mut c_sum = Vec3::ZERO;
         for &ni in &g.nodes {
-            let rx = kuu_u[3 * ni] + kup_phi[3 * ni] - f_ext[3 * ni];
-            let ry = kuu_u[3 * ni + 1] + kup_phi[3 * ni + 1] - f_ext[3 * ni + 1];
-            let rz = kuu_u[3 * ni + 2] + kup_phi[3 * ni + 2] - f_ext[3 * ni + 2];
-            let rf = Vec3::new(rx, ry, rz);
+            let b = 3 * ni;
+            let rf = Vec3::new(
+                kuu_u[b] + kup_phi[b] - f_ext[b],
+                kuu_u[b + 1] + kup_phi[b + 1] - f_ext[b + 1],
+                kuu_u[b + 2] + kup_phi[b + 2] - f_ext[b + 2],
+            );
             f_sum += rf;
             m_sum += mesh.nodes[ni].cross(rf);
             c_sum += mesh.nodes[ni];
@@ -855,16 +858,24 @@ pub fn solve_piezoelectric(mesh: &VolumeMesh, problem: &PiezoProblem) -> Result<
     let mut kpu_u_full = vec![0.0; n_nodes];
     for (r, &ur) in u.iter().enumerate().take(k_up_full.nrows) {
         if ur != 0.0 {
-            for idx in k_up_full.row_ptr[r]..k_up_full.row_ptr[r + 1] {
-                kpu_u_full[k_up_full.col_idx[idx]] += k_up_full.values[idx] * ur;
+            let rng = k_up_full.row_ptr[r]..k_up_full.row_ptr[r + 1];
+            for (&c, &v) in k_up_full.col_idx[rng.clone()]
+                .iter()
+                .zip(k_up_full.values[rng].iter())
+            {
+                kpu_u_full[c] += v * ur;
             }
         }
     }
     let mut q_pos = 0.0_f64;
     let mut q_neg = 0.0_f64;
-    for i in 0..n_nodes {
-        if fixed_phi[i].is_some() {
-            let qi = kpp_phi[i] - kpu_u_full[i];
+    for ((&fp, &kp), &ku) in fixed_phi
+        .iter()
+        .zip(kpp_phi.iter())
+        .zip(kpu_u_full.iter())
+    {
+        if fp.is_some() {
+            let qi = kp - ku;
             if qi > 0.0 {
                 q_pos += qi;
             } else {
@@ -936,6 +947,7 @@ pub fn solve_piezoelectric(mesh: &VolumeMesh, problem: &PiezoProblem) -> Result<
         applied_moment_sum: Vec3::ZERO,
         reaction_moment_sum: Vec3::ZERO,
         anchor_reactions,
+        material_regions: Vec::new(),
         assembly_time_ms,
         solve_time_ms,
         iterations: schur_iters,

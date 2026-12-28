@@ -688,11 +688,12 @@ pub fn solve_random_vibration(
     };
 
     let mut i_base_g2 = 0.0;
-    let mut i0 = vec![vec![0.0; m_count]; m_count];
-    let mut i1 = vec![vec![0.0; m_count]; m_count];
-    let mut i2 = vec![vec![0.0; m_count]; m_count];
+    let mm = m_count * m_count;
+    let mut i0 = vec![0.0; mm];
+    let mut i1 = vec![0.0; mm];
+    let mut i2 = vec![0.0; mm];
     let mut j_g = vec![0.0; m_count];
-    let mut k_g = vec![vec![0.0; m_count]; m_count];
+    let mut k_g = vec![0.0; mm];
 
     let n_f = freqs.len();
     let mut s_g_arr = Vec::with_capacity(n_f);
@@ -702,47 +703,46 @@ pub fn solve_random_vibration(
         h_arr.push(eval_h(TAU * f));
     }
 
-    for k in 0..n_f.saturating_sub(1) {
-        let f_a = freqs[k];
-        let f_b = freqs[k + 1];
+    for ((fw, sw), hw) in freqs
+        .windows(2)
+        .zip(s_g_arr.windows(2))
+        .zip(h_arr.windows(2))
+    {
+        let (f_a, f_b) = (fw[0], fw[1]);
         let df = f_b - f_a;
         if df <= 0.0 {
             continue;
         }
-        let sa_g = s_g_arr[k];
-        let sb_g = s_g_arr[k + 1];
+        let (sa_g, sb_g) = (sw[0], sw[1]);
         i_base_g2 += 0.5 * (sa_g + sb_g) * df;
 
-        let wa = TAU * f_a;
-        let wb = TAU * f_b;
-        let wa2 = wa * wa;
-        let wb2 = wb * wb;
-        let wa4 = wa2 * wa2;
-        let wb4 = wb2 * wb2;
-        let ha = &h_arr[k];
-        let hb = &h_arr[k + 1];
+        let (wa, wb) = (TAU * f_a, TAU * f_b);
+        let (wa2, wb2) = (wa * wa, wb * wb);
+        let (wa4, wb4) = (wa2 * wa2, wb2 * wb2);
+        let (ha, hb) = (&hw[0], &hw[1]);
 
-        for r in 0..m_count {
-            let ja = -wa2 * ha[r].0 * sa_g;
-            let jb = -wb2 * hb[r].0 * sb_g;
-            j_g[r] += 0.5 * (ja + jb) * df;
-
-            for s in r..m_count {
-                let re_a = ha[r].0 * ha[s].0 + ha[r].1 * ha[s].1;
-                let re_b = hb[r].0 * hb[s].0 + hb[r].1 * hb[s].1;
-                let v0 = 0.5 * (re_a * sa_g + re_b * sb_g) * g2 * df;
-                let v1 = 0.5 * (wa * re_a * sa_g + wb * re_b * sb_g) * g2 * df;
-                let v2 = 0.5 * (wa2 * re_a * sa_g + wb2 * re_b * sb_g) * g2 * df;
-                let vk = 0.5 * (wa4 * re_a * sa_g + wb4 * re_b * sb_g) * df;
-                i0[r][s] += v0;
-                i1[r][s] += v1;
-                i2[r][s] += v2;
-                k_g[r][s] += vk;
-                if s != r {
-                    i0[s][r] += v0;
-                    i1[s][r] += v1;
-                    i2[s][r] += v2;
-                    k_g[s][r] += vk;
+        for ((r, j_r), (&har, &hbr)) in j_g
+            .iter_mut()
+            .enumerate()
+            .zip(ha.iter().zip(hb.iter()))
+        {
+            *j_r += 0.5 * (-wa2 * har.0 * sa_g - wb2 * hbr.0 * sb_g) * df;
+            for (s, (&has, &hbs)) in ha.iter().zip(hb.iter()).enumerate().skip(r) {
+                let re_a = har.0 * has.0 + har.1 * has.1;
+                let re_b = hbr.0 * hbs.0 + hbr.1 * hbs.1;
+                let (ra, rb) = (re_a * sa_g, re_b * sb_g);
+                let v0 = 0.5 * (ra + rb) * g2 * df;
+                let v1 = 0.5 * (wa * ra + wb * rb) * g2 * df;
+                let v2 = 0.5 * (wa2 * ra + wb2 * rb) * g2 * df;
+                let vk = 0.5 * (wa4 * ra + wb4 * rb) * df;
+                for idx in [r * m_count + s, s * m_count + r] {
+                    i0[idx] += v0;
+                    i1[idx] += v1;
+                    i2[idx] += v2;
+                    k_g[idx] += vk;
+                    if s == r {
+                        break;
+                    }
                 }
             }
         }
@@ -751,10 +751,10 @@ pub fn solve_random_vibration(
     let input_grms = i_base_g2.max(0.0).sqrt();
 
     // 5. Evaluate exact nodal 1σ RMS displacement, absolute acceleration (Grms), and Von Mises stress
-    let mut nodal_disp_1sigma_m = vec![0.0; n_nodes];
-    let mut nodal_accel_1sigma_g = vec![0.0; n_nodes];
-    let mut nodal_vm_1sigma_pa = vec![0.0; n_nodes];
-    let mut nodal_vm_3sigma_pa = vec![0.0; n_nodes];
+    let mut nodal_disp_1sigma_m = Vec::with_capacity(n_nodes);
+    let mut nodal_accel_1sigma_g = Vec::with_capacity(n_nodes);
+    let mut nodal_vm_1sigma_pa = Vec::with_capacity(n_nodes);
+    let mut nodal_vm_3sigma_pa = Vec::with_capacity(n_nodes);
 
     let mut max_disp_1s = 0.0_f64;
     let mut peak_disp_node = 0usize;
@@ -768,26 +768,35 @@ pub fn solve_random_vibration(
         let mut acc_var = i_base_g2;
         let mut vm_var = 0.0;
 
-        for r in 0..m_count {
-            let pr = phi_modes[r][ni];
-            acc_var += 2.0 * j_g[r] * dir.dot(pr);
-            let sr = &modal_stresses[r][ni];
-            for s in 0..m_count {
-                let ps = phi_modes[s][ni];
-                let pdot = pr.dot(ps);
-                disp_var += pdot * i0[r][s];
-                acc_var += pdot * k_g[r][s];
-                vm_var += von_mises_bilinear(sr, &modal_stresses[s][ni]) * i0[r][s];
+        for (r, ((pm_r, ms_r), &jr)) in phi_modes
+            .iter()
+            .zip(modal_stresses.iter())
+            .zip(j_g.iter())
+            .enumerate()
+        {
+            let pr = pm_r[ni];
+            acc_var += 2.0 * jr * dir.dot(pr);
+            let sr = &ms_r[ni];
+            let base = r * m_count;
+            for ((pm_s, ms_s), (&i0_rs, &kg_rs)) in phi_modes
+                .iter()
+                .zip(modal_stresses.iter())
+                .zip(i0[base..base + m_count].iter().zip(k_g[base..base + m_count].iter()))
+            {
+                let pdot = pr.dot(pm_s[ni]);
+                disp_var += pdot * i0_rs;
+                acc_var += pdot * kg_rs;
+                vm_var += von_mises_bilinear(sr, &ms_s[ni]) * i0_rs;
             }
         }
 
         let d1 = disp_var.max(0.0).sqrt();
         let a1 = acc_var.max(0.0).sqrt();
         let v1 = vm_var.max(0.0).sqrt();
-        nodal_disp_1sigma_m[ni] = d1;
-        nodal_accel_1sigma_g[ni] = a1;
-        nodal_vm_1sigma_pa[ni] = v1;
-        nodal_vm_3sigma_pa[ni] = 3.0 * v1;
+        nodal_disp_1sigma_m.push(d1);
+        nodal_accel_1sigma_g.push(a1);
+        nodal_vm_1sigma_pa.push(v1);
+        nodal_vm_3sigma_pa.push(3.0 * v1);
 
         if d1 > max_disp_1s {
             max_disp_1s = d1;
@@ -805,13 +814,13 @@ pub fn solve_random_vibration(
 
     // Build signed 3-sigma displacement envelope vector field oriented along dominant modal contribution
     let dom_mode = (0..m_count)
-        .max_by(|&a, &b| i0[a][a].total_cmp(&i0[b][b]))
+        .max_by(|&a, &b| i0[a * m_count + a].total_cmp(&i0[b * m_count + b]))
         .unwrap_or(0);
     let mut nodal_disp_3sigma_vec = Vec::with_capacity(n_nodes);
-    for ni in 0..n_nodes {
-        let mag3 = 3.0 * nodal_disp_1sigma_m[ni];
-        let v_dir = if dom_mode < m_count {
-            let p = phi_modes[dom_mode][ni];
+    for (ni, &d1) in nodal_disp_1sigma_m.iter().enumerate() {
+        let mag3 = 3.0 * d1;
+        let v_dir = if let Some(pm) = phi_modes.get(dom_mode) {
+            let p = pm[ni];
             if p.norm() > 1e-24 {
                 p.normalized()
             } else {
@@ -828,14 +837,16 @@ pub fn solve_random_vibration(
     let mut m1_w = 0.0;
     let mut m2_w = 0.0;
     let mut m4_w = 0.0;
-    for r in 0..m_count {
-        let sr = &modal_stresses[r][peak_vm_node];
-        for s in 0..m_count {
-            let quad = von_mises_bilinear(sr, &modal_stresses[s][peak_vm_node]);
-            m0_vm += quad * i0[r][s];
-            m1_w += quad * i1[r][s];
-            m2_w += quad * i2[r][s];
-            m4_w += quad * k_g[r][s] * g2;
+    for (r, ms_r) in modal_stresses.iter().enumerate() {
+        let sr = &ms_r[peak_vm_node];
+        let base = r * m_count;
+        for (s, ms_s) in modal_stresses.iter().enumerate() {
+            let quad = von_mises_bilinear(sr, &ms_s[peak_vm_node]);
+            let idx = base + s;
+            m0_vm += quad * i0[idx];
+            m1_w += quad * i1[idx];
+            m2_w += quad * i2[idx];
+            m4_w += quad * k_g[idx] * g2;
         }
     }
     let tau2 = TAU * TAU;

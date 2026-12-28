@@ -350,78 +350,58 @@ fn extract_block3_inverses(a: &CsrMatrix) -> Vec<Mat3> {
         .collect()
 }
 
+fn gs_row_scalar(a: &CsrMatrix, diag: &[f64], rhs: &[f64], x: &mut [f64], r: usize) {
+    let d = diag[r];
+    if d.abs() <= 1e-24 {
+        return;
+    }
+    let mut sum = rhs[r];
+    let rng = a.row_ptr[r]..a.row_ptr[r + 1];
+    for (&c, &v) in a.col_idx[rng.clone()].iter().zip(a.values[rng].iter()) {
+        if c != r {
+            sum -= v * x[c];
+        }
+    }
+    x[r] = sum / d;
+}
+
 fn gs_forward_scalar(a: &CsrMatrix, diag: &[f64], rhs: &[f64], x: &mut [f64]) {
     for r in 0..a.nrows {
-        let d = diag[r];
-        if d.abs() <= 1e-24 {
-            continue;
-        }
-        let mut sum = rhs[r];
-        for idx in a.row_ptr[r]..a.row_ptr[r + 1] {
-            let c = a.col_idx[idx];
-            if c != r {
-                sum -= a.values[idx] * x[c];
-            }
-        }
-        x[r] = sum / d;
+        gs_row_scalar(a, diag, rhs, x, r);
     }
 }
 
 fn gs_backward_scalar(a: &CsrMatrix, diag: &[f64], rhs: &[f64], x: &mut [f64]) {
     for r in (0..a.nrows).rev() {
-        let d = diag[r];
-        if d.abs() <= 1e-24 {
-            continue;
-        }
-        let mut sum = rhs[r];
-        for idx in a.row_ptr[r]..a.row_ptr[r + 1] {
-            let c = a.col_idx[idx];
-            if c != r {
-                sum -= a.values[idx] * x[c];
+        gs_row_scalar(a, diag, rhs, x, r);
+    }
+}
+
+fn gs_node_block3(a: &CsrMatrix, inv_b: &Mat3, rhs: &[f64], x: &mut [f64], node: usize) {
+    let base = node * 3;
+    let mut res = [rhs[base], rhs[base + 1], rhs[base + 2]];
+    for (i, slot) in res.iter_mut().enumerate() {
+        let r = base + i;
+        let rng = a.row_ptr[r]..a.row_ptr[r + 1];
+        for (&c, &v) in a.col_idx[rng.clone()].iter().zip(a.values[rng].iter()) {
+            if c < base || c >= base + 3 {
+                *slot -= v * x[c];
             }
         }
-        x[r] = sum / d;
     }
+    let sol = inv_b.mul_vec(res);
+    x[base..base + 3].copy_from_slice(&sol);
 }
 
 fn gs_forward_block3(a: &CsrMatrix, inv_blocks: &[Mat3], rhs: &[f64], x: &mut [f64]) {
     for (node, inv_b) in inv_blocks.iter().enumerate() {
-        let base = node * 3;
-        let mut res = [rhs[base], rhs[base + 1], rhs[base + 2]];
-        for (i, slot) in res.iter_mut().enumerate() {
-            let r = base + i;
-            for idx in a.row_ptr[r]..a.row_ptr[r + 1] {
-                let c = a.col_idx[idx];
-                if c < base || c >= base + 3 {
-                    *slot -= a.values[idx] * x[c];
-                }
-            }
-        }
-        let sol = inv_b.mul_vec(res);
-        x[base] = sol[0];
-        x[base + 1] = sol[1];
-        x[base + 2] = sol[2];
+        gs_node_block3(a, inv_b, rhs, x, node);
     }
 }
 
 fn gs_backward_block3(a: &CsrMatrix, inv_blocks: &[Mat3], rhs: &[f64], x: &mut [f64]) {
-    let n_nodes = a.nrows / 3;
-    for node in (0..n_nodes).rev() {
-        let base = node * 3;
-        let mut res = [rhs[base], rhs[base + 1], rhs[base + 2]];
-        for (i, slot) in res.iter_mut().enumerate() {
-            let r = base + i;
-            for idx in a.row_ptr[r]..a.row_ptr[r + 1] {
-                let c = a.col_idx[idx];
-                if c < base || c >= base + 3 {
-                    *slot -= a.values[idx] * x[c];
-                }
-            }
-        }
-        let sol = inv_blocks[node].mul_vec(res);
-        x[base] = sol[0];
-        x[base + 1] = sol[1];
-        x[base + 2] = sol[2];
+    for (node, inv_b) in inv_blocks.iter().enumerate().rev() {
+        gs_node_block3(a, inv_b, rhs, x, node);
     }
 }
 

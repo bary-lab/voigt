@@ -619,3 +619,19 @@
     - **正压电开路传感 / 能量收集基准**（底面接地 `0V`、顶面等电位浮空电极 `electrode(face="front")`、轴压 $p = 10\,\text{MPa}$）：`HEX8` 与 `TET4` 双单元开路电压 $V_{\text{oc}} = 1969.8223\,\text{V}$（精确 $g_{33}pt = (d_{33}/\epsilon_{33}^T)pt$，误差全部 **`0.00000%`**，Schur-PCG 仅 `2` 步收敛，$k_{\text{eff}} = 0.7488$）；
     - 同步验证 `.vgt` DSL `solve: piezo(poling=z)` + `electrode()` + 高压退极化 `PIEZO_DEPOLING_RISK` 预警 + `wasm_api` + 零 CDN HTML5 + MCP `voigt_eval` 全链路贯通。
   - 全量验收：`#![forbid(unsafe_code)]`、`PRODUCTION_UNWRAP_EXPECT_COUNT=0`、唯一依赖 `flate2`、`cargo clippy --all-targets -- -D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings` 零警告、`wasm32-unknown-unknown` 零警告、`cargo test` **82/82 全绿**（33 unit + **43 项黄金解析基准** + 6 chaos）、`release-lite` **1,140 KB**（`1,167,728 bytes` / `1.114 MiB`，严格 `<= 1.15 MiB`）、`release` **1.65 MiB**（`1,725,952 bytes`）。
+
+
+## v3.6.24 — 3D 多材料分区实体耦合引擎升级（`material_region(...)` + 逐材料独立屈服安全系数 & VTU `MaterialId`，第 44 项黄金解析基准）+ 全库剥离 `HashMap`/`hashbrown` 专项瘦身（`-32.5 KB` 压回 `1,108 KB`）
+- **真 3D 多材料分区实体耦合与逐材料安全系数审计（`src/structural.rs`, `src/dsl.rs`, `src/export.rs`, `src/audit.rs`, `src/main.rs`）**：
+  - 在 `StaticResult` 新增 `MaterialRegionSummary` 与 `material_regions: Vec<MaterialRegionSummary>`，精确统计每个材料分区的单元数、体积（`mm^3`）、质量（`kg`）、屈服强度（`MPa`）、分区峰值 Von Mises 应力（按单元中心与单元节点应力严格按所属材料归集，杜绝跨材料界面污染）及**逐材料真实安全系数** `FoS = min_r(S_{y,r} / sigma_{vm,r})`（修复了旧版多材料下用基础材料屈服强度错误除高强嵌件应力的隐患！）。
+  - `.vgt` DSL 新增 `material_region(box=[x0, y0, z0, x1, y1, z1], material=...)`（与 `region(...)` 双向兼容并自动规范化边界盒坐标序）；VTU 导出在多材料网格上自动附加 `MaterialId` 单元标量场；结构化 `material_regions` 完整接入 JSON、`eval` 审计、CLI 摘要、零 CDN HTML5 查看器、MCP 与 `wasm_api`。
+- **全库 100% 剥离 `HashMap`/`HashSet` + `ArgMap` & 零冗余边界检查瘦身（`release-lite`: `1,140.4 KB → 1,107.9 KB`，净降 `-33,248 bytes / -32.5 KB`，收回 2 个完整 16 KB Mach-O 页；`release`: `1.646 MiB → 1.614 MiB`，净降 `-32.3 KB`）**：
+  - 彻底清除 `src/mesh.rs`、`src/mesher.rs`、`src/render.rs`、`src/geometry.rs`、`src/topopt.rs` 与 `src/step_io.rs` 中全部 15 处 `HashMap`，以 `O(1)` 扁平直接索引数组或 `compact_sort_by` + `binary_search` 替代，100% 剥离 `hashbrown` 与 `SipHash`（符号表残余 `0 B`！）；
+  - 将 `src/dsl.rs` 中全部 21 处 `BTreeMap<String, String>` 替换为紧凑 `ArgMap(Vec<(String, String)>)`；
+  - 将 `src/piezo.rs`、`src/sparse.rs`、`src/structural.rs`、`src/plastic.rs`、`src/amg.rs`（合并前/后向 Gauss-Seidel）与 `src/random_vib.rs`（扁平化模态谱矩矩阵）的密集索引循环转为零越界检查切片迭代器，将 `__DATA_CONST` 从 `68,432 B` 压至 `64,616 B`（`< 65,536 B`，收回整页 16 KB）且 `__TEXT` 同步收回 16 KB。
+- **第 44 项黄金解析基准与 83/83 全红线验收**：
+  - 新增 `golden_multimaterial_timoshenko_bimetal_and_series_bar`：
+    - **Timoshenko (1925) 双金属热弯曲片（`Steel_304` + `Copper_C110`, $\Delta T = 100^\circ\text{C}$）**：`HEX8` 端部挠度 `0.21287 mm` vs 解析解 `0.21260 mm`（误差 **`0.126%`** `< 1.5%`）、`TET10` 端部挠度 `0.21395 mm`（误差 **`0.636%`** `< 1.5%`）；
+    - **双材料串联拉伸杆与串联导热基准（`Al6061_T6` + `Steel_4140`）**：轴向伸长 `0.193918 mm`（误差 **`0.00000%`**）、双区各自安全系数 `Al=2.7600x / Steel=6.5500x`（误差 **`0.00000%`**）、强钢根部/弱铝端悬臂梁验证逐材料 FoS 独立准确评定、串联热流 `Q=13.5767 W` 与界面温度 `T_mid=79.6756 C`（误差全部 **`0.00000%`**）；
+    - 同步验证 `.vgt` DSL `material_region(...)` + VTU `MaterialId` + JSON `material_regions` + `wasm_api` + 零 CDN HTML5 + MCP `voigt_eval` 全链路贯通。
+  - 全量验收：`#![forbid(unsafe_code)]`、`PRODUCTION_UNWRAP_EXPECT_COUNT=0`、全库 **0 `HashMap`/`HashSet`**、唯一依赖 `flate2`、`cargo clippy --all-targets -- -D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings` 零警告、`wasm32-unknown-unknown` 零警告、`cargo test` **83/83 全绿**（33 unit + **44 项黄金解析基准** + 6 chaos）、`release-lite` **`1,108 KB`**（`1,134,480 bytes` / `1.082 MiB`，较 `v3.6.23` 净降 `-32.5 KB`，严格满足 `<= 1,110 KB` 目标与 `<= 1.15 MiB` 红线）、`release` **`1.61 MiB`**（`1,692,848 bytes`，净降 `-32.3 KB`）。

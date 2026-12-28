@@ -614,31 +614,28 @@ fn assemble_tangent_and_fint(
             let en = mesh.elements[ei].nodes();
             let dim = 3 * en.len();
             for (a, &na) in en.iter().enumerate() {
-                f_int[3 * na] += fe[3 * a];
-                f_int[3 * na + 1] += fe[3 * a + 1];
-                f_int[3 * na + 2] += fe[3 * a + 2];
-
+                for (dst, &src) in f_int[3 * na..3 * na + 3]
+                    .iter_mut()
+                    .zip(&fe[3 * a..3 * a + 3])
+                {
+                    *dst += src;
+                }
                 let nbrs_a = &node_nbrs[na];
-                let base_r0 = row_ptr[3 * na];
-                let base_r1 = row_ptr[3 * na + 1];
-                let base_r2 = row_ptr[3 * na + 2];
+                let rows = [row_ptr[3 * na], row_ptr[3 * na + 1], row_ptr[3 * na + 2]];
                 for (b, &nb) in en.iter().enumerate() {
                     let Ok(pos) = nbrs_a.binary_search(&nb) else {
                         continue;
                     };
                     let c_off = 3 * pos;
-                    let r0 = (3 * a) * dim + 3 * b;
-                    let r1 = (3 * a + 1) * dim + 3 * b;
-                    let r2 = (3 * a + 2) * dim + 3 * b;
-                    values[base_r0 + c_off] += ke[r0];
-                    values[base_r0 + c_off + 1] += ke[r0 + 1];
-                    values[base_r0 + c_off + 2] += ke[r0 + 2];
-                    values[base_r1 + c_off] += ke[r1];
-                    values[base_r1 + c_off + 1] += ke[r1 + 1];
-                    values[base_r1 + c_off + 2] += ke[r1 + 2];
-                    values[base_r2 + c_off] += ke[r2];
-                    values[base_r2 + c_off + 1] += ke[r2 + 1];
-                    values[base_r2 + c_off + 2] += ke[r2 + 2];
+                    for (ri, &base_r) in rows.iter().enumerate() {
+                        let rk = (3 * a + ri) * dim + 3 * b;
+                        for (dst, &src) in values[base_r + c_off..base_r + c_off + 3]
+                            .iter_mut()
+                            .zip(&ke[rk..rk + 3])
+                        {
+                            *dst += src;
+                        }
+                    }
                 }
             }
             for (gp_idx, st_new, sigma) in gp_out {
@@ -1140,6 +1137,7 @@ pub fn solve_plastic(mesh: &VolumeMesh, problem: &PlasticProblem) -> Result<Plas
         applied_moment_sum,
         reaction_moment_sum,
         anchor_reactions,
+        material_regions: Vec::new(),
         assembly_time_ms,
         solve_time_ms,
         iterations: total_nr_iterations,
@@ -1900,6 +1898,7 @@ pub fn solve_creep(mesh: &VolumeMesh, problem: &CreepProblem) -> Result<CreepRes
         applied_moment_sum,
         reaction_moment_sum,
         anchor_reactions,
+        material_regions: Vec::new(),
         assembly_time_ms,
         solve_time_ms,
         iterations: total_substeps,

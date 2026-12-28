@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use crate::parallel::Timer;
 
 use crate::amg::AmgPreconditioner;
@@ -509,14 +509,16 @@ pub fn run_topology_optimization(
     //     on carved struts & cavities while pinning support/load BC nodes!
     let mut pinned = vec![false; opt_mesh.num_nodes()];
     for c in constraints {
-        if let Some(&new_n) = old_to_new_node.get(&c.node) {
+        let new_n = old_to_new_node[c.node];
+        if new_n != usize::MAX {
             pinned[new_n] = true;
         }
     }
     for l in loads {
         match l {
             StructuralLoad::PointForce { node, .. } => {
-                if let Some(&new_n) = old_to_new_node.get(node) {
+                let new_n = old_to_new_node[*node];
+                if new_n != usize::MAX {
                     pinned[new_n] = true;
                 }
             }
@@ -528,7 +530,8 @@ pub fn run_topology_optimization(
                 for &fi in face_indices {
                     if let Some(f) = mesh.surface_faces.get(fi) {
                         for &ni in &f.nodes {
-                            if let Some(&new_n) = old_to_new_node.get(&ni) {
+                            let new_n = old_to_new_node[ni];
+                            if new_n != usize::MAX {
                                 pinned[new_n] = true;
                             }
                         }
@@ -550,7 +553,8 @@ pub fn run_topology_optimization(
     // 8. Re-map constraints & loads onto the extracted hollowed lightweight mesh and run TRUE FEA!
     let mut opt_prob = StaticProblem::new(material.clone());
     for c in constraints {
-        if let Some(&new_n) = old_to_new_node.get(&c.node) {
+        let new_n = old_to_new_node[c.node];
+        if new_n != usize::MAX {
             opt_prob.constraints.push(NodeConstraint {
                 node: new_n,
                 mask: c.mask,
@@ -561,7 +565,8 @@ pub fn run_topology_optimization(
     for l in loads {
         match l {
             StructuralLoad::PointForce { node, force } => {
-                if let Some(&new_n) = old_to_new_node.get(node) {
+                let new_n = old_to_new_node[*node];
+                if new_n != usize::MAX {
                     opt_prob.loads.push(StructuralLoad::PointForce {
                         node: new_n,
                         force: *force,
@@ -680,15 +685,17 @@ fn build_filter_neighbors(
     r_min: f64,
 ) -> Vec<Vec<(usize, f64)>> {
     let cell = r_min.max(1e-9);
-    let mut grid: HashMap<(i64, i64, i64), Vec<usize>> = HashMap::new();
+    let mut grid: Vec<((i64, i64, i64), usize)> = Vec::with_capacity(centroids.len());
     for (ei, &c) in centroids.iter().enumerate() {
         let key = (
             (c.x / cell).floor() as i64,
             (c.y / cell).floor() as i64,
             (c.z / cell).floor() as i64,
         );
-        grid.entry(key).or_default().push(ei);
+        grid.push((key, ei));
     }
+    crate::math::compact_sort_by(&mut grid, |a, b| a.cmp(b));
+
     let mut nbrs = Vec::with_capacity(centroids.len());
     for &c in centroids {
         let gx = (c.x / cell).floor() as i64;
@@ -699,15 +706,17 @@ fn build_filter_neighbors(
         for dx in -1..=1 {
             for dy in -1..=1 {
                 for dz in -1..=1 {
-                    if let Some(bucket) = grid.get(&(gx + dx, gy + dy, gz + dz)) {
-                        for &ej in bucket {
-                            let d = (c - centroids[ej]).norm();
-                            if d < r_min {
-                                let w = (r_min - d) * elem_vols[ej];
-                                list.push((ej, w));
-                                w_sum += w;
-                            }
+                    let target = (gx + dx, gy + dy, gz + dz);
+                    let mut pos = grid.partition_point(|&(k, _)| k < target);
+                    while pos < grid.len() && grid[pos].0 == target {
+                        let ej = grid[pos].1;
+                        let d = (c - centroids[ej]).norm();
+                        if d < r_min {
+                            let w = (r_min - d) * elem_vols[ej];
+                            list.push((ej, w));
+                            w_sum += w;
                         }
+                        pos += 1;
                     }
                 }
             }
@@ -727,7 +736,7 @@ fn extract_thresholded_mesh(
     elem_vols: &[f64],
     passive_solid: &[bool],
     target_vf: f64,
-) -> Result<(VolumeMesh, HashMap<usize, usize>)> {
+) -> Result<(VolumeMesh, Vec<usize>)> {
     let n_elem = orig.num_elements();
     let total_vol: f64 = elem_vols.iter().sum();
     let target_vol = target_vf * total_vol;
@@ -754,30 +763,36 @@ fn extract_thresholded_mesh(
         }
     }
 
-    // Build full mesh face-adjacency graph (>= 3 shared nodes) so we can verify & guarantee
-    // that ALL passive BC regions (both supports and load lugs) remain strictly connected!
-    let mut all_node_to_elems: HashMap<usize, Vec<usize>> = HashMap::new();
+    // Build full mesh face-adjacency graph (>= 3 shared nodes) via O(1) node->elem adjacency
+    let mut all_node_to_elems: Vec<Vec<usize>> = vec![Vec::new(); orig.num_nodes()];
     for (ei, elem) in orig.elements.iter().enumerate() {
         for &ni in elem.nodes() {
-            all_node_to_elems.entry(ni).or_default().push(ei);
+            all_node_to_elems[ni].push(ei);
         }
     }
     let mut elem_adj: Vec<Vec<usize>> = vec![Vec::new(); n_elem];
+    let mut scratch_nbrs: Vec<usize> = Vec::with_capacity(64);
     for (u, elem) in orig.elements.iter().enumerate() {
-        let mut shared_cnt: HashMap<usize, usize> = HashMap::new();
+        scratch_nbrs.clear();
         for &ni in elem.nodes() {
-            if let Some(list) = all_node_to_elems.get(&ni) {
-                for &v in list {
-                    if v != u {
-                        *shared_cnt.entry(v).or_insert(0) += 1;
-                    }
+            for &v in &all_node_to_elems[ni] {
+                if v != u {
+                    scratch_nbrs.push(v);
                 }
             }
         }
-        for (v, cnt) in shared_cnt {
-            if cnt >= 3 {
+        crate::math::compact_sort_usize(&mut scratch_nbrs);
+        let mut i = 0usize;
+        while i < scratch_nbrs.len() {
+            let v = scratch_nbrs[i];
+            let mut end = i + 1;
+            while end < scratch_nbrs.len() && scratch_nbrs[end] == v {
+                end += 1;
+            }
+            if end - i >= 3 {
                 elem_adj[u].push(v);
             }
+            i = end;
         }
     }
 
@@ -856,18 +871,18 @@ fn extract_thresholded_mesh(
         return Err(VoigtError::mesh("Topology optimization produced empty solid component"));
     }
 
-    let mut old_to_new: HashMap<usize, usize> = HashMap::new();
+    let mut old_to_new = vec![usize::MAX; orig.num_nodes()];
     let mut new_nodes = Vec::new();
     let mut new_elems = Vec::with_capacity(best_comp.len());
     let mut new_dens = Vec::with_capacity(best_comp.len());
 
     let mut map_node = |old: usize| -> usize {
-        if let Some(&id) = old_to_new.get(&old) {
-            id
+        if old_to_new[old] != usize::MAX {
+            old_to_new[old]
         } else {
             let id = new_nodes.len();
             new_nodes.push(orig.nodes[old]);
-            old_to_new.insert(old, id);
+            old_to_new[old] = id;
             id
         }
     };
@@ -887,36 +902,47 @@ fn extract_thresholded_mesh(
     Ok((mesh, old_to_new))
 }
 
+fn face_key4(nodes: &[usize]) -> [usize; 4] {
+    let mut k = [usize::MAX; 4];
+    for (dst, &src) in k.iter_mut().zip(nodes.iter()) {
+        *dst = src;
+    }
+    crate::math::sort4_usize(&mut k);
+    k
+}
+
 fn map_surface_faces(
     orig: &VolumeMesh,
     opt: &VolumeMesh,
     orig_faces: &[usize],
-    old_to_new: &HashMap<usize, usize>,
+    old_to_new: &[usize],
 ) -> Vec<usize> {
-    let mut target_keys: HashMap<Vec<usize>, bool> = HashMap::new();
+    let mut target_keys: Vec<[usize; 4]> = Vec::with_capacity(orig_faces.len());
     for &fi in orig_faces {
         if let Some(f) = orig.surface_faces.get(fi) {
-            let mut key: Vec<usize> = Vec::with_capacity(f.nodes.len());
+            let mut k = [usize::MAX; 4];
             let mut all_ok = true;
-            for &ni in &f.nodes {
-                if let Some(&mapped) = old_to_new.get(&ni) {
-                    key.push(mapped);
+            for (slot, &ni) in f.nodes.iter().enumerate().take(4) {
+                let mapped = old_to_new[ni];
+                if mapped != usize::MAX {
+                    k[slot] = mapped;
                 } else {
                     all_ok = false;
                     break;
                 }
             }
             if all_ok {
-                crate::math::compact_sort_usize(&mut key);
-                target_keys.insert(key, true);
+                crate::math::sort4_usize(&mut k);
+                target_keys.push(k);
             }
         }
     }
+    crate::math::compact_sort_by(&mut target_keys, |a, b| a.cmp(b));
+    target_keys.dedup();
     let mut mapped = Vec::new();
     for (fi, f) in opt.surface_faces.iter().enumerate() {
-        let mut key = f.nodes.clone();
-        crate::math::compact_sort_usize(&mut key);
-        if target_keys.contains_key(&key) {
+        let key = face_key4(&f.nodes);
+        if target_keys.binary_search(&key).is_ok() {
             mapped.push(fi);
         }
     }

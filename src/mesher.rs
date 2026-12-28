@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 
 use crate::element::{HEX8_CORNERS, audit_mesh_quality, hex8_shape};
 use crate::error::{Result, VoigtError};
@@ -318,15 +318,17 @@ fn mesh_solid_dyn(oracle: &dyn SolidOracle, cfg: &MesherConfig) -> Result<Volume
         }
     }
 
-    // Materialize active nodes & HEX8 elements
-    let mut node_map: HashMap<(usize, usize, usize), usize> = HashMap::new();
+    // Materialize active nodes & HEX8 elements via O(1) flat grid-node index array
+    let n_grid_nodes = (nx + 1) * (ny + 1) * (nz + 1);
+    let mut node_map = vec![usize::MAX; n_grid_nodes];
     let mut nodes: Vec<Vec3> = Vec::new();
     let mut hex_elems: Vec<[usize; 8]> = Vec::new();
     let mut hex_coords: Vec<(usize, usize, usize)> = Vec::new();
 
     let mut get_node = |ix: usize, iy: usize, iz: usize| -> usize {
-        if let Some(&id) = node_map.get(&(ix, iy, iz)) {
-            id
+        let slot = (iz * (ny + 1) + iy) * (nx + 1) + ix;
+        if node_map[slot] != usize::MAX {
+            node_map[slot]
         } else {
             let id = nodes.len();
             nodes.push(Vec3::new(
@@ -334,7 +336,7 @@ fn mesh_solid_dyn(oracle: &dyn SolidOracle, cfg: &MesherConfig) -> Result<Volume
                 bb.min.y + iy as f64 * dy,
                 bb.min.z + iz as f64 * dz,
             ));
-            node_map.insert((ix, iy, iz), id);
+            node_map[slot] = id;
             id
         }
     };
@@ -799,15 +801,17 @@ fn snap_tet10_midedges_guarded(
         return;
     }
 
-    // Find boundary edges from tet4 surface faces
-    let mut boundary_edges: HashMap<(usize, usize), bool> = HashMap::new();
+    // Find boundary edges from tet4 surface faces (sorted Vec + binary_search, zero HashMap!)
+    let mut boundary_edges: Vec<(usize, usize)> = Vec::with_capacity(tet4.surface_faces.len() * 3);
     for f in &tet4.surface_faces {
         for i in 0..3 {
             let a = f.nodes[i];
             let b = f.nodes[(i + 1) % 3];
-            boundary_edges.insert(if a < b { (a, b) } else { (b, a) }, true);
+            boundary_edges.push(if a < b { (a, b) } else { (b, a) });
         }
     }
+    crate::math::compact_sort_by(&mut boundary_edges, |a, b| a.cmp(b));
+    boundary_edges.dedup();
 
     let mut is_boundary_mid = vec![false; n_total];
     let mut node_elems: Vec<Vec<usize>> = vec![Vec::new(); n_total];
@@ -822,7 +826,7 @@ fn snap_tet10_midedges_guarded(
                 } else {
                     (n[eb], n[ea])
                 };
-                if boundary_edges.contains_key(&key) {
+                if boundary_edges.binary_search(&key).is_ok() {
                     is_boundary_mid[mid_id] = true;
                 }
             }
@@ -955,13 +959,13 @@ fn hex8_min_scaled_jacobian(p: &[Vec3; 8]) -> f64 {
 
 /// Extract the exterior surface of a `VolumeMesh` as a watertight `TriMesh` (for STL export).
 pub fn volume_mesh_to_trimesh(mesh: &VolumeMesh, displacement_scale: Option<(&[Vec3], f64)>) -> TriMesh {
-    let mut node_remap: HashMap<usize, usize> = HashMap::new();
+    let mut node_remap = vec![usize::MAX; mesh.num_nodes()];
     let mut vertices = Vec::new();
     let mut triangles = Vec::new();
 
     let mut get_v = |ni: usize| -> usize {
-        if let Some(&id) = node_remap.get(&ni) {
-            id
+        if node_remap[ni] != usize::MAX {
+            node_remap[ni]
         } else {
             let mut p = mesh.nodes[ni];
             if let Some((disp, scale)) = displacement_scale {
@@ -969,7 +973,7 @@ pub fn volume_mesh_to_trimesh(mesh: &VolumeMesh, displacement_scale: Option<(&[V
             }
             let id = vertices.len();
             vertices.push(p);
-            node_remap.insert(ni, id);
+            node_remap[ni] = id;
             id
         }
     };

@@ -730,6 +730,18 @@ fn run_cli() -> Result<()> {
                         hz.spalling_fos
                     );
                 }
+                for mr in &audit.material_regions {
+                    println!(
+                        "  [Material #{} {}] elems={} | vol={:.1} mm^3 | mass={:.4} kg | max_VM={:.2} MPa | FoS={:.2}x",
+                        mr.material_index,
+                        mr.material_id,
+                        mr.element_count,
+                        mr.volume_m3 * 1e9,
+                        mr.mass_kg,
+                        mr.max_von_mises_mpa,
+                        mr.min_safety_factor
+                    );
+                }
                 for step in &audit.adaptive_history {
                     println!(
                         "  [AMR iter {}] h={:.2} mm | elems={} | max_VM={:.2} MPa | ZZ_err={:.2}%",

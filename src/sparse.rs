@@ -278,29 +278,37 @@ impl CsrMatrix {
             1.0
         };
 
-        for r in 0..n {
-            let start = self.row_ptr[r];
-            let end = self.row_ptr[r + 1];
-            if is_fixed[r] {
-                let scale = if diag[r] > 1e-12 * avg_diag {
-                    diag[r]
+        for (r, (w, ((&fix_r, &fval_r), (&diag_r, rhs_r)))) in self
+            .row_ptr
+            .windows(2)
+            .zip(
+                is_fixed
+                    .iter()
+                    .zip(fixed_val.iter())
+                    .zip(diag.iter().zip(rhs.iter_mut())),
+            )
+            .enumerate()
+        {
+            let (start, end) = (w[0], w[1]);
+            let cols = &self.col_idx[start..end];
+            let vals = &mut self.values[start..end];
+            if fix_r {
+                let scale = if diag_r > 1e-12 * avg_diag {
+                    diag_r
                 } else {
                     avg_diag
                 };
-                for idx in start..end {
-                    let c = self.col_idx[idx];
-                    self.values[idx] = if c == r { scale } else { 0.0 };
+                for (&c, v) in cols.iter().zip(vals.iter_mut()) {
+                    *v = if c == r { scale } else { 0.0 };
                 }
-                rhs[r] = scale * fixed_val[r];
+                *rhs_r = scale * fval_r;
             } else {
-                for idx in start..end {
-                    let c = self.col_idx[idx];
+                for (&c, v) in cols.iter().zip(vals.iter_mut()) {
                     if is_fixed[c] {
-                        let a_rc = self.values[idx];
                         if fixed_val[c] != 0.0 {
-                            rhs[r] -= a_rc * fixed_val[c];
+                            *rhs_r -= *v * fixed_val[c];
                         }
-                        self.values[idx] = 0.0;
+                        *v = 0.0;
                     }
                 }
             }
@@ -309,46 +317,44 @@ impl CsrMatrix {
 
     /// Form linear combination alpha * self + beta * other (for transient thermal or shift-invert).
     pub fn add_scaled(&self, alpha: f64, other: &CsrMatrix, beta: f64) -> CsrMatrix {
-        assert_eq!(self.nrows, other.nrows);
-        assert_eq!(self.ncols, other.ncols);
-        let nrows = self.nrows;
+        let nrows = self.nrows.min(other.nrows);
         let mut row_ptr = Vec::with_capacity(nrows + 1);
         let mut col_idx = Vec::with_capacity(self.nnz().max(other.nnz()));
         let mut values = Vec::with_capacity(self.nnz().max(other.nnz()));
         row_ptr.push(0);
 
-        for r in 0..nrows {
-            let mut i = self.row_ptr[r];
-            let i_end = self.row_ptr[r + 1];
-            let mut j = other.row_ptr[r];
-            let j_end = other.row_ptr[r + 1];
-            while i < i_end && j < j_end {
-                let ci = self.col_idx[i];
-                let cj = other.col_idx[j];
-                if ci < cj {
-                    col_idx.push(ci);
-                    values.push(alpha * self.values[i]);
+        for (wa, wb) in self
+            .row_ptr
+            .windows(2)
+            .zip(other.row_ptr.windows(2))
+            .take(nrows)
+        {
+            let (ac, av) = (&self.col_idx[wa[0]..wa[1]], &self.values[wa[0]..wa[1]]);
+            let (bc, bv) = (&other.col_idx[wb[0]..wb[1]], &other.values[wb[0]..wb[1]]);
+            let (mut i, mut j) = (0usize, 0usize);
+            while i < ac.len() && j < bc.len() {
+                if ac[i] < bc[j] {
+                    col_idx.push(ac[i]);
+                    values.push(alpha * av[i]);
                     i += 1;
-                } else if cj < ci {
-                    col_idx.push(cj);
-                    values.push(beta * other.values[j]);
+                } else if bc[j] < ac[i] {
+                    col_idx.push(bc[j]);
+                    values.push(beta * bv[j]);
                     j += 1;
                 } else {
-                    col_idx.push(ci);
-                    values.push(alpha * self.values[i] + beta * other.values[j]);
+                    col_idx.push(ac[i]);
+                    values.push(alpha * av[i] + beta * bv[j]);
                     i += 1;
                     j += 1;
                 }
             }
-            while i < i_end {
-                col_idx.push(self.col_idx[i]);
-                values.push(alpha * self.values[i]);
-                i += 1;
+            for (&c, &v) in ac[i..].iter().zip(av[i..].iter()) {
+                col_idx.push(c);
+                values.push(alpha * v);
             }
-            while j < j_end {
-                col_idx.push(other.col_idx[j]);
-                values.push(beta * other.values[j]);
-                j += 1;
+            for (&c, &v) in bc[j..].iter().zip(bv[j..].iter()) {
+                col_idx.push(c);
+                values.push(beta * v);
             }
             row_ptr.push(col_idx.len());
         }
@@ -544,7 +550,6 @@ impl Preconditioner for BlockJacobi3Preconditioner {
 
 /// Incomplete Cholesky IC(0) preconditioner with automatic shifted Manteuffel stabilization.
 pub struct Ic0Preconditioner {
-    n: usize,
     /// Lower triangular L stored by rows (diagonal is last entry of each row).
     l_row_ptr: Vec<usize>,
     l_col_idx: Vec<usize>,
@@ -662,7 +667,6 @@ impl Ic0Preconditioner {
                     }
                 }
                 return Some(Self {
-                    n,
                     l_row_ptr,
                     l_col_idx,
                     l_val,
@@ -679,23 +683,26 @@ impl Ic0Preconditioner {
 impl Preconditioner for Ic0Preconditioner {
     fn apply(&self, r: &[f64], z: &mut [f64]) {
         // Forward substitution: L * y = r (store y in z)
-        for i in 0..self.n {
-            let start = self.l_row_ptr[i];
-            let diag = self.l_row_ptr[i + 1] - 1;
-            let mut sum = r[i];
-            for idx in start..diag {
-                sum -= self.l_val[idx] * z[self.l_col_idx[idx]];
+        for (i, (&ri, w)) in r.iter().zip(self.l_row_ptr.windows(2)).enumerate() {
+            let (start, diag) = (w[0], w[1] - 1);
+            let mut sum = ri;
+            for (&lv, &c) in self.l_val[start..diag]
+                .iter()
+                .zip(self.l_col_idx[start..diag].iter())
+            {
+                sum -= lv * z[c];
             }
             z[i] = sum / self.l_val[diag];
         }
         // Backward substitution: L^T * z = y
-        for i in (0..self.n).rev() {
-            let start = self.lt_row_ptr[i];
-            let end = self.lt_row_ptr[i + 1];
-            // Diagonal is the first entry of row i in L^T since r >= c
+        for (i, w) in self.lt_row_ptr.windows(2).enumerate().rev() {
+            let (start, end) = (w[0], w[1]);
             let mut sum = z[i];
-            for idx in (start + 1)..end {
-                sum -= self.lt_val[idx] * z[self.lt_col_idx[idx]];
+            for (&lv, &c) in self.lt_val[start + 1..end]
+                .iter()
+                .zip(self.lt_col_idx[start + 1..end].iter())
+            {
+                sum -= lv * z[c];
             }
             z[i] = sum / self.lt_val[start];
         }
@@ -865,17 +872,15 @@ impl SkylineLdlt {
     /// Solve A * x = b using the precomputed LDL^T factors.
     pub fn solve(&self, b: &[f64]) -> Vec<f64> {
         let n = self.n;
-        let mut y = vec![0.0; n];
-        for i in 0..n {
-            y[i] = b[self.perm[i]];
-        }
+        let mut y: Vec<f64> = self.perm.iter().map(|&p| b[p]).collect();
         // Forward: L * y = P * b
         for i in 0..n {
             let fc = self.first_col[i];
             let off = self.row_offset[i];
+            let len = i - fc;
             let mut sum = y[i];
-            for (offset, &yk) in y[fc..i].iter().enumerate() {
-                sum -= self.l_profile[off + offset] * yk;
+            for (&lv, &yk) in self.l_profile[off..off + len].iter().zip(y[fc..i].iter()) {
+                sum -= lv * yk;
             }
             y[i] = sum;
         }
@@ -891,13 +896,17 @@ impl SkylineLdlt {
             }
             let fc = self.first_col[i];
             let off = self.row_offset[i];
-            for (offset, yk) in y[fc..i].iter_mut().enumerate() {
-                *yk -= self.l_profile[off + offset] * yi;
+            let len = i - fc;
+            for (&lv, yk) in self.l_profile[off..off + len]
+                .iter()
+                .zip(y[fc..i].iter_mut())
+            {
+                *yk -= lv * yi;
             }
         }
         let mut x = vec![0.0; n];
-        for i in 0..n {
-            x[self.perm[i]] = y[i];
+        for (&p, &yi) in self.perm.iter().zip(y.iter()) {
+            x[p] = yi;
         }
         x
     }

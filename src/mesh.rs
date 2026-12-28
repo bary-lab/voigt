@@ -1,5 +1,3 @@
-use std::collections::HashMap;
-
 use crate::error::{Result, VoigtError};
 use crate::material::Material;
 use crate::math::Vec3;
@@ -232,9 +230,9 @@ impl VolumeMesh {
 
     /// Extract exterior boundary faces by cancelling shared interior faces.
     pub fn rebuild_surface_faces(&mut self) {
-        // Key: sorted corner node indices (3 for tri, 4 for quad)
-        // Value: (count, oriented_nodes, elem_idx)
-        let mut face_map: HashMap<Vec<usize>, (usize, Vec<usize>, usize)> = HashMap::new();
+        // Key: sorted corner node indices (padded with usize::MAX for 3-node faces -> zero heap Vec keys!)
+        let mut raw_faces: Vec<([usize; 4], u8, [usize; 4], usize)> =
+            Vec::with_capacity(self.elements.len() * 6);
 
         // Standard outward-pointing local face definitions:
         // TET4 / TET10 corners: (0,2,1), (0,1,3), (1,2,3), (2,0,3)
@@ -253,71 +251,68 @@ impl VolumeMesh {
             match elem {
                 Element::Tet4(n) => {
                     for f in &tet_faces {
-                        let oriented = vec![n[f[0]], n[f[1]], n[f[2]]];
-                        let mut k3 = [oriented[0], oriented[1], oriented[2]];
+                        let ori = [n[f[0]], n[f[1]], n[f[2]], usize::MAX];
+                        let mut k3 = [ori[0], ori[1], ori[2]];
                         crate::math::sort3_usize(&mut k3);
-                        let key = k3.to_vec();
-                        face_map
-                            .entry(key)
-                            .and_modify(|e| e.0 += 1)
-                            .or_insert((1, oriented, ei));
+                        raw_faces.push(([k3[0], k3[1], k3[2], usize::MAX], 3, ori, ei));
                     }
                 }
                 Element::Tet10(n) => {
                     for f in &tet_faces {
-                        let oriented = vec![n[f[0]], n[f[1]], n[f[2]]];
-                        let mut k3 = [oriented[0], oriented[1], oriented[2]];
+                        let ori = [n[f[0]], n[f[1]], n[f[2]], usize::MAX];
+                        let mut k3 = [ori[0], ori[1], ori[2]];
                         crate::math::sort3_usize(&mut k3);
-                        let key = k3.to_vec();
-                        face_map
-                            .entry(key)
-                            .and_modify(|e| e.0 += 1)
-                            .or_insert((1, oriented, ei));
+                        raw_faces.push(([k3[0], k3[1], k3[2], usize::MAX], 3, ori, ei));
                     }
                 }
                 Element::Hex8(n) => {
                     for f in &hex_faces {
-                        let oriented = vec![n[f[0]], n[f[1]], n[f[2]], n[f[3]]];
-                        let mut k4 = [oriented[0], oriented[1], oriented[2], oriented[3]];
+                        let ori = [n[f[0]], n[f[1]], n[f[2]], n[f[3]]];
+                        let mut k4 = ori;
                         crate::math::sort4_usize(&mut k4);
-                        let key = k4.to_vec();
-                        face_map
-                            .entry(key)
-                            .and_modify(|e| e.0 += 1)
-                            .or_insert((1, oriented, ei));
+                        raw_faces.push((k4, 4, ori, ei));
                     }
                 }
             }
         }
 
+        crate::math::compact_sort_by(&mut raw_faces, |a, b| a.0.cmp(&b.0));
+
         let mut faces = Vec::new();
-        for (_key, (count, mut oriented, ei)) in face_map {
-            if count != 1 {
-                continue;
+        let mut idx = 0usize;
+        while idx < raw_faces.len() {
+            let mut end = idx + 1;
+            while end < raw_faces.len() && raw_faces[end].0 == raw_faces[idx].0 {
+                end += 1;
             }
-            let (mut normal, area, centroid) = compute_face_geom(&self.nodes, &oriented);
-            // Ensure outward orientation relative to parent element centroid
-            let elem_nodes = self.elements[ei].nodes();
-            let mut elem_center = Vec3::ZERO;
-            let corner_cnt = match self.elements[ei] {
-                Element::Tet10(_) => 4,
-                _ => elem_nodes.len(),
-            };
-            for &ni in &elem_nodes[..corner_cnt] {
-                elem_center += self.nodes[ni];
+            if end - idx == 1 {
+                let (_, len, ori, ei) = raw_faces[idx];
+                let mut oriented = ori[..len as usize].to_vec();
+                let (mut normal, area, centroid) = compute_face_geom(&self.nodes, &oriented);
+                // Ensure outward orientation relative to parent element centroid
+                let elem_nodes = self.elements[ei].nodes();
+                let mut elem_center = Vec3::ZERO;
+                let corner_cnt = match self.elements[ei] {
+                    Element::Tet10(_) => 4,
+                    _ => elem_nodes.len(),
+                };
+                for &ni in &elem_nodes[..corner_cnt] {
+                    elem_center += self.nodes[ni];
+                }
+                elem_center = elem_center * (1.0 / corner_cnt as f64);
+                if (centroid - elem_center).dot(normal) < 0.0 {
+                    oriented.reverse();
+                    normal = -normal;
+                }
+                faces.push(SurfaceFace {
+                    nodes: oriented,
+                    element_idx: ei,
+                    normal,
+                    area,
+                    centroid,
+                });
             }
-            elem_center = elem_center * (1.0 / corner_cnt as f64);
-            if (centroid - elem_center).dot(normal) < 0.0 {
-                oriented.reverse();
-                normal = -normal;
-            }
-            faces.push(SurfaceFace {
-                nodes: oriented,
-                element_idx: ei,
-                normal,
-                area,
-                centroid,
-            });
+            idx = end;
         }
         // Deterministic ordering for reproducible reports & renders
         crate::math::compact_sort_by(&mut faces, |a, b| {
@@ -345,53 +340,69 @@ impl VolumeMesh {
         mut surface_project: Option<&mut dyn FnMut(Vec3) -> Vec3>,
     ) -> Result<VolumeMesh> {
         // Identify boundary edges to project curved midpoints when requested
-        let mut boundary_edges: HashMap<(usize, usize), bool> = HashMap::new();
+        let mut boundary_edges: Vec<(usize, usize)> = Vec::with_capacity(self.surface_faces.len() * 3);
         for f in &self.surface_faces {
             let k = f.nodes.len();
             for i in 0..k {
                 let a = f.nodes[i];
                 let b = f.nodes[(i + 1) % k];
-                let key = if a < b { (a, b) } else { (b, a) };
-                boundary_edges.insert(key, true);
+                boundary_edges.push(if a < b { (a, b) } else { (b, a) });
             }
         }
+        crate::math::compact_sort_by(&mut boundary_edges, |a, b| a.cmp(b));
+        boundary_edges.dedup();
 
-        let mut nodes = self.nodes.clone();
-        let mut edge_mid: HashMap<(usize, usize), usize> = HashMap::new();
-        let mut get_mid = |a: usize, b: usize| -> usize {
-            let key = if a < b { (a, b) } else { (b, a) };
-            if let Some(&idx) = edge_mid.get(&key) {
-                return idx;
-            }
-            let mut mid = (nodes[a] + nodes[b]) * 0.5;
-            if boundary_edges.contains_key(&key) {
-                if let Some(proj) = surface_project.as_mut() {
-                    mid = proj(mid);
-                }
-            }
-            let idx = nodes.len();
-            nodes.push(mid);
-            edge_mid.insert(key, idx);
-            idx
-        };
-
-        let mut new_elems = Vec::with_capacity(self.elements.len());
+        // Collect all unique TET4 edges in one sorted pass (zero HashMap!)
+        let mut unique_edges: Vec<(usize, usize)> = Vec::with_capacity(self.elements.len() * 6);
+        let norm_edge = |a: usize, b: usize| if a < b { (a, b) } else { (b, a) };
         for elem in &self.elements {
             match *elem {
                 Element::Tet4([n0, n1, n2, n3]) => {
-                    let m01 = get_mid(n0, n1);
-                    let m12 = get_mid(n1, n2);
-                    let m20 = get_mid(n2, n0);
-                    let m03 = get_mid(n0, n3);
-                    let m13 = get_mid(n1, n3);
-                    let m23 = get_mid(n2, n3);
-                    new_elems.push(Element::Tet10([
-                        n0, n1, n2, n3, m01, m12, m20, m03, m13, m23,
-                    ]));
+                    unique_edges.push(norm_edge(n0, n1));
+                    unique_edges.push(norm_edge(n1, n2));
+                    unique_edges.push(norm_edge(n2, n0));
+                    unique_edges.push(norm_edge(n0, n3));
+                    unique_edges.push(norm_edge(n1, n3));
+                    unique_edges.push(norm_edge(n2, n3));
                 }
                 _ => {
                     return Err(VoigtError::mesh("elevate_tet4_to_tet10 requires a pure TET4 mesh"));
                 }
+            }
+        }
+        crate::math::compact_sort_by(&mut unique_edges, |a, b| a.cmp(b));
+        unique_edges.dedup();
+
+        let n_orig = self.nodes.len();
+        let mut nodes = Vec::with_capacity(n_orig + unique_edges.len());
+        nodes.extend_from_slice(&self.nodes);
+        for &(a, b) in &unique_edges {
+            let mut mid = (self.nodes[a] + self.nodes[b]) * 0.5;
+            if boundary_edges.binary_search(&(a, b)).is_ok() {
+                if let Some(proj) = surface_project.as_mut() {
+                    mid = proj(mid);
+                }
+            }
+            nodes.push(mid);
+        }
+
+        let get_mid = |a: usize, b: usize| -> usize {
+            let key = norm_edge(a, b);
+            n_orig + unique_edges.binary_search(&key).unwrap_or(0)
+        };
+
+        let mut new_elems = Vec::with_capacity(self.elements.len());
+        for elem in &self.elements {
+            if let Element::Tet4([n0, n1, n2, n3]) = *elem {
+                let m01 = get_mid(n0, n1);
+                let m12 = get_mid(n1, n2);
+                let m20 = get_mid(n2, n0);
+                let m03 = get_mid(n0, n3);
+                let m13 = get_mid(n1, n3);
+                let m23 = get_mid(n2, n3);
+                new_elems.push(Element::Tet10([
+                    n0, n1, n2, n3, m01, m12, m20, m03, m13, m23,
+                ]));
             }
         }
         Ok(VolumeMesh::new(nodes, new_elems))

@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 use std::fs;
 use std::path::Path;
@@ -23,6 +22,27 @@ pub struct StepImportResult {
 struct StepEntity {
     kind: String,
     args: String,
+}
+
+/// Zero-HashMap sorted entity lookup table (`binary_search_by_key`, O(log N)).
+struct StepEntityTable(Vec<(u64, StepEntity)>);
+
+impl StepEntityTable {
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    fn get(&self, id: &u64) -> Option<&StepEntity> {
+        self.0
+            .binary_search_by_key(id, |&(k, _)| k)
+            .ok()
+            .map(|i| &self.0[i].1)
+    }
+    fn values(&self) -> impl Iterator<Item = &StepEntity> {
+        self.0.iter().map(|(_, v)| v)
+    }
+    fn iter(&self) -> impl Iterator<Item = (&u64, &StepEntity)> {
+        self.0.iter().map(|(k, v)| (k, v))
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -220,8 +240,8 @@ fn extract_data_section(s: &str) -> &str {
     }
 }
 
-fn parse_step_entities(data: &str) -> Result<HashMap<u64, StepEntity>> {
-    let mut map = HashMap::new();
+fn parse_step_entities(data: &str) -> Result<StepEntityTable> {
+    let mut entries: Vec<(u64, StepEntity)> = Vec::new();
     let mut cur = String::new();
     let mut in_str = false;
 
@@ -238,19 +258,18 @@ fn parse_step_entities(data: &str) -> Result<HashMap<u64, StepEntity>> {
                     if let Ok(id) = id_str.trim().parse::<u64>() {
                         let rhs = rhs.trim();
                         if rhs.starts_with('(') && rhs.ends_with(')') {
-                            // Complex STEP instance e.g. (LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.))
-                            map.insert(
+                            entries.push((
                                 id,
                                 StepEntity {
                                     kind: "COMPLEX".into(),
                                     args: rhs[1..rhs.len() - 1].to_string(),
                                 },
-                            );
+                            ));
                         } else if let Some(open) = rhs.find('(') {
                             if rhs.ends_with(')') {
                                 let kind = rhs[..open].trim().to_ascii_uppercase();
                                 let args = rhs[open + 1..rhs.len() - 1].trim().to_string();
-                                map.insert(id, StepEntity { kind, args });
+                                entries.push((id, StepEntity { kind, args }));
                             }
                         }
                     }
@@ -261,10 +280,12 @@ fn parse_step_entities(data: &str) -> Result<HashMap<u64, StepEntity>> {
             cur.push(ch);
         }
     }
-    Ok(map)
+    crate::math::compact_sort_by(&mut entries, |a, b| a.0.cmp(&b.0));
+    entries.dedup_by_key(|e| e.0);
+    Ok(StepEntityTable(entries))
 }
 
-fn detect_step_unit_scale(entities: &HashMap<u64, StepEntity>) -> f64 {
+fn detect_step_unit_scale(entities: &StepEntityTable) -> f64 {
     let mut saw_meter_si = false;
     for ent in entities.values() {
         let up = format!("{}({})", ent.kind, ent.args).to_ascii_uppercase();
@@ -358,7 +379,7 @@ fn parse_vec3_tuple(s: &str) -> Option<Vec3> {
     }
 }
 
-fn eval_cartesian_point(entities: &HashMap<u64, StepEntity>, id: u64, scale: f64) -> Option<Vec3> {
+fn eval_cartesian_point(entities: &StepEntityTable, id: u64, scale: f64) -> Option<Vec3> {
     let ent = entities.get(&id)?;
     if ent.kind != "CARTESIAN_POINT" {
         return None;
@@ -368,7 +389,7 @@ fn eval_cartesian_point(entities: &HashMap<u64, StepEntity>, id: u64, scale: f64
     Some(p * scale)
 }
 
-fn eval_direction(entities: &HashMap<u64, StepEntity>, id: u64) -> Option<Vec3> {
+fn eval_direction(entities: &StepEntityTable, id: u64) -> Option<Vec3> {
     let ent = entities.get(&id)?;
     if ent.kind != "DIRECTION" {
         return None;
@@ -379,7 +400,7 @@ fn eval_direction(entities: &HashMap<u64, StepEntity>, id: u64) -> Option<Vec3> 
 }
 
 fn eval_axis2_placement_3d(
-    entities: &HashMap<u64, StepEntity>,
+    entities: &StepEntityTable,
     id: u64,
     scale: f64,
 ) -> Option<Axis3D> {
@@ -419,7 +440,7 @@ fn eval_axis2_placement_3d(
     })
 }
 
-fn eval_vertex_point(entities: &HashMap<u64, StepEntity>, id: u64, scale: f64) -> Option<Vec3> {
+fn eval_vertex_point(entities: &StepEntityTable, id: u64, scale: f64) -> Option<Vec3> {
     let ent = entities.get(&id)?;
     if ent.kind != "VERTEX_POINT" {
         return None;
@@ -435,7 +456,7 @@ struct SampledEdge {
 }
 
 fn sample_oriented_edge(
-    entities: &HashMap<u64, StepEntity>,
+    entities: &StepEntityTable,
     oe_id: u64,
     scale: f64,
 ) -> Option<SampledEdge> {
@@ -519,7 +540,7 @@ struct FaceLoopData {
 }
 
 fn extract_face_loops(
-    entities: &HashMap<u64, StepEntity>,
+    entities: &StepEntityTable,
     bound_ids: &[u64],
     scale: f64,
 ) -> Vec<FaceLoopData> {
@@ -590,7 +611,7 @@ fn extract_face_loops(
 }
 
 fn tessellate_planar_face(
-    entities: &HashMap<u64, StepEntity>,
+    entities: &StepEntityTable,
     scale: f64,
     bound_ids: &[u64],
     surf: &StepEntity,
@@ -695,7 +716,7 @@ fn tessellate_planar_face(
 
 #[allow(clippy::too_many_arguments)]
 fn tessellate_cylindrical_face(
-    entities: &HashMap<u64, StepEntity>,
+    entities: &StepEntityTable,
     scale: f64,
     bound_ids: &[u64],
     surf: &StepEntity,
@@ -860,7 +881,7 @@ fn push_oriented_tri(out_tris: &mut Vec<[Vec3; 3]>, a: Vec3, b: Vec3, c: Vec3, t
 /// Tessellate ISO 10303-21 `CONICAL_SURFACE(name, #AXIS2_PLACEMENT_3D, radius, semi_angle)`
 /// covering full 360° frustums, pointed cones, tapers/chamfers, and partial conical sectors.
 fn tessellate_conical_face(
-    entities: &HashMap<u64, StepEntity>,
+    entities: &StepEntityTable,
     scale: f64,
     bound_ids: &[u64],
     surf: &StepEntity,
@@ -997,7 +1018,7 @@ fn tessellate_conical_face(
 /// Tessellate ISO 10303-21 `SPHERICAL_SURFACE(name, #AXIS2_PLACEMENT_3D, radius)`
 /// covering full spheres, hemispherical/partial domes, spherical zones, and curved patches.
 fn tessellate_spherical_face(
-    entities: &HashMap<u64, StepEntity>,
+    entities: &StepEntityTable,
     scale: f64,
     bound_ids: &[u64],
     surf: &StepEntity,
@@ -1186,7 +1207,7 @@ fn tessellate_spherical_face(
 /// Tessellate ISO 10303-21 `TOROIDAL_SURFACE(name, #AXIS2_PLACEMENT_3D, major_radius, minor_radius)`
 /// covering full closed tori, 360° revolved fillet bands, and partial pipe elbows/fillets.
 fn tessellate_toroidal_face(
-    entities: &HashMap<u64, StepEntity>,
+    entities: &StepEntityTable,
     scale: f64,
     bound_ids: &[u64],
     surf: &StepEntity,

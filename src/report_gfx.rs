@@ -1735,6 +1735,7 @@ fn field_static_stub(
         applied_moment_sum: Vec3::ZERO,
         reaction_moment_sum: Vec3::ZERO,
         anchor_reactions: Vec::new(),
+        material_regions: Vec::new(),
         assembly_time_ms: 0.0,
         solve_time_ms,
         iterations,

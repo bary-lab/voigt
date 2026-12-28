@@ -19,8 +19,8 @@ use crate::plastic::{CreepResult, PlasticResult};
 use crate::random_vib::{PsdFatigueResult, RandomVibResult, ResponseSpectrumResult};
 use crate::report_gfx::auto_deform_scale;
 use crate::structural::{
-    LoadcaseEnvelopeResult, PortStiffnessResult, StaticResult, StressLinearizationResult,
-    SubmodelResult,
+    LoadcaseEnvelopeResult, MaterialRegionSummary, PortStiffnessResult, StaticResult,
+    StressLinearizationResult, SubmodelResult,
 };
 use crate::thermal::{DarcyResult, ElectroThermalResult, ThermalResult, ThermalShockResult};
 use crate::topopt::TopOptResult;
@@ -1492,6 +1492,14 @@ pub fn format_html_for_executed(exec: &ExecutedSimulation) -> String {
                         let fr = evaluate_fatigue(&exec.material, r.max_von_mises, fs);
                         ("Goodman FoS".into(), format!("{:.2}x", fr.goodman_fos))
                     })
+                })
+                .or_else(|| {
+                    (!r.material_regions.is_empty()).then(|| {
+                        (
+                            "Material Regions".into(),
+                            format!("{} zones", r.material_regions.len()),
+                        )
+                    })
                 });
             render_static_html(
                 &exec.mesh,
@@ -2677,10 +2685,32 @@ pub fn piezo_result_to_json(
     JsonValue::Object(m)
 }
 
+/// Compact structured JSON array for 3D Multi-Material Region volume, mass, stress, and per-material FoS.
+#[inline(never)]
+pub fn material_regions_json(regions: &[MaterialRegionSummary]) -> JsonValue {
+    JsonValue::Array(
+        regions
+            .iter()
+            .map(|r| {
+                let mut rm = BTreeMap::new();
+                j_num(&mut rm, "material_index", r.material_index as f64);
+                j_str(&mut rm, "material", &r.material_id);
+                j_num(&mut rm, "elements", r.element_count as f64);
+                j_r4(&mut rm, "volume_mm3", r.volume_m3 * 1e9);
+                j_r6(&mut rm, "mass_kg", r.mass_kg);
+                j_r4(&mut rm, "yield_strength_mpa", r.yield_strength_mpa);
+                j_r4(&mut rm, "max_von_mises_mpa", r.max_von_mises_mpa);
+                j_r4(&mut rm, "min_safety_factor", r.min_safety_factor);
+                JsonValue::Object(rm)
+            })
+            .collect(),
+    )
+}
+
 /// Unified VTU exporter for any `ExecutedSimulation` (shared by CLI and MCP).
 #[inline(never)]
 pub fn write_vtu_for_executed(path: &Path, exec: &ExecutedSimulation) -> Result<()> {
-    let (mesh, fields) = match &exec.outcome {
+    let (mesh, mut fields) = match &exec.outcome {
         SimulationOutcome::Static(r) => (&exec.mesh, vtu_fields_from_static(r)),
         SimulationOutcome::LoadcaseEnvelope(env) => (&exec.mesh, vtu_fields_from_envelope(env)),
         SimulationOutcome::NonlinearStatic(nl) => (&exec.mesh, vtu_fields_from_static(&nl.static_result)),
@@ -2705,6 +2735,14 @@ pub fn write_vtu_for_executed(path: &Path, exec: &ExecutedSimulation) -> Result<
         SimulationOutcome::TopOpt(tp) => (&tp.optimized_mesh, vtu_fields_from_static(&tp.optimized_static)),
         SimulationOutcome::ParamOptimize(po) => (&po.optimized_mesh, vtu_fields_from_static(&po.optimized_static)),
     };
+    if mesh.is_multi_material() {
+        fields.cell_scalars.push((
+            "MaterialId".into(),
+            (0..mesh.num_elements())
+                .map(|ei| mesh.material_index_for_element(ei) as f64)
+                .collect(),
+        ));
+    }
     write_vtu(path, mesh, &fields)
 }
 
@@ -2779,6 +2817,13 @@ pub fn executed_simulation_to_json(exec: &ExecutedSimulation) -> JsonValue {
     attach_laminate_json(&mut report, exec.laminate_audit.as_ref());
     attach_fracture_json(&mut report, exec.fracture_audit.as_ref());
     attach_hertz_json(&mut report, exec.hertz_contact.as_ref());
+    if let Some(st) = crate::dsl::primary_static_result(&exec.outcome) {
+        if !st.material_regions.is_empty() {
+            if let JsonValue::Object(ref mut map) = report {
+                j_val(map, "material_regions", material_regions_json(&st.material_regions));
+            }
+        }
+    }
     if let Some(f_spec) = exec.spec.fatigue {
         let peak_vm = match &exec.outcome {
             SimulationOutcome::LoadcaseEnvelope(env) => Some(env.envelope_max_von_mises),

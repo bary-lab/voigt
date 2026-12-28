@@ -976,13 +976,13 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
                     let amps = req_arg_f64(&args, "amps|i|current|value", line_no + 1, "current() requires amps=...")?;
                     statements.push(DslStatement::CurrentIn { anchor, amps });
                 }
-                "region" => {
+                "region" | "material_region" => {
                     let box_str = args.get("box").ok_or_else(|| {
-                        parse_err_line(line_no + 1, "region() requires box=[x0,y0,z0, x1,y1,z1]")
+                        parse_err_line(line_no + 1, "material_region() requires box=[x0,y0,z0, x1,y1,z1]")
                     })?;
                     let (bmin, bmax) = parse_box6_expr(box_str, line_no + 1)?;
                     let mat_raw = args.get("material").ok_or_else(|| {
-                        parse_err_line(line_no + 1, "region() requires material=...")
+                        parse_err_line(line_no + 1, "material_region() requires material=...")
                     })?;
                     let mut r_ori = [0.0; 3];
                     let r_mat_id = if let Some((mn, margs)) = split_call(mat_raw) {
@@ -998,8 +998,8 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
                         unquote(mat_raw).unwrap_or_else(|| mat_raw.to_string())
                     };
                     material_regions.push(MaterialRegionSpec {
-                        min: bmin,
-                        max: bmax,
+                        min: bmin.min_comp(bmax),
+                        max: bmin.max_comp(bmax),
                         material_id: r_mat_id,
                         orientation_deg: r_ori,
                     });
@@ -3106,11 +3106,35 @@ fn split_top_level_commas(s: &str) -> Vec<&str> {
     out
 }
 
-fn parse_named_args(
-    args_str: &str,
-    line_no: usize,
-) -> Result<std::collections::BTreeMap<String, String>> {
-    let mut map = std::collections::BTreeMap::new();
+/// Compact zero-BTreeMap named-argument table for DSL calls (typically 1-6 entries).
+struct ArgMap(Vec<(String, String)>);
+
+impl ArgMap {
+    fn new() -> Self {
+        Self(Vec::new())
+    }
+    #[inline(never)]
+    fn insert(&mut self, k: String, v: String) {
+        for (ek, ev) in &mut self.0 {
+            if *ek == k {
+                *ev = v;
+                return;
+            }
+        }
+        self.0.push((k, v));
+    }
+    #[inline(never)]
+    fn get(&self, k: &str) -> Option<&String> {
+        self.0.iter().find(|(ek, _)| ek == k).map(|(_, v)| v)
+    }
+    fn contains_key(&self, k: &str) -> bool {
+        self.get(k).is_some()
+    }
+}
+
+#[inline(never)]
+fn parse_named_args(args_str: &str, line_no: usize) -> Result<ArgMap> {
+    let mut map = ArgMap::new();
     for part in split_top_level_commas(args_str) {
         if let Some((k, v)) = part.split_once('=') {
             map.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
@@ -3121,7 +3145,7 @@ fn parse_named_args(
     Ok(map)
 }
 
-fn get_anchor(args: &std::collections::BTreeMap<String, String>, line_no: usize) -> Result<String> {
+fn get_anchor(args: &ArgMap, line_no: usize) -> Result<String> {
     let raw = args
         .get("face")
         .or_else(|| args.get("hole"))
@@ -3235,13 +3259,13 @@ fn parse_fatigue_args(val: &str, line_no: usize) -> Result<FatigueSpec> {
 fn parse_solve_expr(val: &str, params: &[DslParam], line_no: usize) -> Result<SolveSpec> {
     let (fname, map) = if let Some((n, args)) = split_call(val) {
         let m = if args.trim().is_empty() {
-            std::collections::BTreeMap::new()
+            ArgMap::new()
         } else {
             parse_named_args(args, line_no)?
         };
         (n, m)
     } else {
-        (val.trim(), std::collections::BTreeMap::new())
+        (val.trim(), ArgMap::new())
     };
     match fname.to_ascii_lowercase().as_str() {
             "static" => {
@@ -3382,7 +3406,7 @@ fn parse_solve_expr(val: &str, params: &[DslParam], line_no: usize) -> Result<So
 
 #[inline(never)]
 fn parse_random_vib_spec(
-    map: &std::collections::BTreeMap<String, String>,
+    map: &ArgMap,
     line_no: usize,
 ) -> Result<SolveSpec> {
     let damping = opt_arg_f64(map, "damping|zeta", line_no)?.unwrap_or(0.02);
@@ -3441,7 +3465,7 @@ fn parse_random_vib_spec(
 }
 
 fn parse_hyperelastic_spec(
-    map: &std::collections::BTreeMap<String, String>,
+    map: &ArgMap,
     force_mr: bool,
     line_no: usize,
 ) -> Result<SolveSpec> {
@@ -3495,7 +3519,7 @@ fn parse_hyperelastic_spec(
 
 #[inline(never)]
 fn parse_thermal_shock_spec(
-    map: &std::collections::BTreeMap<String, String>,
+    map: &ArgMap,
     line_no: usize,
 ) -> Result<SolveSpec> {
     let duration_s = opt_arg_f64(map, "duration|time|t_end", line_no)?.unwrap_or(5.0);
@@ -3526,7 +3550,7 @@ fn parse_thermal_shock_spec(
 
 #[inline(never)]
 fn parse_piezo_spec(
-    map: &std::collections::BTreeMap<String, String>,
+    map: &ArgMap,
     line_no: usize,
 ) -> Result<SolveSpec> {
     let poling = if let Some(p_raw) = map.get("poling").or_else(|| map.get("axis")) {
@@ -3557,7 +3581,7 @@ fn parse_piezo_spec(
 }
 
 fn parse_acoustic_spec(
-    map: &std::collections::BTreeMap<String, String>,
+    map: &ArgMap,
     line_no: usize,
 ) -> Result<SolveSpec> {
     let modes = opt_arg_f64(map, "modes|n", line_no)?.unwrap_or(6.0) as usize;
@@ -3592,7 +3616,7 @@ fn parse_acoustic_spec(
 }
 
 fn parse_darcy_spec(
-    map: &std::collections::BTreeMap<String, String>,
+    map: &ArgMap,
     line_no: usize,
 ) -> Result<SolveSpec> {
     let (mut perm, mut medium) = (1.0e-12_f64, "sandstone".to_string());
@@ -3626,7 +3650,7 @@ fn parse_darcy_spec(
 
 #[inline(never)]
 fn parse_optimize_spec(
-    map: &std::collections::BTreeMap<String, String>,
+    map: &ArgMap,
     params: &[DslParam],
     line_no: usize,
 ) -> Result<ParamOptConfig> {
@@ -4180,7 +4204,7 @@ pub fn format_dsl_diagnostics_json(diag: &DslDiagnostics) -> String {
 }
 
 fn parse_laminate_spec(
-    args: &std::collections::BTreeMap<String, String>,
+    args: &ArgMap,
     line_no: usize,
 ) -> Result<LaminateSpec> {
     let base_raw = args
@@ -4245,7 +4269,7 @@ fn parse_laminate_spec(
 }
 
 fn parse_spectrum_spec(
-    map: &std::collections::BTreeMap<String, String>,
+    map: &ArgMap,
     line_no: usize,
 ) -> Result<SolveSpec> {
     let damping = opt_arg_f64(map, "damping|zeta", line_no)?
@@ -4324,7 +4348,7 @@ fn parse_spectrum_points_expr(s: &str, line_no: usize) -> Result<Vec<SpectrumPoi
 }
 
 fn parse_fracture_spec(
-    map: &std::collections::BTreeMap<String, String>,
+    map: &ArgMap,
     line_no: usize,
 ) -> Result<FractureSpec> {
     let crack_type = match map
@@ -4399,7 +4423,7 @@ fn parse_fracture_spec(
 }
 
 fn parse_hertz_spec(
-    map: &std::collections::BTreeMap<String, String>,
+    map: &ArgMap,
     line_no: usize,
 ) -> Result<HertzSpec> {
     let contact_type = match map
@@ -4447,7 +4471,7 @@ fn parse_hertz_spec(
 }
 
 fn parse_transient_dynamic_spec(
-    map: &std::collections::BTreeMap<String, String>,
+    map: &ArgMap,
     line_no: usize,
 ) -> Result<SolveSpec> {
     let duration_s = opt_arg_f64(map, "duration|time", line_no)?
@@ -4503,7 +4527,7 @@ fn parse_transient_dynamic_spec(
 }
 
 fn parse_creep_spec(
-    map: &std::collections::BTreeMap<String, String>,
+    map: &ArgMap,
     line_no: usize,
 ) -> Result<SolveSpec> {
     let duration_hours = map
@@ -4561,7 +4585,7 @@ fn parse_creep_spec(
 /// Parse a numeric literal with optional SI engineering unit suffix (mm, cm, m, N, kN, Pa, MPa, GPa, W, C, K, kg, g, Hz, W/m2, W/m2K).
 #[inline(never)]
 fn opt_arg_f64(
-    map: &std::collections::BTreeMap<String, String>,
+    map: &ArgMap,
     keys: &str,
     line_no: usize,
 ) -> Result<Option<f64>> {
@@ -4575,7 +4599,7 @@ fn opt_arg_f64(
 
 #[inline(never)]
 fn req_arg_f64(
-    map: &std::collections::BTreeMap<String, String>,
+    map: &ArgMap,
     keys: &str,
     line_no: usize,
     msg: &str,

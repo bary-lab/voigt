@@ -6573,3 +6573,328 @@ fn golden_3d_piezoelectric_actuator_and_sensor() {
     assert!(!resp.contains("\"isError\":true"));
     assert!(resp.contains("piezoelectric") && resp.contains("PIEZO_DEPOLING_RISK"));
 }
+
+#[test]
+fn golden_multimaterial_timoshenko_bimetal_and_series_bar() {
+    use voigt::dsl::{SimulationOutcome, execute_spec, parse_dsl};
+    use voigt::export::{format_vtu, vtu_fields_from_static};
+    use voigt::mcp::handle_mcp_message;
+    use voigt::structural::{NodeConstraint, StaticProblem, StructuralLoad, solve_static};
+    use voigt::thermal::{ThermalBC, ThermalProblem, solve_thermal_steady, solve_thermo_elastic};
+    use voigt::wasm_api::{eval_dsl_json, export_html_viewer, solve_dsl_json};
+
+    // -------------------------------------------------------------------------
+    // Part 1: Timoshenko (1925) Classical Bi-Metal Thermal Bending Strip
+    //         Steel_304 (bottom half y in [0, h/2]) + Copper_C110 (top half y in [h/2, h])
+    //         Uniform heating Delta T = +100 degC on narrow cantilever strip (HEX8 & TET10)
+    // -------------------------------------------------------------------------
+    let steel = lookup_material("Steel_304").unwrap();
+    let copper = lookup_material("Copper_C110").unwrap();
+    let l = 0.120_f64;
+    let h = 0.004_f64;
+    let b = 0.004_f64;
+    let dt = 100.0_f64;
+
+    // Timoshenko (1925) exact curvature formula:
+    //   m = h1 / h2 = 1.0, n = E1 / E2
+    //   1/rho = 6*(alpha1 - alpha2)*dT*(1+m)^2 / (h * [3*(1+m)^2 + (1+m*n)*(m^2 + 1/(m*n))])
+    //   delta_tip = L^2 / (2 * rho)
+    let m = 1.0_f64;
+    let n = steel.youngs_modulus / copper.youngs_modulus;
+    let kappa_exact = 6.0 * (steel.thermal_expansion - copper.thermal_expansion) * dt * (1.0 + m).powi(2)
+        / (h * (3.0 * (1.0 + m).powi(2) + (1.0 + m * n) * (m * m + 1.0 / (m * n))));
+    let w_tip_exact = (0.5 * kappa_exact * l * l).abs();
+
+    // 1a. HEX8 C3D8I Timoshenko Steel_304 + Copper_C110 bi-metal strip
+    let mut mesh_hex = VolumeMesh::structured_hex8_box(Vec3::ZERO, Vec3::new(l, h, b), 24, 4, 1);
+    mesh_hex.assign_material_box(
+        Vec3::new(-1e-6, h * 0.5, -1e-6),
+        Vec3::new(l + 1e-6, h + 1e-6, b + 1e-6),
+        &steel,
+        copper.clone(),
+    );
+    let mut th_hex = ThermalProblem::new(steel.clone());
+    th_hex.bcs.push(ThermalBC::FixedTemp {
+        nodes: (0..mesh_hex.num_nodes()).collect(),
+        temp_c: 25.0 + dt,
+    });
+    // Stress-free cantilever root (x=0 plane roller_x + interface Y/Z pins -> exact 1D beam clamp
+    // without artificial 3D lateral Poisson thermal-expansion restraint at x=0!)
+    let mut st_hex = StaticProblem::new(steel.clone());
+    for ni in mesh_hex.select_nodes(|_, p| p.x.abs() < 1e-9) {
+        st_hex.constraints.push(NodeConstraint::roller_x(ni));
+    }
+    for ni in mesh_hex.select_nodes(|_, p| p.x.abs() < 1e-9 && (p.y - h * 0.5).abs() < 1e-9) {
+        st_hex.constraints.push(NodeConstraint::roller_y(ni));
+    }
+    for ni in mesh_hex.select_nodes(|_, p| p.x.abs() < 1e-9 && (p.y - h * 0.5).abs() < 1e-9 && p.z.abs() < 1e-9) {
+        st_hex.constraints.push(NodeConstraint::roller_z(ni));
+    }
+    let (_, res_hex) = solve_thermo_elastic(&mesh_hex, &th_hex, st_hex, 25.0).unwrap();
+    let tip_nodes_hex = mesh_hex.select_nodes(|_, p| (p.x - l).abs() < 1e-9 && (p.y - h * 0.5).abs() < 1e-9);
+    let w_hex = (tip_nodes_hex
+        .iter()
+        .map(|&ni| res_hex.displacements[ni].y)
+        .sum::<f64>()
+        / tip_nodes_hex.len() as f64)
+        .abs();
+    let err_hex = (w_hex - w_tip_exact).abs() / w_tip_exact;
+    println!(
+        "[Timoshenko Bi-Metal Steel304+Copper110 HEX8] w_tip={:.5} mm (exact {:.5} mm, err={:.3}%)",
+        w_hex * 1e3,
+        w_tip_exact * 1e3,
+        err_hex * 100.0
+    );
+    assert!(
+        err_hex < 0.015,
+        "HEX8 Timoshenko bi-metal error {:.3}% >= 1.5%",
+        err_hex * 100.0
+    );
+
+    // 1b. TET10 Timoshenko Steel_304 + Copper_C110 bi-metal strip
+    let mut mesh_tet10 = VolumeMesh::structured_tet10_box(Vec3::ZERO, Vec3::new(l, h, b), 12, 2, 1);
+    mesh_tet10.assign_material_box(
+        Vec3::new(-1e-6, h * 0.5, -1e-6),
+        Vec3::new(l + 1e-6, h + 1e-6, b + 1e-6),
+        &steel,
+        copper.clone(),
+    );
+    let mut th_tet = ThermalProblem::new(steel.clone());
+    th_tet.bcs.push(ThermalBC::FixedTemp {
+        nodes: (0..mesh_tet10.num_nodes()).collect(),
+        temp_c: 25.0 + dt,
+    });
+    let mut st_tet = StaticProblem::new(steel.clone());
+    for ni in mesh_tet10.select_nodes(|_, p| p.x.abs() < 1e-9) {
+        st_tet.constraints.push(NodeConstraint::roller_x(ni));
+    }
+    for ni in mesh_tet10.select_nodes(|_, p| p.x.abs() < 1e-9 && (p.y - h * 0.5).abs() < 1e-9) {
+        st_tet.constraints.push(NodeConstraint::roller_y(ni));
+    }
+    for ni in mesh_tet10.select_nodes(|_, p| p.x.abs() < 1e-9 && (p.y - h * 0.5).abs() < 1e-9 && p.z.abs() < 1e-9) {
+        st_tet.constraints.push(NodeConstraint::roller_z(ni));
+    }
+    let (_, res_tet) = solve_thermo_elastic(&mesh_tet10, &th_tet, st_tet, 25.0).unwrap();
+    let tip_nodes_tet = mesh_tet10.select_nodes(|_, p| (p.x - l).abs() < 1e-9 && (p.y - h * 0.5).abs() < 1e-9);
+    let w_tet = (tip_nodes_tet
+        .iter()
+        .map(|&ni| res_tet.displacements[ni].y)
+        .sum::<f64>()
+        / tip_nodes_tet.len() as f64)
+        .abs();
+    let err_tet = (w_tet - w_tip_exact).abs() / w_tip_exact;
+    println!(
+        "[Timoshenko Bi-Metal Steel304+Copper110 TET10] w_tip={:.5} mm (exact {:.5} mm, err={:.3}%)",
+        w_tet * 1e3,
+        w_tip_exact * 1e3,
+        err_tet * 100.0
+    );
+    assert!(
+        err_tet < 0.015,
+        "TET10 Timoshenko bi-metal error {:.3}% >= 1.5%",
+        err_tet * 100.0
+    );
+
+    // -------------------------------------------------------------------------
+    // Part 2: Series Bi-Material Tension Bar & Thermal Conduction + True Per-Material FoS
+    //   Left half [0, 100mm]: Al6061_T6 (E1=68.9 GPa, Sy=276 MPa, k1=167 W/mK)
+    //   Right half [100, 200mm]: Steel_4140 (E2=205 GPa, Sy=655 MPa, k2=42.6 W/mK)
+    //   Cross-section A = 20x20 mm = 4e-4 m^2, F = 40 kN => uniform sigma_xx = 100.000 MPa
+    // -------------------------------------------------------------------------
+    let al = lookup_material("Al6061_T6").unwrap();
+    let st4140 = lookup_material("Steel_4140").unwrap();
+    let l1 = 0.100_f64;
+    let l2 = 0.100_f64;
+    let w_bar = 0.020_f64;
+    let area = w_bar * w_bar;
+    let force_n = 40_000.0_f64;
+
+    let mut bar = VolumeMesh::structured_hex8_box(Vec3::ZERO, Vec3::new(l1 + l2, w_bar, w_bar), 8, 2, 2);
+    bar.assign_material_box(
+        Vec3::new(l1, -1e-6, -1e-6),
+        Vec3::new(l1 + l2 + 1e-6, w_bar + 1e-6, w_bar + 1e-6),
+        &al,
+        st4140.clone(),
+    );
+
+    // 2a. Exact 1D uniaxial series axial elongation + independent per-region yield FoS
+    //     (nu=0 eliminates 3D lateral Poisson-contraction mismatch across the 3x E1/E2 bonded interface)
+    let mut al_1d = al.clone();
+    al_1d.poissons_ratio = 0.0;
+    let mut st_1d = st4140.clone();
+    st_1d.poissons_ratio = 0.0;
+    let mut bar_exact =
+        VolumeMesh::structured_hex8_box(Vec3::ZERO, Vec3::new(l1 + l2, w_bar, w_bar), 8, 2, 2);
+    bar_exact.assign_material_box(
+        Vec3::new(l1, -1e-6, -1e-6),
+        Vec3::new(l1 + l2 + 1e-6, w_bar + 1e-6, w_bar + 1e-6),
+        &al_1d,
+        st_1d.clone(),
+    );
+    let mut prob_bar = StaticProblem::new(al_1d.clone());
+    for ni in bar_exact.select_nodes(|_, p| p.x.abs() < 1e-9) {
+        prob_bar.constraints.push(NodeConstraint::roller_x(ni));
+    }
+    for ni in bar_exact.select_nodes(|_, p| p.y.abs() < 1e-9) {
+        prob_bar.constraints.push(NodeConstraint::roller_y(ni));
+    }
+    for ni in bar_exact.select_nodes(|_, p| p.z.abs() < 1e-9) {
+        prob_bar.constraints.push(NodeConstraint::roller_z(ni));
+    }
+    let right_faces = bar_exact.select_faces(|f| (f.centroid.x - (l1 + l2)).abs() < 1e-6 && f.normal.x > 0.5);
+    prob_bar.loads.push(StructuralLoad::TotalFaceForce {
+        face_indices: right_faces,
+        total_force: Vec3::new(force_n, 0.0, 0.0),
+    });
+    let res_bar = solve_static(&bar_exact, &prob_bar).unwrap();
+    let right_nodes = bar_exact.select_nodes(|_, p| (p.x - (l1 + l2)).abs() < 1e-9);
+    let u_fea = right_nodes
+        .iter()
+        .map(|&ni| res_bar.displacements[ni].x)
+        .sum::<f64>()
+        / right_nodes.len() as f64;
+    let u_exact = force_n * (l1 / (al_1d.youngs_modulus * area) + l2 / (st_1d.youngs_modulus * area));
+    let err_u = (u_fea - u_exact).abs() / u_exact;
+    assert_eq!(res_bar.material_regions.len(), 2);
+    let reg_al = &res_bar.material_regions[0];
+    let reg_st = &res_bar.material_regions[1];
+    let fos_al_exact = al_1d.yield_strength / (force_n / area); // 2.76
+    let fos_st_exact = st_1d.yield_strength / (force_n / area); // 6.55
+    let err_fos_al = (reg_al.min_safety_factor - fos_al_exact).abs() / fos_al_exact;
+    let err_fos_st = (reg_st.min_safety_factor - fos_st_exact).abs() / fos_st_exact;
+    println!(
+        "[Series Bi-Material Bar] u={:.6} mm (exact {:.6} mm, err={:.5}%) | Al FoS={:.4}x (exact {:.4}x) | Steel FoS={:.4}x (exact {:.4}x)",
+        u_fea * 1e3,
+        u_exact * 1e3,
+        err_u * 100.0,
+        reg_al.min_safety_factor,
+        fos_al_exact,
+        reg_st.min_safety_factor,
+        fos_st_exact
+    );
+    assert!(err_u < 1e-6, "Series bar elongation error {:.6}%", err_u * 100.0);
+    assert!(err_fos_al < 1e-5, "Al region FoS error {:.6}%", err_fos_al * 100.0);
+    assert!(err_fos_st < 1e-5, "Steel region FoS error {:.6}%", err_fos_st * 100.0);
+    assert!((res_bar.min_safety_factor - fos_al_exact).abs() / fos_al_exact < 1e-5);
+
+    // 2b. Verify strong steel region under high stress (e.g. bending cantilever with Steel root + Al tip)
+    //     is audited against Steel's own yield strength (655 MPa), NEVER base Al's 276 MPa!
+    let mut cant = VolumeMesh::structured_hex8_box(Vec3::ZERO, Vec3::new(0.20, 0.02, 0.02), 10, 2, 2);
+    cant.assign_material_box(
+        Vec3::new(-1e-6, -1e-6, -1e-6),
+        Vec3::new(0.10, 0.021, 0.021),
+        &al,
+        st4140.clone(),
+    );
+    let mut prob_cant = StaticProblem::new(al.clone());
+    for ni in cant.select_nodes(|_, p| p.x.abs() < 1e-9) {
+        prob_cant.constraints.push(NodeConstraint::fixed_all(ni));
+    }
+    prob_cant.loads.push(StructuralLoad::TotalFaceForce {
+        face_indices: cant.select_faces(|f| (f.centroid.x - 0.20).abs() < 1e-6 && f.normal.x > 0.5),
+        total_force: Vec3::new(0.0, -2500.0, 0.0),
+    });
+    let res_cant = solve_static(&cant, &prob_cant).unwrap();
+    // Root bending stress ~ 375 MPa (in Steel_4140, Sy=655 MPa -> FoS ~ 1.75 > 1.0!)
+    // Mid-span Al stress ~ 187 MPa (in Al6061_T6, Sy=276 MPa -> FoS ~ 1.47 > 1.0!)
+    // Wrong single-material formula would compute 276 / 375 = 0.74 < 1.0!
+    assert!(
+        res_cant.max_von_mises > al.yield_strength,
+        "Expected peak root stress ({:.1} MPa) > Al yield ({:.1} MPa)",
+        res_cant.max_von_mises * 1e-6,
+        al.yield_strength * 1e-6
+    );
+    assert!(
+        res_cant.min_safety_factor > 1.15,
+        "Per-material FoS must evaluate Steel root against 655 MPa and Al tip against 276 MPa, got {:.3}x",
+        res_cant.min_safety_factor
+    );
+
+    // 2c. Series Bi-Material Thermal Conduction (T_left=100C, T_right=0C):
+    //     Exact Q = dT / (L1/(k1*A) + L2/(k2*A)), T_mid = 100 * R2 / (R1 + R2)
+    let mut th_bar = ThermalProblem::new(al.clone());
+    th_bar.bcs.push(ThermalBC::FixedTemp {
+        nodes: bar.select_nodes(|_, p| p.x.abs() < 1e-9),
+        temp_c: 100.0,
+    });
+    th_bar.bcs.push(ThermalBC::FixedTemp {
+        nodes: bar.select_nodes(|_, p| (p.x - (l1 + l2)).abs() < 1e-9),
+        temp_c: 0.0,
+    });
+    let res_th = solve_thermal_steady(&bar, &th_bar).unwrap();
+    let r1 = l1 / (al.thermal_conductivity * area);
+    let r2 = l2 / (st4140.thermal_conductivity * area);
+    let q_exact = 100.0 / (r1 + r2);
+    let t_mid_exact = 100.0 * r2 / (r1 + r2);
+    let mid_nodes = bar.select_nodes(|_, p| (p.x - l1).abs() < 1e-9);
+    let t_mid_fea = mid_nodes
+        .iter()
+        .map(|&ni| res_th.temperatures_c[ni])
+        .sum::<f64>()
+        / mid_nodes.len() as f64;
+    let err_q = (res_th.total_heat_conducted_w - q_exact).abs() / q_exact;
+    let err_tmid = (t_mid_fea - t_mid_exact).abs() / t_mid_exact;
+    println!(
+        "[Series Bi-Material Thermal] Q={:.4} W (exact {:.4} W, err={:.5}%) | T_mid={:.4} C (exact {:.4} C, err={:.5}%)",
+        res_th.total_heat_conducted_w,
+        q_exact,
+        err_q * 100.0,
+        t_mid_fea,
+        t_mid_exact,
+        err_tmid * 100.0
+    );
+    assert!(err_q < 1e-5, "Series thermal heat flow error {:.6}%", err_q * 100.0);
+    assert!(err_tmid < 1e-5, "Series thermal T_mid error {:.6}%", err_tmid * 100.0);
+
+    // -------------------------------------------------------------------------
+    // Part 3: End-to-End `.vgt` DSL (`material_region(box=[...], material=Copper_C110)`)
+    //         + VTU `MaterialId` + JSON `material_regions` + `wasm_api` + HTML5 + MCP
+    // -------------------------------------------------------------------------
+    let dsl_mm = r#"model "bimetal_copper_steel_strip" {
+  geometry: box(120mm, 4mm, 4mm)
+  mesh: hex8(size=2mm)
+  material: Steel_304
+  material_region(box=[0mm, 2mm, 0mm, 120mm, 4mm, 4mm], material=Copper_C110)
+  fix(face="left")
+  temp(face="all", value=125C)
+  solve: thermo_elastic(ref_temp=25C, safety_factor=2.0)
+}"#;
+    let exec = execute_spec(parse_dsl(dsl_mm).unwrap(), None).unwrap();
+    match &exec.outcome {
+        SimulationOutcome::ThermoElastic(_, st) => {
+            assert_eq!(st.material_regions.len(), 2);
+            let mut vtu_f = vtu_fields_from_static(st);
+            vtu_f.cell_scalars.push((
+                "MaterialId".into(),
+                (0..exec.mesh.num_elements())
+                    .map(|ei| exec.mesh.material_index_for_element(ei) as f64)
+                    .collect(),
+            ));
+            let vtu_xml = format_vtu(&exec.mesh, &vtu_f);
+            assert!(vtu_xml.contains("Name=\"MaterialId\""));
+        }
+        _ => panic!("Expected SimulationOutcome::ThermoElastic"),
+    }
+
+    let s_json = solve_dsl_json(dsl_mm);
+    assert!(s_json.contains("\"ok\":true") && s_json.contains("\"material_regions\""));
+    assert!(s_json.contains("Steel_304") && s_json.contains("Copper_C110"));
+
+    let e_json = eval_dsl_json(dsl_mm);
+    assert!(e_json.contains("\"ok\":true") && e_json.contains("\"material_regions\""));
+
+    let html = export_html_viewer(dsl_mm).unwrap();
+    assert!(html.contains("Thermo-Elastic Coupled"));
+    assert!(!html.contains("https://") && !html.contains("http://"));
+
+    let escaped = dsl_mm
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n");
+    let req = format!(
+        r#"{{"jsonrpc":"2.0","id":240,"method":"tools/call","params":{{"name":"voigt_eval","arguments":{{"dsl":"{escaped}"}}}}}}"#
+    );
+    let resp = handle_mcp_message(&req).unwrap().to_json_string();
+    assert!(!resp.contains("\"isError\":true"));
+    assert!(resp.contains("material_regions") && resp.contains("Copper_C110"));
+}

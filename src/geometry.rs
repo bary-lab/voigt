@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
@@ -46,7 +45,7 @@ impl TriMesh {
 
     /// Audit watertightness, manifoldness, surface area, and closed volume.
     pub fn audit(&self) -> SurfaceAudit {
-        let mut edge_counts: HashMap<(usize, usize), usize> = HashMap::new();
+        let mut edges: Vec<(usize, usize)> = Vec::with_capacity(self.triangles.len() * 3);
         let mut area = 0.0;
         let mut vol6 = 0.0;
 
@@ -58,19 +57,26 @@ impl TriMesh {
             vol6 += p0.cross(p1).dot(p2);
 
             for (u, v) in [(a, b), (b, c), (c, a)] {
-                let key = if u < v { (u, v) } else { (v, u) };
-                *edge_counts.entry(key).or_insert(0) += 1;
+                edges.push(if u < v { (u, v) } else { (v, u) });
             }
         }
+        crate::math::compact_sort_by(&mut edges, |a, b| a.cmp(b));
 
         let mut boundary_edges = 0usize;
         let mut non_manifold_edges = 0usize;
-        for &cnt in edge_counts.values() {
+        let mut i = 0usize;
+        while i < edges.len() {
+            let mut end = i + 1;
+            while end < edges.len() && edges[end] == edges[i] {
+                end += 1;
+            }
+            let cnt = end - i;
             if cnt == 1 {
                 boundary_edges += 1;
             } else if cnt > 2 {
                 non_manifold_edges += 1;
             }
+            i = end;
         }
 
         SurfaceAudit {
@@ -192,30 +198,39 @@ impl TriMesh {
     /// Weld duplicate vertices within spatial tolerance into an indexed TriMesh.
     pub fn from_unindexed_triangles(tris: &[[Vec3; 3]], tol: f64) -> Self {
         let inv_tol = 1.0 / tol.max(1e-12);
-        let mut vert_map: HashMap<(i64, i64, i64), usize> = HashMap::new();
-        let mut vertices = Vec::new();
-        let mut triangles = Vec::with_capacity(tris.len());
-
-        let mut get_vid = |p: Vec3| -> usize {
-            let key = (
-                (p.x * inv_tol).round() as i64,
-                (p.y * inv_tol).round() as i64,
-                (p.z * inv_tol).round() as i64,
-            );
-            if let Some(&id) = vert_map.get(&key) {
-                id
-            } else {
-                let id = vertices.len();
-                vertices.push(p);
-                vert_map.insert(key, id);
-                id
+        let n_corners = tris.len() * 3;
+        let mut entries: Vec<((i64, i64, i64), usize)> = Vec::with_capacity(n_corners);
+        for (ti, tri) in tris.iter().enumerate() {
+            for (ci, &p) in tri.iter().enumerate() {
+                let key = (
+                    (p.x * inv_tol).round() as i64,
+                    (p.y * inv_tol).round() as i64,
+                    (p.z * inv_tol).round() as i64,
+                );
+                entries.push((key, ti * 3 + ci));
             }
-        };
+        }
+        crate::math::compact_sort_by(&mut entries, |a, b| a.cmp(b));
 
-        for tri in tris {
-            let a = get_vid(tri[0]);
-            let b = get_vid(tri[1]);
-            let c = get_vid(tri[2]);
+        let mut vertices = Vec::new();
+        let mut corner_vid = vec![0usize; n_corners];
+        let mut i = 0usize;
+        while i < entries.len() {
+            let key = entries[i].0;
+            let first_c = entries[i].1;
+            let vid = vertices.len();
+            vertices.push(tris[first_c / 3][first_c % 3]);
+            while i < entries.len() && entries[i].0 == key {
+                corner_vid[entries[i].1] = vid;
+                i += 1;
+            }
+        }
+
+        let mut triangles = Vec::with_capacity(tris.len());
+        for ti in 0..tris.len() {
+            let a = corner_vid[ti * 3];
+            let b = corner_vid[ti * 3 + 1];
+            let c = corner_vid[ti * 3 + 2];
             if a != b && b != c && c != a {
                 triangles.push([a, b, c]);
             }
