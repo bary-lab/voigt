@@ -485,6 +485,25 @@ fn run_cli() -> Result<()> {
                         tp.total_time_ms
                     );
                 }
+                SimulationOutcome::ParamOptimize(po) => {
+                    let p_str: Vec<String> = po
+                        .best_params
+                        .iter()
+                        .map(|(n, v, u)| format!("{n}={v:.3}{u}"))
+                        .collect();
+                    println!(
+                        "  [Parametric Opt] feasible={} | mass {:.4}->{:.4} kg ({:+.1}%) | [{}] | FoS={:.2}x | disp={:.3} mm | evals={} ({:.0} ms)",
+                        po.feasible,
+                        po.initial_mass_kg,
+                        po.optimized_mass_kg,
+                        -po.mass_reduction_pct,
+                        p_str.join(", "),
+                        po.optimized_fos,
+                        po.optimized_max_disp_mm,
+                        po.total_evals,
+                        po.total_time_ms
+                    );
+                }
             }
 
             if let Some(ref p) = out_png {
@@ -562,6 +581,7 @@ fn run_cli() -> Result<()> {
                         et.static_result.as_ref().map(|st| st.max_von_mises)
                     }
                     SimulationOutcome::TopOpt(tp) => Some(tp.optimized_static.max_von_mises),
+                    SimulationOutcome::ParamOptimize(po) => Some(po.optimized_static.max_von_mises),
                     _ => None,
                 };
                 if let Some(vm) = peak_vm {
@@ -585,6 +605,9 @@ fn run_cli() -> Result<()> {
             if let Some(ref p) = out_stl {
                 let tri = match &exec.outcome {
                     SimulationOutcome::TopOpt(tp) => volume_mesh_to_trimesh(&tp.optimized_mesh, None),
+                    SimulationOutcome::ParamOptimize(po) => {
+                        volume_mesh_to_trimesh(&po.optimized_mesh, None)
+                    }
                     _ => volume_mesh_to_trimesh(&exec.mesh, None),
                 };
                 tri.write_binary_stl(Path::new(p))?;

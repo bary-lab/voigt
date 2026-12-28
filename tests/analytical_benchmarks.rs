@@ -5353,3 +5353,139 @@ fn golden_hertzian_contact_sphere_and_cylinder() {
     assert!(!resp.contains("\"isError\":true"));
     assert!(resp.contains("hertz_contact") && resp.contains("HERTZ_YIELD_RISK"));
 }
+
+/// Golden Benchmark #39 (v3.6.19): 3D FEA CNC Parametric Size Optimization
+/// (Feasibility-First Deb Criterion: 1D Cantilever Minimum-Mass Bending Strength Exact Optimum
+/// `h* = sqrt(6 F L * SF / (b Sy))`, 2D Dual-Variable Strength + Stiffness Joint Constraint,
+/// and Full `.vgt` DSL / WASM / HTML5 / MCP Roundtrip).
+#[test]
+fn golden_parametric_size_optimization_beam_height() {
+    use voigt::dsl::{SimulationOutcome, execute_spec, parse_dsl};
+    use voigt::mcp::handle_mcp_message;
+    use voigt::wasm_api::{eval_dsl_json, export_html_viewer, solve_dsl_json};
+
+    // 1. 1D Cantilever Minimum-Mass Bending Strength Constraint:
+    //    Al6061_T6 (Sy = 276 MPa), L = 200 mm, b = 20 mm, tip load F = 800 N, SF >= 2.0
+    //    Euler-Bernoulli exact optimal height:
+    //      sigma_max = 6 F L / (b h^2) = Sy / 2.0  =>  h* = sqrt(12 F L / (b Sy)) = 18.6501 mm
+    let al = lookup_material("Al6061_T6").unwrap();
+    let l = 0.200_f64;
+    let b = 0.020_f64;
+    let f = 800.0_f64;
+    let target_fos = 2.0_f64;
+    let h_star_mm = ((6.0 * f * l * target_fos) / (b * al.yield_strength)).sqrt() * 1e3;
+
+    let dsl_1d = r#"model "cnc_cantilever_height_opt" {
+  param h = 35mm
+  geometry: box(200mm, h, 20mm)
+  mesh: hex8(size=6mm)
+  material: Al6061_T6
+  fix(face="left")
+  load(face="right", force=[0, -800N, 0])
+  solve: optimize(vars=[h: 8..40], objective=min_mass, min_fos=2.0, max_evals=18)
+}"#;
+    let exec_1d = execute_spec(parse_dsl(dsl_1d).unwrap(), None).unwrap();
+    let po_1d = match &exec_1d.outcome {
+        SimulationOutcome::ParamOptimize(po) => po,
+        _ => panic!("Expected SimulationOutcome::ParamOptimize"),
+    };
+    let h_opt_mm = po_1d
+        .best_params
+        .iter()
+        .find(|(n, _, _)| n == "h")
+        .map(|(_, v, _)| *v)
+        .unwrap();
+    let err_h = (h_opt_mm - h_star_mm).abs() / h_star_mm;
+    println!(
+        "[ParamOpt 1D Cantilever] h_init=35.00mm -> h_opt={:.3}mm (h*={:.3}mm, err={:.2}%) | mass {:.4}->{:.4}kg (-{:.1}%) | FoS={:.3}x | evals={}",
+        h_opt_mm,
+        h_star_mm,
+        err_h * 100.0,
+        po_1d.initial_mass_kg,
+        po_1d.optimized_mass_kg,
+        po_1d.mass_reduction_pct,
+        po_1d.optimized_fos,
+        po_1d.total_evals
+    );
+    assert!(po_1d.feasible, "1D optimized beam must be strictly feasible");
+    assert!(
+        po_1d.optimized_fos >= 2.0,
+        "1D optimized FoS {:.3} < 2.0",
+        po_1d.optimized_fos
+    );
+    assert!(
+        po_1d.mass_reduction_pct > 35.0,
+        "Expected > 35% mass reduction, got {:.1}%",
+        po_1d.mass_reduction_pct
+    );
+    assert!(
+        err_h < 0.02,
+        "1D optimal height error {:.2}% >= 2.0% (h_opt={:.3}mm vs h*={:.3}mm)",
+        err_h * 100.0,
+        h_opt_mm,
+        h_star_mm
+    );
+
+    // 2. 2D Dual-Variable (h & b) Strength + Stiffness Joint Constraints (min_fos=2.0, max_disp=0.5mm)
+    let dsl_2d = r#"model "cnc_beam_2d_opt" {
+  param h = 36mm
+  param b = 26mm
+  geometry: box(200mm, h, b)
+  mesh: hex8(size=8mm)
+  material: Al6061_T6
+  fix(face="left")
+  load(face="right", force=[0, -600N, 0])
+  solve: optimize(vars=[h: 12..40, b: 8..30], objective=min_mass, min_fos=2.0, max_disp=0.5mm, max_evals=28)
+}"#;
+    let exec_2d = execute_spec(parse_dsl(dsl_2d).unwrap(), None).unwrap();
+    let po_2d = match &exec_2d.outcome {
+        SimulationOutcome::ParamOptimize(po) => po,
+        _ => panic!("Expected SimulationOutcome::ParamOptimize"),
+    };
+    println!(
+        "[ParamOpt 2D Strength+Disp] mass {:.4}->{:.4}kg (-{:.1}%) | FoS={:.2}x (>=2.0) | disp={:.3}mm (<=0.50) | best={:?} | evals={}",
+        po_2d.initial_mass_kg,
+        po_2d.optimized_mass_kg,
+        po_2d.mass_reduction_pct,
+        po_2d.optimized_fos,
+        po_2d.optimized_max_disp_mm,
+        po_2d.best_params,
+        po_2d.total_evals
+    );
+    assert!(po_2d.feasible, "2D optimized design must be strictly feasible");
+    assert!(po_2d.optimized_fos >= 2.0, "2D FoS {:.3} < 2.0", po_2d.optimized_fos);
+    assert!(
+        po_2d.optimized_max_disp_mm <= 0.50,
+        "2D disp {:.4} mm > 0.50 mm",
+        po_2d.optimized_max_disp_mm
+    );
+    assert!(
+        po_2d.mass_reduction_pct > 30.0,
+        "Expected > 30% mass reduction on 2D problem, got {:.1}%",
+        po_2d.mass_reduction_pct
+    );
+
+    // 3. Full-stack WASM API + Zero-CDN HTML5 + MCP `voigt_eval` roundtrip
+    let s_json = solve_dsl_json(dsl_1d);
+    assert!(s_json.contains("\"ok\":true") && s_json.contains("\"param_optimize\""));
+    assert!(s_json.contains("\"mass_reduction_pct\"") && s_json.contains("\"best_params\""));
+
+    let e_json = eval_dsl_json(dsl_1d);
+    assert!(e_json.contains("\"ok\":true") && e_json.contains("\"param_optimize\""));
+    assert!(e_json.contains("\"verdict\":\"PASS\""));
+
+    let html = export_html_viewer(dsl_1d).unwrap();
+    assert!(html.contains("Parametric Size Optimized") && html.contains("Parametric Optimization"));
+    assert!(!html.contains("https://") && !html.contains("http://"));
+
+    let escaped = dsl_1d
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n");
+    let req = format!(
+        r#"{{"jsonrpc":"2.0","id":190,"method":"tools/call","params":{{"name":"voigt_eval","arguments":{{"dsl":"{escaped}"}}}}}}"#
+    );
+    let resp = handle_mcp_message(&req).unwrap().to_json_string();
+    assert!(!resp.contains("\"isError\":true"));
+    assert!(resp.contains("param_optimize") && resp.contains("best_params"));
+}

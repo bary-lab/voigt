@@ -115,64 +115,50 @@ fn mcp_tools_list() -> JsonValue {
         tool_schema(
             "voigt_inspect",
             "Inspect an STL/OBJ/STEP AP242 (.stp/.step)/bary geometry file or built-in parametric part (bbox, watertightness, semantic faces & named holes, material catalog).",
-            &[("target", "string", "File path (.stl/.obj/.stp/.step/.json) or built-in part name (cnc_servo_bracket, l_bracket, finned_heatsink, drone_arm)")],
-            &["target"],
+            "target|string|File path (.stl/.obj/.stp/.step/.json) or built-in part name (cnc_servo_bracket, l_bracket, finned_heatsink, drone_arm)",
+            "target",
         ),
         tool_schema(
             "voigt_mesh",
             "Generate a conformal 3D volumetric finite element mesh (hex8, tet4, or tet10) with strict Jacobian quality verification.",
-            &[
-                ("target", "string", "STL/OBJ path or built-in part name"),
-                ("element", "string", "Element type: hex8 (C3D8I), tet4, or tet10"),
-                ("size_mm", "number", "Target cell edge size in millimeters"),
-            ],
-            &["target"],
+            "target|string|STL/OBJ path or built-in part name\nelement|string|Element type: hex8 (C3D8I), tet4, or tet10\nsize_mm|number|Target cell edge size in millimeters",
+            "target",
         ),
         tool_schema(
             "voigt_solve",
-            "Run 3D linear/orthotropic static (Tsai-Wu, fatigue S-N/Goodman, Hertzian contact, LEFM fracture, bearing/bolt-preload, compression contact, ZZ AMR), Total Lagrangian / Neo-Hookean hyperelastic, J2 elasto-plastic, Norton creep, harmonic FRF, response spectrum, random vibration PSD, acoustic cavity, 6-DOF port stiffness, Darcy seepage, electro-thermal Joule heating, thermal, thermo-elastic, modal, or SIMP topopt from a compact Voigt DSL script; export VTU/HTML5/JSON/STL.",
-            &[
-                ("dsl", "string", "Compact Voigt .vgt simulation DSL script"),
-                ("out_vtu", "string", "Optional path to export ParaView .vtu file"),
-                ("out_html", "string", "Optional path to export interactive zero-CDN single-file HTML5 3D viewer"),
-                ("out_stl", "string", "Optional path to export optimized/deformed .stl file"),
-            ],
-            &["dsl"],
+            "Run 3D linear/orthotropic static (Tsai-Wu, fatigue S-N/Goodman, Hertzian contact, LEFM fracture, bearing/bolt-preload, compression contact, ZZ AMR), parametric size optimization, Total Lagrangian / Neo-Hookean hyperelastic, J2 elasto-plastic, Norton creep, harmonic FRF, response spectrum, random vibration PSD, acoustic cavity, 6-DOF port stiffness, Darcy seepage, electro-thermal Joule heating, thermal, thermo-elastic, modal, or SIMP topopt from a compact Voigt DSL script; export VTU/HTML5/JSON/STL.",
+            "dsl|string|Compact Voigt .vgt simulation DSL script\nout_vtu|string|Optional path to export ParaView .vtu file\nout_html|string|Optional path to export interactive zero-CDN single-file HTML5 3D viewer\nout_stl|string|Optional path to export optimized/deformed .stl file",
+            "dsl",
         ),
         tool_schema(
             "voigt_render",
             "Solve a Voigt DSL model and render a cinema-grade 2400x1440 (2.5K QHD, 2x2 SSAA + SSAO) PNG engineering contour report (Turbo/Viridis/Inferno colorbar, callout arrows, deformed ghost overlay).",
-            &[
-                ("dsl", "string", "Compact Voigt .vgt simulation DSL script"),
-                ("out_png", "string", "Output PNG file path"),
-                ("colormap", "string", "Optional colormap: turbo, viridis, inferno, jet"),
-            ],
-            &["dsl", "out_png"],
+            "dsl|string|Compact Voigt .vgt simulation DSL script\nout_png|string|Output PNG file path\ncolormap|string|Optional colormap: turbo, viridis, inferno, jet",
+            "dsl,out_png",
         ),
         tool_schema(
             "voigt_eval",
             "Run deterministic AI structural engineering audit: computes max Von Mises, Tsai-Wu failure index, equivalent plastic strain, ZZ discretization error eta%, min Safety Factor, 3D hotspot coordinates, Kt, and quantitative redesign recommendations.",
-            &[("dsl", "string", "Compact Voigt .vgt simulation DSL script")],
-            &["dsl"],
+            "dsl|string|Compact Voigt .vgt simulation DSL script",
+            "dsl",
         ),
     ];
     let mut m = BTreeMap::new();
-    m.insert("tools".into(), JsonValue::Array(tools));
+    j_val(&mut m, "tools", JsonValue::Array(tools));
     JsonValue::Object(m)
 }
 
-fn tool_schema(
-    name: &str,
-    desc: &str,
-    props: &[(&str, &str, &str)],
-    required: &[&str],
-) -> JsonValue {
+#[inline(never)]
+fn tool_schema(name: &str, desc: &str, props_spec: &str, required_csv: &str) -> JsonValue {
     let mut prop_map = BTreeMap::new();
-    for &(pname, ptype, pdesc) in props {
-        let mut p = BTreeMap::new();
-        j_str(&mut p, "type", ptype);
-        j_str(&mut p, "description", pdesc);
-        j_val(&mut prop_map, pname, JsonValue::Object(p));
+    for line in props_spec.lines() {
+        let mut it = line.splitn(3, '|');
+        if let (Some(pname), Some(ptype), Some(pdesc)) = (it.next(), it.next(), it.next()) {
+            let mut p = BTreeMap::new();
+            j_str(&mut p, "type", ptype);
+            j_str(&mut p, "description", pdesc);
+            j_val(&mut prop_map, pname, JsonValue::Object(p));
+        }
     }
     let mut schema = BTreeMap::new();
     j_str(&mut schema, "type", "object");
@@ -181,9 +167,10 @@ fn tool_schema(
         &mut schema,
         "required",
         JsonValue::Array(
-            required
-                .iter()
-                .map(|&r| JsonValue::String(r.into()))
+            required_csv
+                .split(',')
+                .filter(|r| !r.is_empty())
+                .map(|r| JsonValue::String(r.into()))
                 .collect(),
         ),
     );
@@ -413,6 +400,9 @@ fn tool_solve(args: &JsonValue) -> Result<JsonValue> {
     if let Some(stl_path) = args.get("out_stl").and_then(|v| v.as_str()) {
         let tri = match &exec.outcome {
             SimulationOutcome::TopOpt(tp) => volume_mesh_to_trimesh(&tp.optimized_mesh, None),
+            SimulationOutcome::ParamOptimize(po) => {
+                volume_mesh_to_trimesh(&po.optimized_mesh, None)
+            }
             _ => volume_mesh_to_trimesh(&exec.mesh, None),
         };
         tri.write_binary_stl(Path::new(stl_path))?;

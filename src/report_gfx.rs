@@ -2099,5 +2099,15 @@ pub fn render_executed_png(
         SimulationOutcome::TopOpt(tp) => {
             render_topopt_comparison_png(path, &name, &exec.mesh, &exec.material, tp, view)
         }
+        SimulationOutcome::ParamOptimize(po) => render_static_report_png(
+            path,
+            &format!("{name} (OPT -{:.1}% MASS)", po.mass_reduction_pct),
+            &po.optimized_mesh,
+            &exec.material,
+            &po.optimized_static,
+            view,
+            cm,
+            None,
+        ),
     }
 }

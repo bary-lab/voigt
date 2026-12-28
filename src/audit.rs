@@ -1,11 +1,14 @@
 use std::collections::BTreeMap;
 
-use crate::dsl::{AdaptiveStep, DslStatement, ExecutedSimulation, SimulationOutcome, SolveSpec};
+use crate::dsl::{
+    AdaptiveStep, DslStatement, ExecutedSimulation, ParamOptResult, SimulationOutcome, SolveSpec,
+};
 use crate::dynamics::TransientDynamicResult;
 use crate::export::{
     acoustic_summary_json, creep_summary_json, darcy_summary_json, electro_thermal_summary_json,
     fracture_result_to_json, hertz_result_to_json, hyperelastic_summary_json,
-    laminate_audit_to_json, port_stiffness_summary_json, response_spectrum_summary_json,
+    laminate_audit_to_json, param_optimize_summary_json, port_stiffness_summary_json,
+    response_spectrum_summary_json,
 };
 use crate::geometry::NamedHole;
 use crate::harmonic::{FatigueResult, FractureResult, HarmonicResult, HertzResult, evaluate_fatigue};
@@ -156,6 +159,7 @@ pub struct EngineeringAudit {
     pub acoustic: Option<Box<AcousticResult>>,
     pub port_stiffness: Option<Box<PortStiffnessResult>>,
     pub darcy_seepage: Option<Box<DarcyResult>>,
+    pub param_optimize: Option<Box<ParamOptResult>>,
     pub modal_mass_ratios_xyz: Option<[f64; 3]>,
     pub response_spectrum: Option<Box<ResponseSpectrumResult>>,
     pub hotspots: Vec<HotspotInfo>,
@@ -205,6 +209,7 @@ impl EngineeringAudit {
             acoustic: None,
             port_stiffness: None,
             darcy_seepage: None,
+            param_optimize: None,
             modal_mass_ratios_xyz: None,
             response_spectrum: None,
             hotspots: Vec::new(),
@@ -389,6 +394,9 @@ impl EngineeringAudit {
         if let Some(ref dr) = self.darcy_seepage {
             j_val(&mut m, "darcy_seepage", darcy_summary_json(dr));
         }
+        if let Some(ref po) = self.param_optimize {
+            j_val(&mut m, "param_optimize", param_optimize_summary_json(po));
+        }
         if let Some(mr) = self.modal_mass_ratios_xyz {
             j_val(&mut m, "cumulative_modal_mass_ratios_xyz", JsonValue::Array(mr.iter().map(|&v| JsonValue::Number(r4(v))).collect()));
         }
@@ -566,6 +574,33 @@ pub fn audit_executed_simulation(exec: &ExecutedSimulation) -> EngineeringAudit 
             &top.optimized_static,
             2.0,
         ),
+        SimulationOutcome::ParamOptimize(po) => {
+            let mut a = audit_static(
+                &exec.spec.name,
+                &po.optimized_mesh,
+                &exec.material,
+                &po.optimized_static,
+                po.min_fos_target,
+            );
+            a.analysis = "parametric_size_optimization".into();
+            a.first_natural_freq_hz = po.optimized_first_freq_hz;
+            if !po.feasible {
+                a.verdict = AuditVerdict::Fail;
+                a.score_0_100 = a.score_0_100.min(35);
+                prepend_rec(
+                    &mut a.recommendations,
+                    "PARAM_OPT_INFEASIBLE",
+                    "CRITICAL",
+                    format!(
+                        "No feasible design found within parameter bounds after {} evals (best FoS={:.2}x, disp={:.3} mm)",
+                        po.total_evals, po.optimized_fos, po.optimized_max_disp_mm
+                    ),
+                    "Widen upper parameter bounds, upgrade alloy, or relax displacement/frequency limits.".into(),
+                );
+            }
+            a.param_optimize = Some(po.clone());
+            a
+        }
     };
     audit.adaptive_history = exec.adaptive_history.clone();
     audit.stress_linearization = exec.scl_results.clone();
@@ -2005,6 +2040,7 @@ fn outcome_mass_kg(exec: &ExecutedSimulation) -> f64 {
         SimulationOutcome::RandomVibration(rv) => rv.total_mass_kg,
         SimulationOutcome::ResponseSpectrum(rs) => rs.modal_result.total_mass_kg,
         SimulationOutcome::TopOpt(tp) => tp.optimized_static.total_mass_kg,
+        SimulationOutcome::ParamOptimize(po) => po.optimized_mass_kg,
         SimulationOutcome::Thermal(_) => {
             crate::element::audit_mesh_quality(&exec.mesh).total_volume * exec.material.density
         }

@@ -146,6 +146,74 @@ pub enum SolveSpec {
         volume_fraction: f64,
         max_iters: usize,
     },
+    ParamOptimize(ParamOptConfig),
+}
+
+/// Named scalar parameter declared via `param <name> = <value>[<unit>]` in `.vgt` DSL.
+#[derive(Debug, Clone)]
+pub struct DslParam {
+    pub name: String,
+    pub raw_value: f64,
+    pub unit_suffix: String,
+}
+
+/// Bounded design variable for CNC parametric size optimization (`vars=[h: 6..40, ...]`).
+#[derive(Debug, Clone)]
+pub struct ParamOptVar {
+    pub name: String,
+    pub min_val: f64,
+    pub max_val: f64,
+    pub unit_suffix: String,
+}
+
+/// Configuration for feasibility-first CNC parametric size optimization (`solve: optimize(...)`).
+#[derive(Debug, Clone)]
+pub struct ParamOptConfig {
+    pub vars: Vec<ParamOptVar>,
+    pub objective: String,
+    pub min_fos: f64,
+    pub max_disp_mm: Option<f64>,
+    pub min_freq_hz: Option<f64>,
+    pub max_evals: usize,
+}
+
+/// Single 3D FEA evaluation record in the parametric size optimization trajectory.
+#[derive(Debug, Clone)]
+pub struct ParamOptStep {
+    pub eval_index: usize,
+    pub params: Vec<(String, f64)>,
+    pub mass_kg: f64,
+    pub min_fos: f64,
+    pub max_vm_mpa: f64,
+    pub max_disp_mm: f64,
+    pub first_freq_hz: Option<f64>,
+    pub feasible: bool,
+    pub violation: f64,
+}
+
+/// Complete 3D FEA parametric size optimization report with verified final mesh & static result.
+#[derive(Debug, Clone)]
+pub struct ParamOptResult {
+    pub objective: String,
+    pub feasible: bool,
+    pub initial_params: Vec<(String, f64, String)>,
+    pub best_params: Vec<(String, f64, String)>,
+    pub initial_mass_kg: f64,
+    pub optimized_mass_kg: f64,
+    pub mass_reduction_pct: f64,
+    pub min_fos_target: f64,
+    pub max_disp_limit_mm: Option<f64>,
+    pub min_freq_limit_hz: Option<f64>,
+    pub initial_fos: f64,
+    pub optimized_fos: f64,
+    pub optimized_max_vm_mpa: f64,
+    pub optimized_max_disp_mm: f64,
+    pub optimized_first_freq_hz: Option<f64>,
+    pub total_evals: usize,
+    pub total_time_ms: f64,
+    pub history: Vec<ParamOptStep>,
+    pub optimized_mesh: VolumeMesh,
+    pub optimized_static: StaticResult,
 }
 
 /// Configuration for ZZ-driven closed-loop Adaptive Mesh Refinement (AMR).
@@ -305,6 +373,8 @@ pub struct SimulationSpec {
     pub loadcases: Vec<DslLoadcase>,
     pub scl_lines: Vec<SclSpec>,
     pub submodel: Option<SubmodelSpec>,
+    pub params: Vec<DslParam>,
+    pub source_dsl: Option<String>,
     pub solve: SolveSpec,
 }
 
@@ -329,6 +399,7 @@ pub enum SimulationOutcome {
     RandomVibration(Box<RandomVibResult>),
     ResponseSpectrum(Box<ResponseSpectrumResult>),
     TopOpt(Box<TopOptResult>),
+    ParamOptimize(Box<ParamOptResult>),
 }
 
 pub struct ExecutedSimulation {
@@ -367,6 +438,7 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
     let mut loadcases: Vec<DslLoadcase> = Vec::new();
     let mut scl_lines: Vec<SclSpec> = Vec::new();
     let mut submodel: Option<SubmodelSpec> = None;
+    let mut params: Vec<DslParam> = Vec::new();
     let mut active_loadcase: Option<(String, Vec<DslStatement>)> = None;
     let mut solve = SolveSpec::Static { target_fos: 2.0 };
 
@@ -397,11 +469,33 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
         expanded_lines.push((line_no, stripped.to_string()));
     }
 
-    for (line_no, line_owned) in expanded_lines {
-        let line = line_owned.as_str();
-        if line.is_empty() || line == "{" {
+    for (line_no, raw_line_owned) in expanded_lines {
+        let raw_line = raw_line_owned.as_str();
+        if raw_line.is_empty() || raw_line == "{" {
             continue;
         }
+        // Parse `param <name> = <val>[<unit>]` declarations before substitution
+        if let Some(rest) = raw_line.strip_prefix("param") {
+            if rest.starts_with(char::is_whitespace) {
+                let p = parse_param_decl(rest.trim(), line_no + 1)?;
+                if let Some(existing) = params.iter_mut().find(|x| x.name == p.name) {
+                    *existing = p;
+                } else {
+                    params.push(p);
+                }
+                continue;
+            }
+        }
+        // Keep `optimize(...)` lines un-substituted so variable names stay intact
+        let is_opt_line = raw_line.starts_with("optimize(")
+            || raw_line.starts_with("param_optimize(")
+            || (raw_line.starts_with("solve:") && raw_line.contains("optimize("));
+        let substituted = if params.is_empty() || is_opt_line {
+            raw_line_owned
+        } else {
+            substitute_params(raw_line, &params)
+        };
+        let line = substituted.as_str();
         if line == "}" {
             if let Some((lc_name, lc_stmts)) = active_loadcase.take() {
                 loadcases.push(DslLoadcase {
@@ -512,7 +606,7 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
                     target.push(DslStatement::Gravity(v));
                 }
                 "solve" => {
-                    solve = parse_solve_expr(val, line_no + 1)?;
+                    solve = parse_solve_expr(val, &params, line_no + 1)?;
                     explicit_solve = true;
                 }
                 _ => {
@@ -794,6 +888,10 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
                 }
                 "darcy" | "seepage" | "porous" => {
                     solve = parse_darcy_spec(&args, line_no + 1)?;
+                    explicit_solve = true;
+                }
+                "optimize" | "param_optimize" | "size_optimize" => {
+                    solve = SolveSpec::ParamOptimize(parse_optimize_spec(&args, &params, line_no + 1)?);
                     explicit_solve = true;
                 }
                 "fluid_pressure" | "pore_pressure" => {
@@ -1104,6 +1202,12 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
         }
     }
 
+    let source_dsl = if matches!(solve, SolveSpec::ParamOptimize(_)) {
+        Some(input.to_string())
+    } else {
+        None
+    };
+
     Ok(SimulationSpec {
         name,
         geometry,
@@ -1123,6 +1227,8 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
         loadcases,
         scl_lines,
         submodel,
+        params,
+        source_dsl,
         solve,
     })
 }
@@ -1220,6 +1326,17 @@ impl LoadedGeometry {
 /// Execute a parsed DSL `SimulationSpec` end-to-end: build/load geometry -> mesh (with optional
 /// ZZ-driven closed-loop adaptive refinement) -> resolve semantic anchors -> solve!
 pub fn execute_spec(spec: SimulationSpec, base_dir: Option<&Path>) -> Result<ExecutedSimulation> {
+    if let SolveSpec::ParamOptimize(ref opt_cfg) = spec.solve {
+        return execute_param_optimize(spec.clone(), opt_cfg.clone(), base_dir);
+    }
+    execute_spec_single(spec, base_dir)
+}
+
+#[inline(never)]
+fn execute_spec_single(
+    spec: SimulationSpec,
+    base_dir: Option<&Path>,
+) -> Result<ExecutedSimulation> {
     let laminate_props = if let Some(ref lam_spec) = spec.laminate {
         Some(homogenize_laminate(lam_spec)?)
     } else {
@@ -2198,8 +2315,583 @@ fn run_solve_on_mesh(
                 &cfg,
             )?))
         }
+        SolveSpec::ParamOptimize(_) => {
+            return Err(VoigtError::InvalidInput(
+                "ParamOptimize must be executed through execute_spec".into(),
+            ));
+        }
     };
     Ok(outcome)
+}
+
+#[inline(never)]
+fn split_num_and_unit_str(raw: &str) -> Option<(f64, String)> {
+    let s = raw.trim();
+    let bytes = s.as_bytes();
+    let mut num_end = 0usize;
+    while num_end < bytes.len() {
+        let b = bytes[num_end];
+        let is_exp = (b == b'e' || b == b'E')
+            && num_end > 0
+            && num_end + 1 < bytes.len()
+            && (bytes[num_end + 1].is_ascii_digit()
+                || bytes[num_end + 1] == b'+'
+                || bytes[num_end + 1] == b'-');
+        let is_exp_sign = (b == b'+' || b == b'-')
+            && num_end > 0
+            && (bytes[num_end - 1] == b'e' || bytes[num_end - 1] == b'E');
+        let is_lead_sign = (b == b'+' || b == b'-') && num_end == 0;
+        if b.is_ascii_digit() || b == b'.' || is_exp || is_exp_sign || is_lead_sign {
+            num_end += 1;
+        } else {
+            break;
+        }
+    }
+    if num_end == 0 {
+        return None;
+    }
+    let val: f64 = s[..num_end].parse().ok()?;
+    let unit = s[num_end..].trim().to_string();
+    Some((val, unit))
+}
+
+#[inline(never)]
+fn parse_param_decl(rest: &str, line_no: usize) -> Result<DslParam> {
+    let (lhs, rhs) = rest
+        .split_once('=')
+        .ok_or_else(|| parse_err_line(line_no, "expected `param <name> = <value>`"))?;
+    let name = lhs.trim();
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        || name.as_bytes()[0].is_ascii_digit()
+    {
+        return Err(parse_err_line(line_no, "invalid parameter identifier"));
+    }
+    let rhs_clean = rhs.trim().trim_end_matches(';').trim();
+    let (raw_value, unit_suffix) = split_num_and_unit_str(rhs_clean)
+        .ok_or_else(|| parse_err_line(line_no, "invalid numeric parameter value"))?;
+    Ok(DslParam {
+        name: name.to_string(),
+        raw_value,
+        unit_suffix,
+    })
+}
+
+#[inline(never)]
+fn substitute_params(line: &str, params: &[DslParam]) -> String {
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len() + 32);
+    let mut i = 0usize;
+    let mut in_quote = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' {
+            in_quote = !in_quote;
+            out.push('"');
+            i += 1;
+            continue;
+        }
+        if !in_quote && (b.is_ascii_alphabetic() || b == b'_') {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let ident = &line[start..i];
+            // Never replace named-arg keys (ident followed by `=` or `:`)
+            let mut look = i;
+            while look < bytes.len() && bytes[look].is_ascii_whitespace() {
+                look += 1;
+            }
+            let is_key = look < bytes.len() && (bytes[look] == b'=' || bytes[look] == b':');
+            if !is_key {
+                if let Some(p) = params.iter().find(|p| p.name == ident) {
+                    let _ = std::fmt::Write::write_fmt(
+                        &mut out,
+                        format_args!("{:.8}{}", p.raw_value, p.unit_suffix),
+                    );
+                    continue;
+                }
+            }
+            out.push_str(ident);
+        } else {
+            // Safe UTF-8 step
+            let ch = line[i..].chars().next().unwrap_or(' ');
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+#[inline(never)]
+fn rewrite_dsl_for_eval(
+    source_dsl: &str,
+    var_vals: &[(String, f64, String)],
+    min_fos: f64,
+    modal_check: bool,
+) -> String {
+    let mut out = String::with_capacity(source_dsl.len() + 64);
+    for raw_line in source_dsl.lines() {
+        let stripped = strip_comment(raw_line).trim();
+        if let Some(rest) = stripped.strip_prefix("param") {
+            if rest.starts_with(char::is_whitespace) {
+                if let Some((lhs, _)) = rest.trim().split_once('=') {
+                    let pname = lhs.trim();
+                    if let Some((_, val, unit)) = var_vals.iter().find(|(n, _, _)| n == pname) {
+                        let _ = std::fmt::Write::write_fmt(
+                            &mut out,
+                            format_args!("  param {pname} = {val:.8}{unit}\n"),
+                        );
+                        continue;
+                    }
+                }
+            }
+        }
+        if stripped.starts_with("optimize(")
+            || stripped.starts_with("param_optimize(")
+            || stripped.starts_with("size_optimize(")
+            || (stripped.starts_with("solve:") && stripped.contains("optimize("))
+        {
+            if modal_check {
+                out.push_str("  solve: modal(modes=1)\n");
+            } else {
+                let _ = std::fmt::Write::write_fmt(
+                    &mut out,
+                    format_args!("  solve: static(safety_factor={min_fos:.4})\n"),
+                );
+            }
+            continue;
+        }
+        out.push_str(raw_line);
+        out.push('\n');
+    }
+    out
+}
+
+/// Feasibility-first (Deb criterion) CNC parametric size optimization engine (`solve: optimize(...)`).
+#[inline(never)]
+fn execute_param_optimize(
+    spec: SimulationSpec,
+    cfg: ParamOptConfig,
+    base_dir: Option<&Path>,
+) -> Result<ExecutedSimulation> {
+    let t_start = crate::parallel::Timer::now();
+    let source_dsl = spec.source_dsl.clone().ok_or_else(|| {
+        VoigtError::InvalidInput("Parametric optimization requires original DSL source".into())
+    })?;
+    let dim = cfg.vars.len();
+    if dim == 0 || dim > 4 {
+        return Err(VoigtError::InvalidInput(
+            "optimize(...) supports 1 to 4 design variables".into(),
+        ));
+    }
+
+    let initial_x: Vec<f64> = cfg
+        .vars
+        .iter()
+        .map(|v| {
+            spec.params
+                .iter()
+                .find(|p| p.name == v.name)
+                .map(|p| p.raw_value.clamp(v.min_val, v.max_val))
+                .unwrap_or_else(|| 0.5 * (v.min_val + v.max_val))
+        })
+        .collect();
+
+    struct EvalRec {
+        x: Vec<f64>,
+        mass_kg: f64,
+        fos: f64,
+        max_vm_mpa: f64,
+        max_disp_mm: f64,
+        first_freq_hz: Option<f64>,
+        feasible: bool,
+        violation: f64,
+        mesh: VolumeMesh,
+        static_res: StaticResult,
+        material: Material,
+        holes: Vec<NamedHole>,
+    }
+
+    let deb_better = |a: &EvalRec, b: &EvalRec| -> bool {
+        match (a.feasible, b.feasible) {
+            (true, false) => true,
+            (false, true) => false,
+            (true, true) => a.mass_kg < b.mass_kg - 1e-12,
+            (false, false) => a.violation < b.violation - 1e-12,
+        }
+    };
+
+    struct OptCtx<'a> {
+        source_dsl: &'a str,
+        cfg: &'a ParamOptConfig,
+        base_dir: Option<&'a Path>,
+        history: Vec<ParamOptStep>,
+        eval_count: usize,
+    }
+
+    impl<'a> OptCtx<'a> {
+        #[inline(never)]
+        fn eval(&mut self, x: &[f64]) -> Result<EvalRec> {
+            self.eval_count += 1;
+            let var_vals: Vec<(String, f64, String)> = self
+                .cfg
+                .vars
+                .iter()
+                .zip(x.iter())
+                .map(|(v, &val)| {
+                    (
+                        v.name.clone(),
+                        val.clamp(v.min_val, v.max_val),
+                        v.unit_suffix.clone(),
+                    )
+                })
+                .collect();
+            let dsl_static =
+                rewrite_dsl_for_eval(self.source_dsl, &var_vals, self.cfg.min_fos, false);
+            let cand_spec = parse_dsl(&dsl_static)?;
+            let exec = execute_spec_single(cand_spec, self.base_dir)?;
+            let st = match exec.outcome {
+                SimulationOutcome::Static(r) => r,
+                _ => {
+                    return Err(VoigtError::InvalidInput(
+                        "optimize(...) requires a static structural model".into(),
+                    ));
+                }
+            };
+            let f1_opt = if self.cfg.min_freq_hz.is_some() {
+                let dsl_mod =
+                    rewrite_dsl_for_eval(self.source_dsl, &var_vals, self.cfg.min_fos, true);
+                let m_exec = execute_spec_single(parse_dsl(&dsl_mod)?, self.base_dir)?;
+                match m_exec.outcome {
+                    SimulationOutcome::Modal(md) => md.modes.first().map(|m| m.frequency_hz),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+
+            let fos = st.min_safety_factor;
+            let max_disp_mm = st.max_displacement * 1e3;
+            let max_vm_mpa = st.max_von_mises * 1e-6;
+            let mass_kg = st.total_mass_kg;
+
+            let mut viol = 0.0_f64;
+            if self.cfg.min_fos > 0.0 && fos < self.cfg.min_fos {
+                viol += (self.cfg.min_fos - fos) / self.cfg.min_fos;
+            }
+            if let Some(d_lim) = self.cfg.max_disp_mm {
+                if d_lim > 0.0 && max_disp_mm > d_lim {
+                    viol += (max_disp_mm - d_lim) / d_lim;
+                }
+            }
+            if let Some(f_lim) = self.cfg.min_freq_hz {
+                let f1 = f1_opt.unwrap_or(0.0);
+                if f_lim > 0.0 && f1 < f_lim {
+                    viol += (f_lim - f1) / f_lim;
+                }
+            }
+            let feasible = viol <= 0.0;
+            let clamped_x: Vec<f64> = var_vals.iter().map(|(_, v, _)| *v).collect();
+            self.history.push(ParamOptStep {
+                eval_index: self.eval_count,
+                params: var_vals.iter().map(|(n, v, _)| (n.clone(), *v)).collect(),
+                mass_kg,
+                min_fos: fos,
+                max_vm_mpa,
+                max_disp_mm,
+                first_freq_hz: f1_opt,
+                feasible,
+                violation: viol,
+            });
+            Ok(EvalRec {
+                x: clamped_x,
+                mass_kg,
+                fos,
+                max_vm_mpa,
+                max_disp_mm,
+                first_freq_hz: f1_opt,
+                feasible,
+                violation: viol,
+                mesh: exec.mesh,
+                static_res: st,
+                material: exec.material,
+                holes: exec.holes,
+            })
+        }
+    }
+
+    let max_evals = cfg.max_evals.clamp(4, 120);
+    let mut ctx = OptCtx {
+        source_dsl: &source_dsl,
+        cfg: &cfg,
+        base_dir,
+        history: Vec::new(),
+        eval_count: 0,
+    };
+
+    let init_rec = ctx.eval(&initial_x)?;
+    let initial_mass_kg = init_rec.mass_kg;
+    let initial_fos = init_rec.fos;
+    let initial_params: Vec<(String, f64, String)> = cfg
+        .vars
+        .iter()
+        .zip(init_rec.x.iter())
+        .map(|(v, &val)| (v.name.clone(), val, v.unit_suffix.clone()))
+        .collect();
+    let mut best = init_rec;
+
+    if dim == 1 {
+        // 1D Exact Monotone-Aware Bisection / Golden-Section Hybrid
+        let lo = cfg.vars[0].min_val;
+        let hi = cfg.vars[0].max_val;
+        let r_lo = ctx.eval(&[lo])?;
+        let lo_feas = r_lo.feasible;
+        if deb_better(&r_lo, &best) {
+            best = r_lo;
+        }
+        let mut r_hi_feas = best.feasible;
+        let mut hi_val = hi;
+        if (initial_x[0] - hi).abs() > 1e-6 * (hi - lo).max(1e-9) && ctx.eval_count < max_evals {
+            let r_hi = ctx.eval(&[hi])?;
+            r_hi_feas = r_hi.feasible;
+            if deb_better(&r_hi, &best) {
+                best = r_hi;
+            }
+        } else {
+            hi_val = initial_x[0];
+        }
+
+        if lo_feas != r_hi_feas {
+            // Exact bisection on the feasibility boundary!
+            let (mut a_infeas, mut b_feas) = if r_hi_feas {
+                (lo, hi_val)
+            } else {
+                (hi_val, lo)
+            };
+            while ctx.eval_count < max_evals && (b_feas - a_infeas).abs() > 5e-4 * (hi - lo).max(1e-9) {
+                let mid = 0.5 * (a_infeas + b_feas);
+                let r_mid = ctx.eval(&[mid])?;
+                let mid_feas = r_mid.feasible;
+                if deb_better(&r_mid, &best) {
+                    best = r_mid;
+                }
+                if mid_feas {
+                    b_feas = mid;
+                } else {
+                    a_infeas = mid;
+                }
+            }
+        } else {
+            // Both feasible (or both infeasible): golden-section search
+            let inv_phi = 0.5 * (5.0_f64.sqrt() - 1.0);
+            let mut a = lo;
+            let mut b = hi;
+            let mut c = b - inv_phi * (b - a);
+            let mut d = a + inv_phi * (b - a);
+            let mut fc = ctx.eval(&[c])?;
+            let mut fd = if ctx.eval_count < max_evals {
+                ctx.eval(&[d])?
+            } else {
+                ctx.eval(&[c])?
+            };
+            while ctx.eval_count < max_evals && (b - a) > 1e-3 * (hi - lo).max(1e-9) {
+                if deb_better(&fc, &fd) {
+                    b = d;
+                    d = c;
+                    if deb_better(&fd, &best) {
+                        best = fd;
+                    }
+                    fd = fc;
+                    c = b - inv_phi * (b - a);
+                    fc = ctx.eval(&[c])?;
+                } else {
+                    a = c;
+                    c = d;
+                    if deb_better(&fc, &best) {
+                        best = fc;
+                    }
+                    fc = fd;
+                    d = a + inv_phi * (b - a);
+                    fd = ctx.eval(&[d])?;
+                }
+            }
+            if deb_better(&fc, &best) {
+                best = fc;
+            }
+            if deb_better(&fd, &best) {
+                best = fd;
+            }
+        }
+    } else {
+        // Multi-dimensional (2..=4 vars) Feasibility-First Hooke-Jeeves Pattern Search
+        // with active-constraint ridge-slide probes!
+        let mut cur_x = initial_x.clone();
+        if !best.feasible && ctx.eval_count < max_evals {
+            let hi_x: Vec<f64> = cfg.vars.iter().map(|v| v.max_val).collect();
+            let r_hi = ctx.eval(&hi_x)?;
+            if deb_better(&r_hi, &best) {
+                cur_x = r_hi.x.clone();
+                best = r_hi;
+            }
+        }
+        let mut steps: Vec<f64> = cfg.vars.iter().map(|v| 0.25 * (v.max_val - v.min_val)).collect();
+
+        while ctx.eval_count < max_evals {
+            let max_rel = steps
+                .iter()
+                .zip(cfg.vars.iter())
+                .map(|(&s, v)| s / (v.max_val - v.min_val).max(1e-12))
+                .fold(0.0_f64, f64::max);
+            if max_rel < 5e-3 {
+                break;
+            }
+            let prev_x = cur_x.clone();
+            let mut improved = false;
+
+            // Coordinate exploratory moves (probe mass-reducing downward step first)
+            for i in 0..dim {
+                if ctx.eval_count >= max_evals {
+                    break;
+                }
+                let lo = cfg.vars[i].min_val;
+                let hi = cfg.vars[i].max_val;
+                let mut accepted = false;
+                let x_down = (cur_x[i] - steps[i]).clamp(lo, hi);
+                if (x_down - cur_x[i]).abs() > 1e-9 {
+                    let mut cand = cur_x.clone();
+                    cand[i] = x_down;
+                    let r = ctx.eval(&cand)?;
+                    if deb_better(&r, &best) {
+                        cur_x = r.x.clone();
+                        best = r;
+                        improved = true;
+                        accepted = true;
+                    }
+                }
+                if !accepted && ctx.eval_count < max_evals {
+                    let x_up = (cur_x[i] + steps[i]).clamp(lo, hi);
+                    if (x_up - cur_x[i]).abs() > 1e-9 {
+                        let mut cand = cur_x.clone();
+                        cand[i] = x_up;
+                        let r = ctx.eval(&cand)?;
+                        if deb_better(&r, &best) {
+                            cur_x = r.x.clone();
+                            best = r;
+                            improved = true;
+                        }
+                    }
+                }
+            }
+
+            // Active-constraint ridge-slide diagonal probe when axis moves stall at a feasible boundary
+            if !improved && dim >= 2 && ctx.eval_count + 1 < max_evals {
+                'ridge: for i in 0..dim {
+                    for j in (i + 1)..dim {
+                        for &(si, sj) in &[(1.0, -1.5), (-1.5, 1.0)] {
+                            if ctx.eval_count >= max_evals {
+                                break 'ridge;
+                            }
+                            let mut cand = cur_x.clone();
+                            cand[i] = (cand[i] + si * steps[i])
+                                .clamp(cfg.vars[i].min_val, cfg.vars[i].max_val);
+                            cand[j] = (cand[j] + sj * steps[j])
+                                .clamp(cfg.vars[j].min_val, cfg.vars[j].max_val);
+                            if (cand[i] - cur_x[i]).abs() < 1e-9
+                                && (cand[j] - cur_x[j]).abs() < 1e-9
+                            {
+                                continue;
+                            }
+                            let r = ctx.eval(&cand)?;
+                            if deb_better(&r, &best) {
+                                cur_x = r.x.clone();
+                                best = r;
+                                improved = true;
+                                break 'ridge;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if improved && ctx.eval_count < max_evals {
+                // Hooke-Jeeves pattern extrapolation along improving direction
+                let mut pat = Vec::with_capacity(dim);
+                for i in 0..dim {
+                    pat.push(
+                        (2.0 * cur_x[i] - prev_x[i])
+                            .clamp(cfg.vars[i].min_val, cfg.vars[i].max_val),
+                    );
+                }
+                let diff: f64 = pat.iter().zip(cur_x.iter()).map(|(a, b)| (a - b).abs()).sum();
+                if diff > 1e-9 {
+                    let r = ctx.eval(&pat)?;
+                    if deb_better(&r, &best) {
+                        cur_x = r.x.clone();
+                        best = r;
+                    }
+                }
+            } else {
+                for s in &mut steps {
+                    *s *= 0.5;
+                }
+            }
+        }
+    }
+
+    let best_params: Vec<(String, f64, String)> = cfg
+        .vars
+        .iter()
+        .zip(best.x.iter())
+        .map(|(v, &val)| (v.name.clone(), val, v.unit_suffix.clone()))
+        .collect();
+    let mass_red = if initial_mass_kg > 1e-12 {
+        (initial_mass_kg - best.mass_kg) / initial_mass_kg * 100.0
+    } else {
+        0.0
+    };
+    let total_evals = ctx.eval_count;
+    let history = ctx.history;
+    let opt_mesh = best.mesh.clone();
+    let opt_res = ParamOptResult {
+        objective: cfg.objective,
+        feasible: best.feasible,
+        initial_params,
+        best_params,
+        initial_mass_kg,
+        optimized_mass_kg: best.mass_kg,
+        mass_reduction_pct: mass_red,
+        min_fos_target: cfg.min_fos,
+        max_disp_limit_mm: cfg.max_disp_mm,
+        min_freq_limit_hz: cfg.min_freq_hz,
+        initial_fos,
+        optimized_fos: best.fos,
+        optimized_max_vm_mpa: best.max_vm_mpa,
+        optimized_max_disp_mm: best.max_disp_mm,
+        optimized_first_freq_hz: best.first_freq_hz,
+        total_evals,
+        total_time_ms: t_start.elapsed_ms(),
+        history,
+        optimized_mesh: best.mesh,
+        optimized_static: best.static_res,
+    };
+
+    Ok(ExecutedSimulation {
+        spec,
+        material: best.material,
+        mesh: opt_mesh,
+        holes: best.holes,
+        outcome: SimulationOutcome::ParamOptimize(Box::new(opt_res)),
+        adaptive_history: Vec::new(),
+        scl_results: Vec::new(),
+        submodel_result: None,
+        laminate: None,
+        laminate_audit: None,
+        fracture_audit: None,
+        hertz_contact: None,
+    })
 }
 
 /// Resolve a semantic face/hole anchor (e.g. "left", "top_hole", "fins", "motor_bore") into surface face indices.
@@ -2552,7 +3244,7 @@ fn parse_fatigue_args(val: &str, line_no: usize) -> Result<FatigueSpec> {
     })
 }
 
-fn parse_solve_expr(val: &str, line_no: usize) -> Result<SolveSpec> {
+fn parse_solve_expr(val: &str, params: &[DslParam], line_no: usize) -> Result<SolveSpec> {
     if let Some((fname, args)) = split_call(val) {
         let map = if args.trim().is_empty() {
             std::collections::BTreeMap::new()
@@ -2733,6 +3425,9 @@ fn parse_solve_expr(val: &str, line_no: usize) -> Result<SolveSpec> {
                 Ok(SolveSpec::PortStiffness { port_anchor })
             }
             "darcy" | "seepage" | "porous" => parse_darcy_spec(&map, line_no),
+            "optimize" | "param_optimize" | "size_optimize" => {
+                Ok(SolveSpec::ParamOptimize(parse_optimize_spec(&map, params, line_no)?))
+            }
             "topopt" | "simp" => {
                 let vf = opt_arg_f64(&map, &["volume", "volume_fraction"], line_no)?
                     .unwrap_or(0.55);
@@ -2906,6 +3601,121 @@ fn parse_darcy_spec(
         viscosity_pa_s: visc,
         medium,
         critical_gradient: ic,
+    })
+}
+
+#[inline(never)]
+fn parse_optimize_spec(
+    map: &std::collections::BTreeMap<String, String>,
+    params: &[DslParam],
+    line_no: usize,
+) -> Result<ParamOptConfig> {
+    let vars_raw = map
+        .get("vars")
+        .or_else(|| map.get("params"))
+        .or_else(|| map.get("variables"))
+        .ok_or_else(|| {
+            parse_err_line(
+                line_no,
+                "optimize(...) requires vars=[name: min..max, ...]",
+            )
+        })?;
+    let inner = vars_raw
+        .trim()
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(vars_raw.trim());
+    let mut vars = Vec::new();
+    for item in split_top_level_commas(inner) {
+        let item = item.trim();
+        if item.is_empty() {
+            continue;
+        }
+        let (vname_raw, range_raw) = item
+            .split_once(':')
+            .or_else(|| item.split_once('='))
+            .ok_or_else(|| {
+                parse_err_line(line_no, "expected `name: min..max` inside optimize vars=[...]")
+            })?;
+        let vname = vname_raw.trim().to_string();
+        let (lo_s, hi_s) = range_raw
+            .trim()
+            .split_once("..")
+            .ok_or_else(|| parse_err_line(line_no, "expected `min..max` range in optimize vars"))?;
+        let param_unit = params
+            .iter()
+            .find(|p| p.name == vname)
+            .map(|p| p.unit_suffix.clone())
+            .unwrap_or_default();
+        let unit_scale = |u: &str| -> f64 {
+            match u {
+                "mm" => 1e-3,
+                "cm" => 1e-2,
+                "um" => 1e-6,
+                _ => 1.0,
+            }
+        };
+        let parse_bound = |bs: &str| -> Result<f64> {
+            let (raw_v, bu) = split_num_and_unit_str(bs)
+                .ok_or_else(|| parse_err_line(line_no, "invalid bound number in optimize vars"))?;
+            if bu.is_empty() || bu == param_unit {
+                Ok(raw_v)
+            } else {
+                let si = parse_value_with_unit(bs, line_no)?;
+                Ok(si / unit_scale(&param_unit))
+            }
+        };
+        let lo = parse_bound(lo_s)?;
+        let hi = parse_bound(hi_s)?;
+        if !lo.is_finite() || !hi.is_finite() || hi <= lo {
+            return Err(parse_err_line(
+                line_no,
+                "optimize variable upper bound must be strictly greater than lower bound",
+            ));
+        }
+        vars.push(ParamOptVar {
+            name: vname,
+            min_val: lo,
+            max_val: hi,
+            unit_suffix: param_unit,
+        });
+    }
+    if vars.is_empty() || vars.len() > 4 {
+        return Err(parse_err_line(
+            line_no,
+            "optimize(...) requires 1 to 4 variables in vars=[...]",
+        ));
+    }
+
+    let objective = map
+        .get("objective")
+        .or_else(|| map.get("obj"))
+        .map(|s| unquote(s).unwrap_or_else(|| s.clone()).to_ascii_lowercase())
+        .unwrap_or_else(|| "min_mass".into());
+    let min_fos = opt_arg_f64(map, &["min_fos", "fos", "safety_factor"], line_no)?
+        .unwrap_or(2.0)
+        .max(0.1);
+    let max_disp_mm = if let Some(ds) = map.get("max_disp").or_else(|| map.get("max_disp_mm")) {
+        let trimmed = ds.trim();
+        let has_unit = trimmed
+            .bytes()
+            .any(|b| b.is_ascii_alphabetic() && b != b'e' && b != b'E');
+        let v = parse_value_with_unit(trimmed, line_no)?;
+        Some(if has_unit { v * 1e3 } else { v })
+    } else {
+        None
+    };
+    let min_freq_hz = opt_arg_f64(map, &["min_freq", "min_freq_hz", "freq"], line_no)?;
+    let max_evals = opt_arg_f64(map, &["max_evals", "evals", "budget"], line_no)?
+        .unwrap_or(24.0) as usize;
+
+    Ok(ParamOptConfig {
+        vars,
+        objective,
+        min_fos,
+        max_disp_mm,
+        min_freq_hz,
+        max_evals: max_evals.clamp(4, 120),
     })
 }
 
@@ -3224,6 +4034,7 @@ pub fn inspect_dsl(dsl_text: &str, _base_dir: Option<&Path>) -> Result<DslDiagno
         SolveSpec::RandomVibration { .. } => "random_vibration",
         SolveSpec::ResponseSpectrum { .. } => "response_spectrum",
         SolveSpec::TopOpt { .. } => "topopt",
+        SolveSpec::ParamOptimize(_) => "param_optimize",
     }
     .to_string();
 

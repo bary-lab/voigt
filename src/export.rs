@@ -3,7 +3,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 
-use crate::dsl::{AdaptiveStep, ExecutedSimulation, SimulationOutcome};
+use crate::dsl::{AdaptiveStep, ExecutedSimulation, ParamOptResult, SimulationOutcome};
 use crate::dynamics::TransientDynamicResult;
 use crate::element::audit_mesh_quality;
 use crate::error::Result;
@@ -1996,6 +1996,26 @@ pub fn format_html_for_executed(exec: &ExecutedSimulation) -> String {
                 None,
             )
         }
+        SimulationOutcome::ParamOptimize(po) => {
+            let r = &po.optimized_static;
+            let vm: Vec<f64> = r.nodal_von_mises.iter().map(|&v| v * 1e-6).collect();
+            let opt_svg = build_param_opt_svg(po);
+            render_static_html(
+                &po.optimized_mesh,
+                title,
+                format!("Parametric Size Optimized ({} evals)", po.total_evals),
+                mat_id,
+                "Von Mises",
+                "MPa",
+                &vm,
+                r.max_von_mises * 1e-6,
+                r,
+                None,
+                None,
+                Some(("Mass Saved".into(), format!("-{:.1}%", po.mass_reduction_pct))),
+                Some(opt_svg),
+            )
+        }
     }
 }
 
@@ -2180,6 +2200,35 @@ fn build_creep_svg(cr: &CreepResult) -> String {
             ec_max * 100.0,
             cr.initial_max_von_mises_pa * 1e-6,
             cr.final_max_von_mises_pa * 1e-6
+        ),
+    )
+}
+
+#[inline(never)]
+fn build_param_opt_svg(po: &ParamOptResult) -> String {
+    if po.history.len() < 2 {
+        return String::new();
+    }
+    let m_max = po
+        .history
+        .iter()
+        .map(|s| s.mass_kg)
+        .fold(po.initial_mass_kg, f64::max)
+        .max(1e-9);
+    let n = (po.history.len() - 1).max(1) as f64;
+    let mut pts = String::new();
+    for (i, s) in po.history.iter().enumerate() {
+        let x = 8.0 + (i as f64 / n) * 244.0;
+        let y = 78.0 - (s.mass_kg / m_max).clamp(0.0, 1.0) * 60.0;
+        let _ = write!(pts, "{x:.1},{y:.1} ");
+    }
+    wrap_svg_card(
+        &format!("Parametric Optimization ({} evals)", po.total_evals),
+        88,
+        &format!(
+            "<polyline fill='none' stroke='#10b981' stroke-width='2' points='{pts}'/>\
+            <text x='8' y='13' fill='#94a3b8' font-size='9'>Mass {:.3}-&gt;{:.3}kg (-{:.1}%) FoS {:.2}x</text>",
+            po.initial_mass_kg, po.optimized_mass_kg, po.mass_reduction_pct, po.optimized_fos
         ),
     )
 }
@@ -2513,6 +2562,80 @@ pub fn topopt_result_to_json(
     JsonValue::Object(m)
 }
 
+/// Compact structured JSON summary for CNC Parametric Size Optimization (`solve: optimize(...)`).
+pub fn param_optimize_summary_json(po: &ParamOptResult) -> JsonValue {
+    let mut m = BTreeMap::new();
+    j_str(&mut m, "objective", &po.objective);
+    j_bool(&mut m, "feasible", po.feasible);
+    j_r6(&mut m, "initial_mass_kg", po.initial_mass_kg);
+    j_r6(&mut m, "optimized_mass_kg", po.optimized_mass_kg);
+    j_r4(&mut m, "mass_reduction_pct", po.mass_reduction_pct);
+    j_r4(&mut m, "min_fos_target", po.min_fos_target);
+    if let Some(d) = po.max_disp_limit_mm {
+        j_r4(&mut m, "max_disp_limit_mm", d);
+    }
+    if let Some(f) = po.min_freq_limit_hz {
+        j_r4(&mut m, "min_freq_limit_hz", f);
+    }
+    j_r4(&mut m, "initial_fos", po.initial_fos);
+    j_r4(&mut m, "optimized_fos", po.optimized_fos);
+    j_r4(&mut m, "optimized_max_vm_mpa", po.optimized_max_vm_mpa);
+    j_r4(&mut m, "optimized_max_disp_mm", po.optimized_max_disp_mm);
+    if let Some(f1) = po.optimized_first_freq_hz {
+        j_r4(&mut m, "optimized_first_freq_hz", f1);
+    }
+    j_num(&mut m, "total_evals", po.total_evals as f64);
+    j_r4(&mut m, "total_time_ms", po.total_time_ms);
+    let mut bp = BTreeMap::new();
+    for (n, v, _) in &po.best_params {
+        j_r6(&mut bp, n, *v);
+    }
+    j_val(&mut m, "best_params", JsonValue::Object(bp));
+    let mut ip = BTreeMap::new();
+    for (n, v, _) in &po.initial_params {
+        j_r6(&mut ip, n, *v);
+    }
+    j_val(&mut m, "initial_params", JsonValue::Object(ip));
+    let hist: Vec<JsonValue> = po
+        .history
+        .iter()
+        .map(|s| {
+            let mut sm = BTreeMap::new();
+            j_num(&mut sm, "eval", s.eval_index as f64);
+            let mut pm = BTreeMap::new();
+            for (n, v) in &s.params {
+                j_r6(&mut pm, n, *v);
+            }
+            j_val(&mut sm, "params", JsonValue::Object(pm));
+            j_r6(&mut sm, "mass_kg", s.mass_kg);
+            j_r4(&mut sm, "fos", s.min_fos);
+            j_r4(&mut sm, "max_vm_mpa", s.max_vm_mpa);
+            j_r4(&mut sm, "max_disp_mm", s.max_disp_mm);
+            j_bool(&mut sm, "feasible", s.feasible);
+            JsonValue::Object(sm)
+        })
+        .collect();
+    j_val(&mut m, "history", JsonValue::Array(hist));
+    JsonValue::Object(m)
+}
+
+/// Full JSON report for CNC Parametric Size Optimization.
+pub fn param_optimize_result_to_json(
+    model_name: &str,
+    mat: &Material,
+    po: &ParamOptResult,
+) -> JsonValue {
+    let mut m = BTreeMap::new();
+    j_str(&mut m, "schema", "voigt.report.v1");
+    j_str(&mut m, "analysis", "parametric_size_optimization");
+    j_str(&mut m, "model", model_name);
+    j_str(&mut m, "material", &mat.id);
+    j_num(&mut m, "nodes", po.optimized_mesh.num_nodes() as f64);
+    j_num(&mut m, "elements", po.optimized_mesh.num_elements() as f64);
+    j_val(&mut m, "param_optimize", param_optimize_summary_json(po));
+    JsonValue::Object(m)
+}
+
 /// Unified VTU exporter for any `ExecutedSimulation` (shared by CLI and MCP).
 #[inline(never)]
 pub fn write_vtu_for_executed(path: &Path, exec: &ExecutedSimulation) -> Result<()> {
@@ -2562,6 +2685,11 @@ pub fn write_vtu_for_executed(path: &Path, exec: &ExecutedSimulation) -> Result<
             path,
             &tp.optimized_mesh,
             &vtu_fields_from_static(&tp.optimized_static),
+        ),
+        SimulationOutcome::ParamOptimize(po) => write_vtu(
+            path,
+            &po.optimized_mesh,
+            &vtu_fields_from_static(&po.optimized_static),
         ),
     }
 }
@@ -2621,6 +2749,9 @@ pub fn executed_simulation_to_json(exec: &ExecutedSimulation) -> JsonValue {
         SimulationOutcome::TopOpt(tp) => {
             topopt_result_to_json(&exec.spec.name, &exec.material, tp)
         }
+        SimulationOutcome::ParamOptimize(po) => {
+            param_optimize_result_to_json(&exec.spec.name, &exec.material, po)
+        }
     };
     attach_adaptive_history_json(&mut report, &exec.adaptive_history);
     attach_scl_json(&mut report, &exec.scl_results);
@@ -2640,6 +2771,7 @@ pub fn executed_simulation_to_json(exec: &ExecutedSimulation) -> JsonValue {
                 et.static_result.as_ref().map(|st| st.max_von_mises)
             }
             SimulationOutcome::TopOpt(tp) => Some(tp.optimized_static.max_von_mises),
+            SimulationOutcome::ParamOptimize(po) => Some(po.optimized_static.max_von_mises),
             _ => None,
         };
         if let Some(vm) = peak_vm {

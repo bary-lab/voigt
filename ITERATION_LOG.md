@@ -531,3 +531,19 @@
     - 负曲率内孔销轴接触（钢销 $R_1=10.0\,\text{mm}$ 配铝孔 $R_2=10.1\,\text{mm}$）：$R^*=1010.00\,\text{mm}$、$b=2.9802\,\text{mm}$、$p_0=85.45\,\text{MPa}$，误差全部 **`0.00000%`**；
     - 同步验证 3D 实体支反力自动驱动 `.vgt` DSL `hertz(...)`（自动提取 `reaction:left = 6000.0 N`）+ `HERTZ_YIELD_RISK` + `wasm_api` + 零 CDN HTML5 + MCP `voigt_eval` 全链路贯通。
   - 全量验收：`#![forbid(unsafe_code)]`、`PRODUCTION_UNWRAP_EXPECT_COUNT=0`、唯一依赖 `flate2`、`cargo clippy --all-targets -- -D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings` 零警告、`wasm32-unknown-unknown` 零警告、`cargo test` **77/77 全绿**（**38 项黄金解析基准**）、`release-lite` **1,108 KB**（`1,134,832 bytes` / `1.08 MiB`，较 `v3.6.17` 净降 `-32.5 KB`，大幅低于 `1,115 KB` 目标并预留 `71 KB` 余量）、`release` **1.65 MiB**（`1,725,856 bytes`，较 `v3.6.17` 净降 `-112.8 KB`）。
+
+
+## v3.6.19 — 面向 CNC 可制造零件的 3D FEA 参数化尺寸自动优化引擎（`param` + `solve: optimize(...)`，第 39 项黄金解析基准）
+- **`.vgt` DSL 参数化变量系统与可行性优先尺寸寻优引擎（`src/dsl.rs`）**：
+  - 新增 `DslParam`（`param <name> = <val>[<unit>]`）及词法边界感知参数替换，支持在几何尺寸、网格与载荷中直接引用参数并自动保持单位一致性。
+  - 新增 `ParamOptVar`、`ParamOptConfig`、`ParamOptStep`、`ParamOptResult` 与 `execute_param_optimize`（无递归 `execute_spec_single` 内核）：
+    - 支持 1–4 个有界可调参数（`vars=[h: 8..40, b: 8..30]`），采用严格**可行性优先（Feasibility-First Deb 准则）**处理强度（`min_fos`）、刚度（`max_disp`）与模态基频（`min_freq`）多物理场约束；
+    - 1D 问题采用单调感知二分 / 黄金分割混合算法（10 余次 3D FEA 评估即可收敛至 `< 1%` 且 100% 严格可行）；2–4D 问题采用 Hooke-Jeeves 坐标模式搜索叠加活跃约束脊线滑移对角探针与自适应步长折半，输出初始/最优质量、减重百分比、最优参数字典、最终 3D FEA 复核结果与完整评估历史轨迹 `history`。
+- **全栈贯通与 `__DATA_CONST` 体积治理（`src/export.rs`, `src/audit.rs`, `src/report_gfx.rs`, `src/main.rs`, `src/mcp.rs`）**：
+  - 将 `param_optimize` 报告与收敛曲线 SVG 完整接入 JSON、VTU、QHD PNG、零 CDN HTML5 查看器、CLI、MCP 与 `wasm_api`，并将 `src/mcp.rs` 工具 Schema 转为无指针字符串表以保持 `__DATA_CONST` 严控在 4 页内（收回 16 KB）。
+- **第 39 项黄金解析基准与全红线验收**：
+  - 新增 `golden_parametric_size_optimization_beam_height`：
+    - **1D 悬臂梁最小质量弯曲强度约束**（`Al6061_T6`, `L=200mm`, `b=20mm`, `F=800N`, `SF>=2.0`，解析最优高度 $h^*=18.650\,\text{mm}$）：从笨重初值 `h=35.00mm` 仅经 **14 次 3D FEA 评估**精确收敛至 `h_opt=18.766mm`（误差 **`0.62%`** `< 2.0%`），减重 **`-46.4%`**（`0.3780 -> 0.2027 kg`），复核 **`FoS = 2.003x >= 2.0`** 严格可行；
+    - **2D 双变量（`h` & `b`）强度+刚度联合约束**（`min_fos=2.0, max_disp=0.50mm`）：自动加高 `h: 36 -> 40 mm`、缩窄 `b: 26 -> 9.5 mm`，减重 **`-59.4%`**（`0.5054 -> 0.2052 kg`），复核 `FoS=5.49x >= 2.0` 且 `disp=0.471mm <= 0.50mm`；
+    - 同步验证 `.vgt` DSL + `wasm_api` + 零 CDN HTML5（含优化收敛 SVG）+ MCP `voigt_eval` 全链路贯通。
+  - 全量验收：`#![forbid(unsafe_code)]`、`PRODUCTION_UNWRAP_EXPECT_COUNT=0`、唯一依赖 `flate2`、`cargo clippy --all-targets -- -D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings` 零警告、`wasm32-unknown-unknown` 零警告、`cargo test` **78/78 全绿**（**39 项黄金解析基准**）、`release-lite` **1,141 KB**（`1,168,032 bytes` / `1.11 MiB`，严格 `<= 1.15 MiB`）、`release` **1.69 MiB**（`1,775,424 bytes`）。
