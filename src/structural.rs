@@ -2,8 +2,8 @@ use crate::parallel::Timer;
 
 use crate::amg::AmgPreconditioner;
 use crate::element::{
-    compute_zz_error_estimator, element_stress_recovery, element_structural_stiffness,
-    element_thermal_load,
+    compute_zz_error_estimator, element_centrifugal_load, element_stress_recovery,
+    element_structural_stiffness, element_thermal_load,
 };
 use crate::error::{Result, VoigtError};
 use crate::material::Material;
@@ -92,6 +92,13 @@ pub enum StructuralLoad {
     },
     /// Uniform gravitational / inertial acceleration [m/s^2], e.g. (0, -9.81, 0).
     Gravity(Vec3),
+    /// Centrifugal / rotational body force: `f_c(x) = rho * omega^2 * r_perp` [N/m^3]
+    /// where `r_perp` is the perpendicular vector from the rotation axis through `origin`.
+    Centrifugal {
+        omega_rad_s: f64,
+        axis: Vec3,
+        origin: Vec3,
+    },
     /// Nodal temperature field [degC] relative to stress-free reference temperature [degC].
     ThermalField {
         nodal_temp_c: Vec<f64>,
@@ -127,11 +134,44 @@ impl CompressionSupport {
     }
 }
 
+/// Named fixed boundary group used to audit per-anchor 6-DOF reaction forces and moments.
+#[derive(Debug, Clone)]
+pub struct ReactionGroup {
+    pub name: String,
+    pub nodes: Vec<usize>,
+}
+
+/// Exact 6-DOF reaction wrench `[Fx, Fy, Fz, Mx, My, Mz]` summed over a fixed boundary anchor
+/// (forces in N, moments in N*m about the global origin `[0, 0, 0]`).
+#[derive(Debug, Clone)]
+pub struct AnchorReaction {
+    pub anchor: String,
+    pub node_count: usize,
+    pub force_n: Vec3,
+    pub moment_nm: Vec3,
+    pub centroid_m: Vec3,
+}
+
+impl AnchorReaction {
+    pub fn wrench_6dof(&self) -> [f64; 6] {
+        [
+            self.force_n.x,
+            self.force_n.y,
+            self.force_n.z,
+            self.moment_nm.x,
+            self.moment_nm.y,
+            self.moment_nm.z,
+        ]
+    }
+}
+
 /// Complete specification for a 3D linear static structural simulation.
 #[derive(Debug, Clone)]
 pub struct StaticProblem {
     pub material: Material,
     pub constraints: Vec<NodeConstraint>,
+    /// Optional named boundary groups (e.g. from DSL `fix(face="...")`) for per-anchor 6-DOF reaction audit.
+    pub reaction_groups: Vec<ReactionGroup>,
     /// Optional nonlinear compression-only unilateral supports (active-set penalty contact).
     pub compression_supports: Vec<CompressionSupport>,
     pub loads: Vec<StructuralLoad>,
@@ -151,6 +191,7 @@ impl StaticProblem {
         Self {
             material,
             constraints: Vec::new(),
+            reaction_groups: Vec::new(),
             compression_supports: Vec::new(),
             loads: Vec::new(),
             incompatible_modes: true,
@@ -166,6 +207,14 @@ impl StaticProblem {
         for &n in nodes {
             self.constraints.push(NodeConstraint::fixed_all(n));
         }
+    }
+
+    pub fn fix_named_nodes(&mut self, name: impl Into<String>, nodes: &[usize]) {
+        self.fix_nodes(nodes);
+        self.reaction_groups.push(ReactionGroup {
+            name: name.into(),
+            nodes: nodes.to_vec(),
+        });
     }
 }
 
@@ -208,6 +257,12 @@ pub struct StaticResult {
     pub total_mass_kg: f64,
     pub applied_force_sum: Vec3,
     pub reaction_force_sum: Vec3,
+    /// Total applied external moment about the global origin [N*m].
+    pub applied_moment_sum: Vec3,
+    /// Total reaction moment about the global origin [N*m].
+    pub reaction_moment_sum: Vec3,
+    /// Per-boundary-anchor 6-DOF reaction forces and moments `[Fx, Fy, Fz, Mx, My, Mz]`.
+    pub anchor_reactions: Vec<AnchorReaction>,
     pub assembly_time_ms: f64,
     pub solve_time_ms: f64,
     pub iterations: usize,
@@ -590,6 +645,29 @@ pub fn assemble_structural_rhs(
                         rhs[3 * ni] += m_i * g.x;
                         rhs[3 * ni + 1] += m_i * g.y;
                         rhs[3 * ni + 2] += m_i * g.z;
+                    }
+                }
+            }
+            StructuralLoad::Centrifugal {
+                omega_rad_s,
+                axis,
+                origin,
+            } => {
+                for (ei, elem) in mesh.elements.iter().enumerate() {
+                    let density_scale = scale_per_elem.map(|s| s[ei]).unwrap_or(1.0);
+                    let mat_e = mesh.material_for_element(ei, mat);
+                    let f_c = element_centrifugal_load(
+                        elem,
+                        &mesh.nodes,
+                        mat_e.density * density_scale,
+                        *omega_rad_s,
+                        *axis,
+                        *origin,
+                    )?;
+                    for (local_i, &ni) in elem.nodes().iter().enumerate() {
+                        rhs[3 * ni] += f_c[3 * local_i];
+                        rhs[3 * ni + 1] += f_c[3 * local_i + 1];
+                        rhs[3 * ni + 2] += f_c[3 * local_i + 2];
                     }
                 }
             }
@@ -1029,25 +1107,45 @@ pub fn solve_static(mesh: &VolumeMesh, problem: &StaticProblem) -> Result<Static
     }
     let ku = k_orig.mul_vec(&u);
     let mut applied_sum = Vec3::ZERO;
+    let mut applied_moment_sum = Vec3::ZERO;
     let mut reaction_sum = Vec3::ZERO;
+    let mut reaction_moment_sum = Vec3::ZERO;
+    let mut nodal_reactions = vec![Vec3::ZERO; n_nodes];
+    let mut is_reaction_node = vec![false; n_nodes];
     let mut compliance = 0.0;
     for i in 0..n_nodes {
-        applied_sum.x += f_orig[3 * i];
-        applied_sum.y += f_orig[3 * i + 1];
-        applied_sum.z += f_orig[3 * i + 2];
+        let fi_ext = Vec3::new(f_orig[3 * i], f_orig[3 * i + 1], f_orig[3 * i + 2]);
+        applied_sum += fi_ext;
+        applied_moment_sum += mesh.nodes[i].cross(fi_ext);
+        let mut r_node = Vec3::ZERO;
+        let mut any_rx = false;
         for axis in 0..3 {
             let dof = 3 * i + axis;
             compliance += u[dof] * f_orig[dof];
             if fixed_map[dof].is_some() || is_active_contact_node[i] {
                 let r = ku[dof] - f_orig[dof];
+                any_rx = true;
                 match axis {
-                    0 => reaction_sum.x += r,
-                    1 => reaction_sum.y += r,
-                    _ => reaction_sum.z += r,
+                    0 => r_node.x = r,
+                    1 => r_node.y = r,
+                    _ => r_node.z = r,
                 }
             }
         }
+        if any_rx {
+            is_reaction_node[i] = true;
+            nodal_reactions[i] = r_node;
+            reaction_sum += r_node;
+            reaction_moment_sum += mesh.nodes[i].cross(r_node);
+        }
     }
+    let anchor_reactions = compute_anchor_reactions(
+        &mesh.nodes,
+        &nodal_reactions,
+        &is_reaction_node,
+        &is_active_contact_node,
+        &problem.reaction_groups,
+    );
 
     // Stress recovery with volume-weighted nodal averaging (multi-material exact!)
     let multi = mesh.is_multi_material();
@@ -1218,10 +1316,105 @@ pub fn solve_static(mesh: &VolumeMesh, problem: &StaticProblem) -> Result<Static
         total_mass_kg: effective_mass,
         applied_force_sum: applied_sum,
         reaction_force_sum: reaction_sum,
+        applied_moment_sum,
+        reaction_moment_sum,
+        anchor_reactions,
         assembly_time_ms,
         solve_time_ms,
         iterations: total_iters,
         relative_residual,
         solver_name,
     })
+}
+
+/// Partition nodal reaction forces and moments about the global origin across named boundary
+/// reaction groups without double-counting shared corner/edge nodes so that
+/// `sum(anchor.force_n) == reaction_force_sum` and `sum(anchor.moment_nm) == reaction_moment_sum`.
+pub(crate) fn compute_anchor_reactions(
+    nodes: &[Vec3],
+    nodal_reactions: &[Vec3],
+    is_reaction_node: &[bool],
+    is_contact_node: &[bool],
+    groups: &[ReactionGroup],
+) -> Vec<AnchorReaction> {
+    let n_nodes = nodes.len();
+    let mut dedup_groups: Vec<(String, Vec<usize>)> = Vec::new();
+    let mut claim_count = vec![0usize; n_nodes];
+
+    for g in groups {
+        let mut uniq: Vec<usize> = g
+            .nodes
+            .iter()
+            .copied()
+            .filter(|&ni| ni < n_nodes && is_reaction_node[ni])
+            .collect();
+        uniq.sort_unstable();
+        uniq.dedup();
+        if uniq.is_empty() {
+            continue;
+        }
+        for &ni in &uniq {
+            claim_count[ni] += 1;
+        }
+        dedup_groups.push((g.name.clone(), uniq));
+    }
+
+    let mut out = Vec::with_capacity(dedup_groups.len() + 2);
+    for (name, g_nodes) in dedup_groups {
+        let mut f_sum = Vec3::ZERO;
+        let mut m_sum = Vec3::ZERO;
+        let mut c_sum = Vec3::ZERO;
+        for &ni in &g_nodes {
+            let share = 1.0 / claim_count[ni].max(1) as f64;
+            let r = nodal_reactions[ni] * share;
+            f_sum += r;
+            m_sum += nodes[ni].cross(r);
+            c_sum += nodes[ni];
+        }
+        let cnt = g_nodes.len();
+        out.push(AnchorReaction {
+            anchor: name,
+            node_count: cnt,
+            force_n: f_sum,
+            moment_nm: m_sum,
+            centroid_m: c_sum * (1.0 / cnt.max(1) as f64),
+        });
+    }
+
+    // Account for any remaining constrained or active compression-contact nodes not covered by a named group
+    let mut rem_contact = Vec::new();
+    let mut rem_fixed = Vec::new();
+    for ni in 0..n_nodes {
+        if is_reaction_node[ni] && claim_count[ni] == 0 {
+            if is_contact_node.get(ni).copied().unwrap_or(false) {
+                rem_contact.push(ni);
+            } else {
+                rem_fixed.push(ni);
+            }
+        }
+    }
+    for (label, list) in [("fixed_boundary", rem_fixed), ("compression_contact", rem_contact)] {
+        if list.is_empty() {
+            continue;
+        }
+        let mut f_sum = Vec3::ZERO;
+        let mut m_sum = Vec3::ZERO;
+        let mut c_sum = Vec3::ZERO;
+        for &ni in &list {
+            let r = nodal_reactions[ni];
+            f_sum += r;
+            m_sum += nodes[ni].cross(r);
+            c_sum += nodes[ni];
+        }
+        let cnt = list.len();
+        out.push(AnchorReaction {
+            anchor: label.into(),
+            node_count: cnt,
+            force_n: f_sum,
+            moment_nm: m_sum,
+            centroid_m: c_sum * (1.0 / cnt.max(1) as f64),
+        });
+    }
+
+    out
 }

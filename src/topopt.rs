@@ -568,6 +568,15 @@ pub fn run_topology_optimization(
                 }
             }
             StructuralLoad::Gravity(g) => opt_prob.loads.push(StructuralLoad::Gravity(*g)),
+            StructuralLoad::Centrifugal {
+                omega_rad_s,
+                axis,
+                origin,
+            } => opt_prob.loads.push(StructuralLoad::Centrifugal {
+                omega_rad_s: *omega_rad_s,
+                axis: *axis,
+                origin: *origin,
+            }),
             StructuralLoad::TotalFaceForce {
                 face_indices,
                 total_force,

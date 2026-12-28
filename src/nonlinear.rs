@@ -9,8 +9,8 @@ use crate::parallel::parallel_range_map;
 use crate::plastic::build_nodal_csr_pattern;
 use crate::sparse::CsrMatrix;
 use crate::structural::{
-    LinearSolverChoice, NodeConstraint, StaticResult, StructuralLoad, assemble_structural_rhs,
-    solve_linear_system,
+    LinearSolverChoice, NodeConstraint, ReactionGroup, StaticResult, StructuralLoad,
+    assemble_structural_rhs, compute_anchor_reactions, solve_linear_system,
 };
 
 /// Configuration for 3D Total Lagrangian Geometrically Nonlinear Large-Deformation Static Solver.
@@ -46,6 +46,7 @@ impl Default for NonlinearStaticConfig {
 pub struct NonlinearStaticProblem {
     pub material: Material,
     pub constraints: Vec<NodeConstraint>,
+    pub reaction_groups: Vec<ReactionGroup>,
     pub loads: Vec<StructuralLoad>,
     pub config: NonlinearStaticConfig,
 }
@@ -55,6 +56,7 @@ impl NonlinearStaticProblem {
         Self {
             material,
             constraints: Vec::new(),
+            reaction_groups: Vec::new(),
             loads: Vec::new(),
             config,
         }
@@ -777,25 +779,46 @@ pub fn solve_nonlinear_static(
     }
 
     let mut applied_sum = Vec3::ZERO;
+    let mut applied_moment_sum = Vec3::ZERO;
     let mut reaction_sum = Vec3::ZERO;
+    let mut reaction_moment_sum = Vec3::ZERO;
+    let mut nodal_reactions = vec![Vec3::ZERO; n_nodes];
+    let mut is_reaction_node = vec![false; n_nodes];
     let mut compliance = 0.0;
     for i in 0..n_nodes {
-        applied_sum.x += f_ext[3 * i];
-        applied_sum.y += f_ext[3 * i + 1];
-        applied_sum.z += f_ext[3 * i + 2];
+        let fi_ext = Vec3::new(f_ext[3 * i], f_ext[3 * i + 1], f_ext[3 * i + 2]);
+        applied_sum += fi_ext;
+        applied_moment_sum += mesh.nodes[i].cross(fi_ext);
+        let mut r_node = Vec3::ZERO;
+        let mut any_rx = false;
         for axis in 0..3 {
             let dof = 3 * i + axis;
             compliance += u[dof] * f_ext[dof];
             if fixed_map[dof].is_some() {
                 let r = final_f_int[dof] - f_ext[dof];
+                any_rx = true;
                 match axis {
-                    0 => reaction_sum.x += r,
-                    1 => reaction_sum.y += r,
-                    _ => reaction_sum.z += r,
+                    0 => r_node.x = r,
+                    1 => r_node.y = r,
+                    _ => r_node.z = r,
                 }
             }
         }
+        if any_rx {
+            is_reaction_node[i] = true;
+            nodal_reactions[i] = r_node;
+            reaction_sum += r_node;
+            reaction_moment_sum += mesh.nodes[i].cross(r_node);
+        }
     }
+    let no_contact = vec![false; n_nodes];
+    let anchor_reactions = compute_anchor_reactions(
+        &mesh.nodes,
+        &nodal_reactions,
+        &is_reaction_node,
+        &no_contact,
+        &problem.reaction_groups,
+    );
 
     let mut elem_stresses = Vec::with_capacity(n_elem);
     let mut elem_vm = Vec::with_capacity(n_elem);
@@ -1003,6 +1026,9 @@ pub fn solve_nonlinear_static(
         total_mass_kg: total_volume * problem.material.density,
         applied_force_sum: applied_sum,
         reaction_force_sum: reaction_sum,
+        applied_moment_sum,
+        reaction_moment_sum,
+        anchor_reactions,
         assembly_time_ms,
         solve_time_ms,
         iterations: total_nr_iterations,

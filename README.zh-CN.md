@@ -1,8 +1,8 @@
-# Voigt `v3.6.0`
+# Voigt `v3.6.1`
 
 [English](./README.md) | **简体中文** | [竞品分析](./COMPETITOR_ANALYSIS.md) | [性能基准报告](./BENCHMARK_REPORT.md) | [本地迭代日志](./ITERATION_LOG.md)
 
-**仅 `930 KB`（`0.91 MB`）的 `#![forbid(unsafe_code)]` 纯 Rust 零生产 `unwrap`、支持 `wasm32-unknown-unknown`、单依赖（`flate2`）AI 原生无头 3D 有限元（FEA）多物理场与非线性仿真引擎——完整支持 ISO 10303-21 STEP AP242 曲面 CAD 原生导入（平面/圆柱/圆锥/球面/圆环面）、真多材料装配体（双金属热膨胀失配应力）、各向同性与真 3D 正交各向异性复合材料静力学（Tsai-Wu）、Total Lagrangian 几何非线性大变形、非线性 J2 弹塑性、仅受压单边接触、ZZ 闭环自适应网格加密（AMR）、轴承孔余弦载荷与螺栓预紧、隐式 Newmark-$\beta$ 瞬态结构动力学、航天级随机振动 PSD（NASA GEVS / MIL-STD-810 + Miles 方程 + Steinberg 三频段疲劳）、模态叠加谐响应（Harmonic FRF）、高周疲劳寿命（Basquin S-N + Goodman/Soderberg）、稳态/瞬态热传导与热力耦合、模态/屈曲、3D SIMP 拓扑优化与零 CDN 交互式 HTML5 3D 云图查看器。**
+**仅 `946 KB`（`0.92 MB`）的 `#![forbid(unsafe_code)]` 纯 Rust 零生产 `unwrap`、支持 `wasm32-unknown-unknown`、单依赖（`flate2`）AI 原生无头 3D 有限元（FEA）多物理场与非线性仿真引擎——完整支持 ISO 10303-21 STEP AP242 曲面 CAD 原生导入（平面/圆柱/圆锥/球面/圆环面）、真多材料装配体（双金属热膨胀失配应力）、各向同性与真 3D 正交各向异性复合材料静力学（Tsai-Wu）、Total Lagrangian 几何非线性大变形、非线性 J2 弹塑性、仅受压单边接触、ZZ 闭环自适应网格加密（AMR）、轴承孔余弦载荷/螺栓预紧/高速离心体积力、按边界锚点 6 自由度支反力与支反力矩审计、隐式 Newmark-$\beta$ 瞬态结构动力学、航天级随机振动 PSD（NASA GEVS / MIL-STD-810 + Miles 方程 + Steinberg 三频段疲劳）、模态叠加谐响应（Harmonic FRF）、高周疲劳寿命（Basquin S-N + Goodman/Soderberg）、稳态/瞬态热传导与热力耦合、模态/屈曲、3D SIMP 拓扑优化与零 CDN 交互式 HTML5 3D 云图查看器。**
 
 > 专为 3D 打印功能件、航空 5 轴 CNC 机械零件、精密散热器、无人机与机器人结构验证而生，以单个 `< 1 MB` 二进制替代动辄 20–50 GB 的 Ansys / COMSOL 与脆弱的 Fortran/LAPACK 工具链，一站式打通 **STL / OBJ / `bary.scene.v1` / 参数化 CSG → 2D 流形光顺共形 3D 体网格 → 真稀疏矩阵多线程 AMG-PCG 求解 → 影视级 2.5K QHD（2400×1440，2×2 SSAA + SSAO）工程云图 + ParaView `.vtu` + AI 定量工程审计** 全链路。
 
@@ -10,14 +10,14 @@
 
 ## 核心特性
 
-- **极致轻量化单二进制（`release-lite` 930 KB / `release` 1.36 MB）+ WASM32 库级编译**：编译期强制 **`#![forbid(unsafe_code)]`**，生产代码 **0 `.unwrap()/.expect()`**，唯一外部依赖 `flate2`，**零 Fortran、零 C++、零 BLAS/LAPACK/MKL/PETSc/JVM 系统依赖**，全平台（macOS arm64 / Linux x86_64 / Windows x86_64）毫秒级启动，且库目标直接通过 **`wasm32-unknown-unknown`** 无警告编译（可运行于浏览器与边缘沙盒）。
+- **极致轻量化单二进制（`release-lite` 946 KB / `release` 1.38 MB）+ WASM32 库级编译**：编译期强制 **`#![forbid(unsafe_code)]`**，生产代码 **0 `.unwrap()/.expect()`**，唯一外部依赖 `flate2`，**零 Fortran、零 C++、零 BLAS/LAPACK/MKL/PETSc/JVM 系统依赖**，全平台（macOS arm64 / Linux x86_64 / Windows x86_64）毫秒级启动，且库目标直接通过 **`wasm32-unknown-unknown`** 无警告编译（可运行于浏览器与边缘沙盒）。
 - **原生 ISO 10303-21 STEP AP242 曲面 CAD 解析导入（`geometry: step("part.stp")`）与真多材料装配体（`region(box=[...], material=...)`）**：纯 Rust 零新增依赖解析 **平面（`PLANE`）、圆柱（`CYLINDRICAL_SURFACE`）、圆锥（`CONICAL_SURFACE`）、球面（`SPHERICAL_SURFACE`）与圆环面（`TOROIDAL_SURFACE`）** 五类解析 B-Rep 实体，覆盖 95% 以上工业 CNC STEP 模型，水密缝合并自动检出螺栓孔锚点；同时支持按单元分配多材料属性，全求解器通用。
 - **严谨有限元数学与物理内核**：
   - 支持 **HEX8 C3D8I**（Wilson-Taylor-Beresford 非协调模态单元级静态凝聚，彻底消除弯曲剪切锁死并通过 3D 斑块测试）、**HEX8 $\bar{B}$**（选择性缩减体积积分消除不可压缩塑性体积锁死）、**TET4** 与二阶 **TET10**（`C3D10`，4 点精确刚度积分 / 11 点一致质量 / HRZ 正定集中质量）。
   - 内置 **14 种工程材料库**，完整支持**真 3D 正交各向异性弹性本构与 3D Tsai-Wu 复合材料失效准则**：包含单向 `CFRP`（$E_1=135\text{ GPa}, E_2=10\text{ GPa}$）、编织 `CFRP_Woven`、各向异性 3D 打印 `PLA_FDM` / `PETG_FDM`（真实建模层间 Z 向弱刚度与弱层间强度），支持任意 3D 纤维/铺层角度旋转（$C_{\text{global}} = T_\varepsilon^T C_{\text{local}} T_\varepsilon$）。
   - **直接稀疏图并行组装 + 多层块状 Gauss-Seidel 代数多重网格预条件共轭梯度（AMG-PCG）** + `IC(0)` + `RCM Skyline LDL^T` 精确直解 + BFS 非连通体与刚体欠约束奇异检测。
 - **全套非线性与多物理场求解能力**：
-  - **3D 线弹性与正交各向异性静力学**：Von Mises 等效应力、主应力、**3D Tsai-Wu 失效指数与强度比（FoS）**、**Zienkiewicz-Zhu（ZZ）离散误差估计 $\eta\%$**、**闭环自适应网格加密（`adaptive(target_error=5%, max_iters=2)`）**、**余弦分布圆柱轴承孔载荷（`bearing_load`）** 与 **螺栓轴向预紧力（`bolt_preload`）**。
+  - **3D 线弹性与正交各向异性静力学**：Von Mises 等效应力、主应力、**3D Tsai-Wu 失效指数与强度比（FoS）**、**Zienkiewicz-Zhu（ZZ）离散误差估计 $\eta\%$**、**闭环自适应网格加密（`adaptive(target_error=5%, max_iters=2)`）**、**余弦分布圆柱轴承孔载荷（`bearing_load`）**、**螺栓轴向预紧力（`bolt_preload`）**、**一致离心旋转体积载荷（`spin(rpm=..., axis=[...], origin=[...])`）** 与 **按边界锚点 6 自由度支反力与力矩审计（`[Fx, Fy, Fz, Mx, My, Mz]`）**。
   - **Total Lagrangian 几何非线性大变形静力学求解器（`solve: nonlinear_static(steps=10)`）**：精确变形梯度 $\mathbf{F}=\mathbf{I}+\nabla_0\mathbf{u}$、Green-Lagrange 应变 $\mathbf{E}=\frac{1}{2}(\mathbf{F}^T\mathbf{F}-\mathbf{I})$、Saint Venant-Kirchhoff 第二 Piola-Kirchhoff 应力 $\mathbf{S}=\mathbf{C}:\mathbf{E}$（兼容各向同性与 3D 正交各向异性）、真实 Cauchy 应力 $\boldsymbol{\sigma}=\frac{1}{J}\mathbf{F}\mathbf{S}\mathbf{F}^T$ 与精确切线刚度 $\mathbf{K}_T=\mathbf{K}_0+\mathbf{K}_L+\mathbf{K}_\sigma$。
   - **非线性 J2 弹塑性静力学求解器（`solve: plastic(steps=10, hardening=0.05)`）**：增量加载步 + 自动步长二分回退、精确 3D 径向回归塑性映射、各向同性线性强化（$H$ / $E_t/E$）、一致算法弹塑性切线模量 $C^{\text{ep}}$，输出等效塑性应变 $\varepsilon_p$ 至 JSON / VTU / 2.5K PNG 与 AI 工程审计。
   - **仅受压单边接触支座（`support(face="...", mode="compression_only")`）**：主动集 Signorini 罚函数迭代接触——受压节点承担支反力、受拉节点自由脱开，专为螺栓底座与搁置支架设计。
@@ -48,7 +48,7 @@
 
 ## 黄金解析解精度与大规模压测结果
 
-全部解析解与非线性基准固化于 `tests/analytical_benchmarks.rs`，混沌边界测试固化于 `tests/chaos_hardening.rs`（**58/58 全绿**）：
+全部解析解与非线性基准固化于 `tests/analytical_benchmarks.rs`，混沌边界测试固化于 `tests/chaos_hardening.rs`（**59/59 全绿**）：
 
 | 规模档位（HEX8 C3D8I 悬臂梁） | 单元数 | 自由度（DOFs） | 并行组装 | AMG-PCG 求解 | 迭代步 | OS 峰值内存 | Timoshenko 误差 |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -63,7 +63,7 @@
 ## 快速上手
 
 ```bash
-# 编译单二进制（release-lite 仅 930 KB，release 仅 1.36 MB）或 WASM32 库
+# 编译单二进制（release-lite 仅 946 KB，release 仅 1.38 MB）或 WASM32 库
 cargo build --profile release-lite
 cargo build --release
 cargo check --lib --target wasm32-unknown-unknown

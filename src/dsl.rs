@@ -20,7 +20,8 @@ use crate::random_vib::{
 };
 use crate::step_io::import_step_file;
 use crate::structural::{
-    CompressionSupport, NodeConstraint, StaticProblem, StaticResult, StructuralLoad, solve_static,
+    CompressionSupport, NodeConstraint, ReactionGroup, StaticProblem, StaticResult, StructuralLoad,
+    solve_static,
 };
 use crate::thermal::{
     ThermalBC, ThermalProblem, ThermalResult, solve_thermal_steady, solve_thermo_elastic,
@@ -135,6 +136,11 @@ pub enum DslStatement {
         pressure_pa: f64,
     },
     Gravity(Vec3),
+    Centrifugal {
+        omega_rad_s: f64,
+        axis: Vec3,
+        origin: Vec3,
+    },
     FixedTemp {
         anchor: String,
         temp_c: f64,
@@ -478,6 +484,34 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
                         orientation_deg: r_ori,
                     });
                 }
+                "spin" | "centrifugal" | "omega" => {
+                    let omega_rad_s = if let Some(rpm_str) = args.get("rpm") {
+                        let rpm = parse_value_with_unit(rpm_str, line_no + 1)?;
+                        rpm * std::f64::consts::TAU / 60.0
+                    } else if let Some(w_str) = args.get("omega").or_else(|| args.get("rad_s")) {
+                        parse_value_with_unit(w_str, line_no + 1)?
+                    } else {
+                        return Err(VoigtError::Parse(format!(
+                            "Line {}: spin() requires rpm=... or omega=...",
+                            line_no + 1
+                        )));
+                    };
+                    let axis = if let Some(ax_str) = args.get("axis") {
+                        parse_vec3_expr(ax_str, line_no + 1)?
+                    } else {
+                        Vec3::new(0.0, 0.0, 1.0)
+                    };
+                    let origin = if let Some(orig_str) = args.get("origin").or_else(|| args.get("center")) {
+                        parse_vec3_expr(orig_str, line_no + 1)?
+                    } else {
+                        Vec3::ZERO
+                    };
+                    statements.push(DslStatement::Centrifugal {
+                        omega_rad_s,
+                        axis,
+                        origin,
+                    });
+                }
                 "pressure" => {
                     let anchor = get_anchor(&args, line_no + 1)?;
                     let p_str = args.get("value").or_else(|| args.get("pressure")).ok_or_else(
@@ -759,8 +793,9 @@ fn run_solve_on_mesh(
     mesh: &VolumeMesh,
     holes: &[NamedHole],
 ) -> Result<SimulationOutcome> {
-    // Resolve structural constraints, unilateral supports, loads, thermal BCs, and point masses
+    // Resolve structural constraints, named reaction groups, unilateral supports, loads, thermal BCs, and point masses
     let mut constraints = Vec::new();
+    let mut reaction_groups = Vec::new();
     let mut compression_supports = Vec::new();
     let mut struct_loads = Vec::new();
     let mut thermal_bcs = Vec::new();
@@ -770,6 +805,10 @@ fn run_solve_on_mesh(
         match stmt {
             DslStatement::Fix { anchor, axes } => {
                 let nodes = resolve_anchor_nodes(mesh, holes, anchor)?;
+                reaction_groups.push(ReactionGroup {
+                    name: anchor.clone(),
+                    nodes: nodes.clone(),
+                });
                 for n in nodes {
                     constraints.push(NodeConstraint {
                         node: n,
@@ -830,6 +869,17 @@ fn run_solve_on_mesh(
             DslStatement::Gravity(g) => {
                 struct_loads.push(StructuralLoad::Gravity(*g));
             }
+            DslStatement::Centrifugal {
+                omega_rad_s,
+                axis,
+                origin,
+            } => {
+                struct_loads.push(StructuralLoad::Centrifugal {
+                    omega_rad_s: *omega_rad_s,
+                    axis: *axis,
+                    origin: *origin,
+                });
+            }
             DslStatement::FixedTemp { anchor, temp_c } => {
                 let nodes = resolve_anchor_nodes(mesh, holes, anchor)?;
                 thermal_bcs.push(ThermalBC::FixedTemp {
@@ -877,6 +927,7 @@ fn run_solve_on_mesh(
         SolveSpec::Static { .. } => {
             let mut prob = StaticProblem::new(material.clone());
             prob.constraints = constraints;
+            prob.reaction_groups = reaction_groups;
             prob.compression_supports = compression_supports;
             prob.loads = struct_loads;
             SimulationOutcome::Static(solve_static(mesh, &prob)?)
@@ -888,6 +939,7 @@ fn run_solve_on_mesh(
             };
             let mut prob = NonlinearStaticProblem::new(material.clone(), cfg);
             prob.constraints = constraints;
+            prob.reaction_groups = reaction_groups;
             prob.loads = struct_loads;
             SimulationOutcome::NonlinearStatic(Box::new(solve_nonlinear_static(mesh, &prob)?))
         }
@@ -903,6 +955,7 @@ fn run_solve_on_mesh(
             };
             let mut prob = PlasticProblem::new(material.clone(), cfg);
             prob.constraints = constraints;
+            prob.reaction_groups = reaction_groups;
             prob.loads = struct_loads;
             SimulationOutcome::Plastic(Box::new(solve_plastic(mesh, &prob)?))
         }
@@ -916,6 +969,7 @@ fn run_solve_on_mesh(
             th_prob.bcs = thermal_bcs;
             let mut st_prob = StaticProblem::new(material.clone());
             st_prob.constraints = constraints;
+            st_prob.reaction_groups = reaction_groups;
             st_prob.loads = struct_loads;
             let (th, st) = solve_thermo_elastic(mesh, &th_prob, st_prob, *ref_temp_c)?;
             SimulationOutcome::ThermoElastic(th, st)

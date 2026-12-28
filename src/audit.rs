@@ -10,7 +10,7 @@ use crate::mesh::VolumeMesh;
 use crate::modal::ModalResult;
 use crate::plastic::PlasticResult;
 use crate::random_vib::RandomVibResult;
-use crate::structural::StaticResult;
+use crate::structural::{AnchorReaction, StaticResult};
 use crate::thermal::ThermalResult;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,6 +79,9 @@ pub struct EngineeringAudit {
     pub max_temp_c: Option<f64>,
     pub thermal_margin_c: Option<f64>,
     pub first_natural_freq_hz: Option<f64>,
+    pub reactions: Vec<AnchorReaction>,
+    pub equilibrium_force_residual_n: Option<f64>,
+    pub equilibrium_moment_residual_nm: Option<f64>,
     pub hotspots: Vec<HotspotInfo>,
     pub recommendations: Vec<RedesignAction>,
     pub material_alternatives: Vec<MaterialAlternative>,
@@ -185,6 +188,36 @@ impl EngineeringAudit {
         }
         if let Some(v) = self.first_natural_freq_hz {
             m.insert("first_natural_freq_hz".into(), JsonValue::Number(r4(v)));
+        }
+        if !self.reactions.is_empty() {
+            let rx_arr: Vec<JsonValue> = self
+                .reactions
+                .iter()
+                .map(|r| {
+                    let mut rm = BTreeMap::new();
+                    rm.insert("anchor".into(), JsonValue::String(r.anchor.clone()));
+                    rm.insert("nodes".into(), JsonValue::Number(r.node_count as f64));
+                    let w = r.wrench_6dof();
+                    rm.insert(
+                        "wrench_6dof".into(),
+                        JsonValue::Array(w.iter().map(|&v| JsonValue::Number(r4(v))).collect()),
+                    );
+                    JsonValue::Object(rm)
+                })
+                .collect();
+            m.insert("reactions".into(), JsonValue::Array(rx_arr));
+        }
+        if let Some(v) = self.equilibrium_force_residual_n {
+            m.insert(
+                "equilibrium_force_residual_n".into(),
+                JsonValue::Number(r4(v)),
+            );
+        }
+        if let Some(v) = self.equilibrium_moment_residual_nm {
+            m.insert(
+                "equilibrium_moment_residual_nm".into(),
+                JsonValue::Number(r4(v)),
+            );
         }
 
         let hs: Vec<JsonValue> = self
@@ -615,6 +648,13 @@ pub fn audit_static(
         max_temp_c: None,
         thermal_margin_c: None,
         first_natural_freq_hz: None,
+        reactions: res.anchor_reactions.clone(),
+        equilibrium_force_residual_n: Some(
+            (res.applied_force_sum + res.reaction_force_sum).norm(),
+        ),
+        equilibrium_moment_residual_nm: Some(
+            (res.applied_moment_sum + res.reaction_moment_sum).norm(),
+        ),
         hotspots,
         recommendations: recs,
         material_alternatives: alts,
@@ -780,6 +820,13 @@ pub fn audit_thermal(
         max_temp_c: Some(th.max_temp_c),
         thermal_margin_c: Some(margin_c),
         first_natural_freq_hz: None,
+        reactions: coupled_static
+            .map(|s| s.anchor_reactions.clone())
+            .unwrap_or_default(),
+        equilibrium_force_residual_n: coupled_static
+            .map(|s| (s.applied_force_sum + s.reaction_force_sum).norm()),
+        equilibrium_moment_residual_nm: coupled_static
+            .map(|s| (s.applied_moment_sum + s.reaction_moment_sum).norm()),
         hotspots,
         recommendations: recs,
         material_alternatives: Vec::new(),
@@ -881,6 +928,9 @@ pub fn audit_modal(
         max_temp_c: None,
         thermal_margin_c: None,
         first_natural_freq_hz: Some(f1),
+        reactions: Vec::new(),
+        equilibrium_force_residual_n: None,
+        equilibrium_moment_residual_nm: None,
         hotspots: Vec::new(),
         recommendations: recs,
         material_alternatives: Vec::new(),
@@ -943,6 +993,9 @@ pub fn audit_harmonic(model_name: &str, hm: &HarmonicResult) -> EngineeringAudit
         max_temp_c: None,
         thermal_margin_c: None,
         first_natural_freq_hz: hm.modal_frequencies_hz.first().copied(),
+        reactions: Vec::new(),
+        equilibrium_force_residual_n: None,
+        equilibrium_moment_residual_nm: None,
         hotspots: Vec::new(),
         recommendations: recs,
         material_alternatives: Vec::new(),
@@ -1013,6 +1066,9 @@ pub fn audit_transient_dynamic(
         max_temp_c: None,
         thermal_margin_c: None,
         first_natural_freq_hz: None,
+        reactions: Vec::new(),
+        equilibrium_force_residual_n: None,
+        equilibrium_moment_residual_nm: None,
         hotspots: vec![HotspotInfo {
             rank: 1,
             value: td.peak_von_mises_pa * 1e-6,
@@ -1100,6 +1156,9 @@ pub fn audit_random_vibration(
         max_temp_c: None,
         thermal_margin_c: None,
         first_natural_freq_hz: rv.modal_participation.first().map(|m| m.freq_hz),
+        reactions: Vec::new(),
+        equilibrium_force_residual_n: None,
+        equilibrium_moment_residual_nm: None,
         hotspots: vec![HotspotInfo {
             rank: 1,
             value: rv.max_vm_3sigma_pa * 1e-6,

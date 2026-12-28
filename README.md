@@ -1,8 +1,8 @@
-# Voigt `v3.6.0`
+# Voigt `v3.6.1`
 
 **English** | [简体中文](./README.zh-CN.md) | [Competitor Analysis](./COMPETITOR_ANALYSIS.md) | [Benchmark Report](./BENCHMARK_REPORT.md) | [Iteration Log](./ITERATION_LOG.md)
 
-**A `930 KB` (`0.91 MB`) `#![forbid(unsafe_code)]` pure-Rust, zero-production-unwrap, WASM32-compatible, single-dependency (`flate2`), AI-native headless 3D Finite Element Analysis (FEA) engine — featuring ISO 10303-21 STEP AP242 B-Rep CAD import (planes, cylinders, cones, spheres & tori), multi-material assemblies (bi-metal CTE mismatch thermal stress), isotropic & 3D orthotropic composite statics (Tsai-Wu), Total Lagrangian large-deformation nonlinear statics, nonlinear J2 elasto-plasticity, compression-only unilateral contact, ZZ closed-loop adaptive mesh refinement, bearing/bolt-preload mechanics, implicit Newmark-$\beta$ transient structural dynamics, NASA GEVS / MIL-STD-810 random vibration PSD (Miles' equation + Steinberg 3-band fatigue), modal-superposition Harmonic FRF, high-cycle fatigue life (Basquin S-N + Modified Goodman/Soderberg), steady/transient heat transfer, thermo-elastic coupling, modal & linear buckling, 3D SIMP topology optimization, and zero-CDN interactive HTML5 3D result viewing.**
+**A `946 KB` (`0.92 MB`) `#![forbid(unsafe_code)]` pure-Rust, zero-production-unwrap, WASM32-compatible, single-dependency (`flate2`), AI-native headless 3D Finite Element Analysis (FEA) engine — featuring ISO 10303-21 STEP AP242 B-Rep CAD import (planes, cylinders, cones, spheres & tori), multi-material assemblies (bi-metal CTE mismatch thermal stress), isotropic & 3D orthotropic composite statics (Tsai-Wu), Total Lagrangian large-deformation nonlinear statics, nonlinear J2 elasto-plasticity, compression-only unilateral contact, ZZ closed-loop adaptive mesh refinement, bearing/bolt-preload/centrifugal-spin mechanics, per-anchor 6-DOF reaction force & moment audit, implicit Newmark-$\beta$ transient structural dynamics, NASA GEVS / MIL-STD-810 random vibration PSD (Miles' equation + Steinberg 3-band fatigue), modal-superposition Harmonic FRF, high-cycle fatigue life (Basquin S-N + Modified Goodman/Soderberg), steady/transient heat transfer, thermo-elastic coupling, modal & linear buckling, 3D SIMP topology optimization, and zero-CDN interactive HTML5 3D result viewing.**
 
 > Replace 30–50 GB Ansys/COMSOL installations and fragile Fortran/LAPACK toolchains for 3D-printed parts, aerospace CNC mechanical brackets, skived heatsinks, drones, and robotics with a single `< 1 MB` binary that goes from **STL / OBJ / `bary.scene.v1` / Parametric CSG → 2D-Manifold-Faired Conformal 3D Volume Mesh → Real Multi-Threaded AMG-PCG Sparse Solve → Cinema-Grade 2.5K QHD (`2400×1440`, 2×2 SSAA + SSAO) PNG Reports + ParaView `.vtu` + Deterministic AI Structural Audit**.
 
@@ -10,14 +10,14 @@
 
 ## Key Highlights
 
-- **Ultra-Compact Single Binary (`930 KB` `release-lite` / `1.36 MB` `release`) & WASM32 Library Ready**: Compiler-enforced **`#![forbid(unsafe_code)]`**, **0 production `.unwrap()/.expect()`**, sole external dependency `flate2` — **zero Fortran, zero C++, zero BLAS/LAPACK/MKL/PETSc/JVM**. Ships natively across macOS arm64, Linux x86_64, Windows x86_64, AND compiles cleanly as a library to **`wasm32-unknown-unknown`** (browser/edge ready).
+- **Ultra-Compact Single Binary (`946 KB` `release-lite` / `1.38 MB` `release`) & WASM32 Library Ready**: Compiler-enforced **`#![forbid(unsafe_code)]`**, **0 production `.unwrap()/.expect()`**, sole external dependency `flate2` — **zero Fortran, zero C++, zero BLAS/LAPACK/MKL/PETSc/JVM**. Ships natively across macOS arm64, Linux x86_64, Windows x86_64, AND compiles cleanly as a library to **`wasm32-unknown-unknown`** (browser/edge ready).
 - **Native ISO 10303-21 STEP AP242 CAD Importer (`geometry: step("part.stp")`) & Multi-Material Assemblies (`region(box=[...], material=...)`)**: Zero-dependency ASCII STEP parser & analytic B-Rep tessellator supporting **`PLANE`**, **`CYLINDRICAL_SURFACE`**, **`CONICAL_SURFACE`** (tapers/chamfers), **`SPHERICAL_SURFACE`** (domes/ball joints), and **`TOROIDAL_SURFACE`** (fillets/elbows/rings) with watertight stitching and automatic bolt-hole detection, plus optional per-element multi-material assemblies across every solver.
 - **Rigorous 3D Finite Element Math Kernel**:
   - **HEX8 C3D8I** (Wilson-Taylor-Beresford incompatible modes statically condensed at the element level — eliminates bending shear locking while passing the 3D constant-strain patch test), **HEX8 $\bar{B}$** (selective reduced volumetric integration for incompressible J2 plasticity), **TET4**, and quadratic **TET10** (`C3D10`, 4-pt stiffness / 11-pt consistent mass / HRZ positive lumped mass).
   - **14 Built-in Engineering Materials (SI)** including **True 3D Orthotropic Elasticity & 3D Tsai-Wu Composite Failure**: `Al6061_T6`, `Al7075_T6`, `Steel_304`, `Steel_4140`, `Ti_6Al_4V`, `Copper_C110`, unidirectional `CFRP` ($E_1=135\text{ GPa}, E_2=10\text{ GPa}$), `CFRP_Woven`, anisotropic 3D-printed `PLA_FDM` & `PETG_FDM` (weak Z-interlayer modulus & strength), plus isotropic `PLA`, `PETG`, `ABS`, `Nylon_PA12`, with arbitrary 3D fiber/layup orientation rotation ($C_{\text{global}} = T_\varepsilon^T C_{\text{local}} T_\varepsilon$).
   - **Direct-CSR Parallel Assembly + Multi-Level Block-GS AMG-PCG** + `IC(0)` + `RCM Skyline LDL^T` exact solver + BFS disconnected-body & rigid-body singularity guard.
 - **Full Nonlinear & Multiphysics Suite**:
-  - **3D Linear & Orthotropic Static Structural**: Von Mises, principal stresses ($\sigma_1, \sigma_2, \sigma_3$), **3D Tsai-Wu Composite Failure Index & Strength Ratio**, **Zienkiewicz-Zhu (ZZ) Stress Energy-Norm Error Estimator ($\eta\%$)**, **Closed-Loop Adaptive Mesh Refinement (`adaptive(target_error=5%, max_iters=2)`)**, **Cosine Cylindrical Bearing Load (`bearing_load`)**, **Bolt Clamping Preload (`bolt_preload`)**, gravity, face traction/pressure.
+  - **3D Linear & Orthotropic Static Structural**: Von Mises, principal stresses ($\sigma_1, \sigma_2, \sigma_3$), **3D Tsai-Wu Composite Failure Index & Strength Ratio**, **Zienkiewicz-Zhu (ZZ) Stress Energy-Norm Error Estimator ($\eta\%$)**, **Closed-Loop Adaptive Mesh Refinement (`adaptive(target_error=5%, max_iters=2)`)**, **Cosine Cylindrical Bearing Load (`bearing_load`)**, **Bolt Clamping Preload (`bolt_preload`)**, **Consistent Centrifugal / Rotational Body Load (`spin(rpm=..., axis=[...], origin=[...])`)**, **Per-Boundary-Face 6-DOF Reaction Force & Moment Audit (`[Fx, Fy, Fz, Mx, My, Mz]`)**, gravity, face traction/pressure.
   - **Total Lagrangian Geometrically Nonlinear Large-Deformation Static Solver (`solve: nonlinear_static(steps=10)`)**: Full finite-strain deformation gradient $\mathbf{F} = \mathbf{I} + \nabla_0\mathbf{u}$, Green-Lagrange strain $\mathbf{E} = \frac{1}{2}(\mathbf{F}^T\mathbf{F}-\mathbf{I})$, Saint Venant-Kirchhoff 2nd Piola-Kirchhoff stress $\mathbf{S}=\mathbf{C}:\mathbf{E}$ (isotropic & 3D orthotropic!), true Cauchy stress $\boldsymbol{\sigma}=\frac{1}{J}\mathbf{F}\mathbf{S}\mathbf{F}^T$, and exact Total Lagrangian tangent $\mathbf{K}_T = \mathbf{K}_0 + \mathbf{K}_L + \mathbf{K}_\sigma$ with incremental Newton-Raphson & automatic bisection.
   - **Nonlinear J2 Von Mises Elasto-Plastic Solver (`solve: plastic(...)`)**: Incremental load stepping with adaptive sub-step bisection, exact 3D radial-return plasticity mapping, linear isotropic hardening ($H$ / $E_t/E$), consistent algorithmic elastoplastic tangent modulus $C^{\text{ep}}$, and equivalent plastic strain ($\varepsilon_p$) fields in JSON / VTU / 2.5K PNG.
   - **Compression-Only Unilateral Contact Support (`support(face="...", mode="compression_only")`)**: Iterative active-set Signorini penalty contact where nodes in compression carry load and nodes in tension detach freely.
@@ -48,7 +48,7 @@
 
 ## Analytical Verification & Scaling Benchmarks
 
-All analytical, nonlinear, dynamic, random-vibration, fatigue, multi-material, and NAFEMS benchmarks are enforced automatically via `cargo test --test analytical_benchmarks` (**58/58** total unit + analytical + chaos tests passing):
+All analytical, nonlinear, dynamic, random-vibration, fatigue, multi-material, and NAFEMS benchmarks are enforced automatically via `cargo test --test analytical_benchmarks` (**59/59** total unit + analytical + chaos tests passing):
 
 | Verification Benchmark | Exact / Analytical Reference | Voigt Error | Status |
 | :--- | :--- | ---: | :---: |
@@ -72,6 +72,7 @@ All analytical, nonlinear, dynamic, random-vibration, fatigue, multi-material, a
 | Implicit Newmark-$\beta$ Transient Dynamics (Undamped & $\zeta=0.08$) | Exact undamped $DAF=2.000$, damped $DAF=1.777$, damped period $T_d=62.06\,\text{ms}$ | **0.02% / 0.06% / 0.74%** | PASS |
 | Aerospace Random Vibration PSD (Miles' Equation + Steinberg) | Exact $x_{\text{rms}}$ (`3.0467 mm`), $G_{\text{rms}}$ (`5.86 g`), $f_0$ (`21.86 Hz`) & 3-band $D$ | **0.79% ($x_{\text{rms}}$) / 1.01% ($G_{\text{rms}}$) / 0.10% ($f_0$)** | PASS |
 | Curved STEP AP242 Surfaces (Cone + Spherical Dome + Torus) | Exact analytical volume & surface area + watertight manifold stitching | **< 2.0% / Watertight** | PASS |
+| Centrifugal Rotating Bar (`HEX8/TET4/TET10`, 15k RPM) + 6-DOF Reactions | Exact $u(L)=\frac{\rho\omega^2 L^3}{3E}$, $\sigma(0)=\frac{1}{2}\rho\omega^2 L^2$, 6-DOF `[Fx..Mz]` equilibrium | **0.003% ($u$) / 0.08% ($\sigma$) / $10^{-10}$ eq** | PASS |
 
 ### Real Scale & OS Memory Benchmarks (`release`, `975 KB`, 8-Core Apple Silicon)
 
@@ -86,7 +87,7 @@ All analytical, nonlinear, dynamic, random-vibration, fatigue, multi-material, a
 ## Quick Start
 
 ```bash
-# Build ultra-compact single binary (930 KB release-lite or 1.36 MB release)
+# Build ultra-compact single binary (946 KB release-lite or 1.38 MB release)
 cargo build --profile release-lite
 cargo build --release
 
@@ -118,6 +119,7 @@ model "cnc_servo_bracket" {
   support(face="bottom", mode="compression_only")
   bearing_load(face="top_hole", force=[0, -2400N, 0])
   bolt_preload(hole="top_hole", force=5000N)
+  spin(rpm=15000, axis=[0, 0, 1], origin=[0, 0, 0])
   gravity: [0, -9.81, 0]
   solve: random_vibration(damping=0.02, duration=600s, psd=[(20Hz, 0.01), (80Hz, 0.04), (350Hz, 0.04), (2000Hz, 0.007)]) // or static / nonlinear_static / plastic / transient_dynamic / harmonic / thermal / modal / topopt
 }

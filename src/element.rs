@@ -592,6 +592,121 @@ pub fn element_structural_mass(
     }
 }
 
+/// Compute consistent element nodal centrifugal body force vector `f_c = int N^T * rho * omega^2 * r_perp dOmega`
+/// where `r_perp = (x - origin) - ((x - origin) . axis_hat) * axis_hat` (outward radial direction).
+/// Exact for linear displacement fields across TET4 (4-pt), TET10 (11-pt), and HEX8 (2x2x2 Gauss).
+pub fn element_centrifugal_load(
+    elem: &Element,
+    nodes: &[Vec3],
+    rho: f64,
+    omega_rad_s: f64,
+    axis: Vec3,
+    origin: Vec3,
+) -> Result<Vec<f64>> {
+    let a_hat = axis.normalized();
+    if a_hat.norm() < 0.5 {
+        return Err(VoigtError::InvalidInput(
+            "Centrifugal rotation axis must be non-zero".into(),
+        ));
+    }
+    let coeff = rho * omega_rad_s * omega_rad_s;
+    let body_at = |x: Vec3| -> Vec3 {
+        let r = x - origin;
+        let r_perp = r - a_hat * r.dot(a_hat);
+        r_perp * coeff
+    };
+
+    match *elem {
+        Element::Tet4(n) => {
+            let p = [nodes[n[0]], nodes[n[1]], nodes[n[2]], nodes[n[3]]];
+            let dn_ref = [
+                [-1.0, -1.0, -1.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, 0.0, 1.0],
+            ];
+            let det = jacobian_from_dn(&p, &dn_ref).det();
+            if det <= 0.0 {
+                return Err(VoigtError::Mesh(
+                    "Invalid TET4 Jacobian in centrifugal load".into(),
+                ));
+            }
+            let mut f = vec![0.0; 12];
+            for (gp, w) in tet_gauss_4() {
+                let sf = [1.0 - gp[0] - gp[1] - gp[2], gp[0], gp[1], gp[2]];
+                let mut x = Vec3::ZERO;
+                for (&s, &pi) in sf.iter().zip(p.iter()) {
+                    x += pi * s;
+                }
+                let b = body_at(x);
+                let wt = det * w;
+                for (a, &sa) in sf.iter().enumerate() {
+                    let s_wt = sa * wt;
+                    f[3 * a] += s_wt * b.x;
+                    f[3 * a + 1] += s_wt * b.y;
+                    f[3 * a + 2] += s_wt * b.z;
+                }
+            }
+            Ok(f)
+        }
+        Element::Tet10(n) => {
+            let p: [Vec3; 10] = std::array::from_fn(|i| nodes[n[i]]);
+            let mut f = vec![0.0; 30];
+            for (gp, w) in tet_gauss_11() {
+                let (sf, dn) = tet10_shape(gp[0], gp[1], gp[2]);
+                let det = jacobian_from_dn(&p, &dn).det();
+                if det <= 0.0 {
+                    return Err(VoigtError::Mesh(
+                        "Invalid TET10 Jacobian in centrifugal load".into(),
+                    ));
+                }
+                let mut x = Vec3::ZERO;
+                for (&s, &pi) in sf.iter().zip(p.iter()) {
+                    x += pi * s;
+                }
+                let b = body_at(x);
+                let wt = det * w;
+                for (a, &sa) in sf.iter().enumerate() {
+                    let s_wt = sa * wt;
+                    f[3 * a] += s_wt * b.x;
+                    f[3 * a + 1] += s_wt * b.y;
+                    f[3 * a + 2] += s_wt * b.z;
+                }
+            }
+            Ok(f)
+        }
+        Element::Hex8(n) => {
+            let p: [Vec3; 8] = std::array::from_fn(|i| nodes[n[i]]);
+            let mut f = vec![0.0; 24];
+            for &xi in &GAUSS_2_PTS {
+                for &eta in &GAUSS_2_PTS {
+                    for &zeta in &GAUSS_2_PTS {
+                        let (sf, dn) = hex8_shape(xi, eta, zeta);
+                        let det = jacobian_from_dn(&p, &dn).det();
+                        if det <= 0.0 {
+                            return Err(VoigtError::Mesh(
+                                "Invalid HEX8 Jacobian in centrifugal load".into(),
+                            ));
+                        }
+                        let mut x = Vec3::ZERO;
+                        for (&s, &pi) in sf.iter().zip(p.iter()) {
+                            x += pi * s;
+                        }
+                        let b = body_at(x);
+                        for (a, &sa) in sf.iter().enumerate() {
+                            let s_wt = sa * det;
+                            f[3 * a] += s_wt * b.x;
+                            f[3 * a + 1] += s_wt * b.y;
+                            f[3 * a + 2] += s_wt * b.z;
+                        }
+                    }
+                }
+            }
+            Ok(f)
+        }
+    }
+}
+
 /// Compute element scalar thermal conductivity matrix K_th and capacitance matrix C_th (1 DOF per node).
 pub fn element_thermal_matrices(
     elem: &Element,

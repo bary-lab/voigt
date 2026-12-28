@@ -384,6 +384,83 @@ pub fn static_result_to_json(
             JsonValue::Number(res.contact_iterations as f64),
         );
     }
+    if !res.anchor_reactions.is_empty() {
+        let rx_arr: Vec<JsonValue> = res
+            .anchor_reactions
+            .iter()
+            .map(|r| {
+                let mut rm = BTreeMap::new();
+                rm.insert("anchor".into(), JsonValue::String(r.anchor.clone()));
+                rm.insert("nodes".into(), JsonValue::Number(r.node_count as f64));
+                rm.insert(
+                    "force_n".into(),
+                    JsonValue::Array(vec![
+                        JsonValue::Number(round4(r.force_n.x)),
+                        JsonValue::Number(round4(r.force_n.y)),
+                        JsonValue::Number(round4(r.force_n.z)),
+                    ]),
+                );
+                rm.insert(
+                    "moment_nm".into(),
+                    JsonValue::Array(vec![
+                        JsonValue::Number(round4(r.moment_nm.x)),
+                        JsonValue::Number(round4(r.moment_nm.y)),
+                        JsonValue::Number(round4(r.moment_nm.z)),
+                    ]),
+                );
+                let w = r.wrench_6dof();
+                rm.insert(
+                    "wrench_6dof".into(),
+                    JsonValue::Array(w.iter().map(|&v| JsonValue::Number(round4(v))).collect()),
+                );
+                JsonValue::Object(rm)
+            })
+            .collect();
+        m.insert("reactions".into(), JsonValue::Array(rx_arr));
+
+        let mut eq = BTreeMap::new();
+        eq.insert(
+            "applied_force_n".into(),
+            JsonValue::Array(vec![
+                JsonValue::Number(round4(res.applied_force_sum.x)),
+                JsonValue::Number(round4(res.applied_force_sum.y)),
+                JsonValue::Number(round4(res.applied_force_sum.z)),
+            ]),
+        );
+        eq.insert(
+            "reaction_force_n".into(),
+            JsonValue::Array(vec![
+                JsonValue::Number(round4(res.reaction_force_sum.x)),
+                JsonValue::Number(round4(res.reaction_force_sum.y)),
+                JsonValue::Number(round4(res.reaction_force_sum.z)),
+            ]),
+        );
+        eq.insert(
+            "force_residual_n".into(),
+            JsonValue::Number(round6((res.applied_force_sum + res.reaction_force_sum).norm())),
+        );
+        eq.insert(
+            "applied_moment_nm".into(),
+            JsonValue::Array(vec![
+                JsonValue::Number(round4(res.applied_moment_sum.x)),
+                JsonValue::Number(round4(res.applied_moment_sum.y)),
+                JsonValue::Number(round4(res.applied_moment_sum.z)),
+            ]),
+        );
+        eq.insert(
+            "reaction_moment_nm".into(),
+            JsonValue::Array(vec![
+                JsonValue::Number(round4(res.reaction_moment_sum.x)),
+                JsonValue::Number(round4(res.reaction_moment_sum.y)),
+                JsonValue::Number(round4(res.reaction_moment_sum.z)),
+            ]),
+        );
+        eq.insert(
+            "moment_residual_nm".into(),
+            JsonValue::Number(round6((res.applied_moment_sum + res.reaction_moment_sum).norm())),
+        );
+        m.insert("equilibrium".into(), JsonValue::Object(eq));
+    }
     m.insert("solver".into(), JsonValue::String(res.solver_name.clone()));
     m.insert(
         "iterations".into(),

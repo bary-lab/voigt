@@ -1973,3 +1973,189 @@ fn golden_random_vibration_miles_equation_and_steinberg_fatigue() {
     let resp_eval = handle_mcp_message(&req_eval).unwrap().to_json_string();
     assert!(resp_eval.contains("random_vibration_psd"));
 }
+
+#[test]
+fn golden_centrifugal_rotating_bar_and_6dof_anchor_reactions() {
+    use std::f64::consts::TAU;
+    use voigt::dsl::{SimulationOutcome, execute_spec, parse_dsl};
+    use voigt::mcp::handle_mcp_message;
+    use voigt::structural::{NodeConstraint, ReactionGroup};
+
+    // 1. Exact Rotating Slender Bar benchmark across HEX8, TET4, and TET10:
+    //    x in [0, L], y in [-w/2, w/2], z in [-w/2, w/2], rotating at 15,000 RPM around Z-axis at origin.
+    //    Exact axial stress: sigma_x(x) = 0.5 * rho * omega^2 * (L^2 - x^2)
+    //    Exact tip elongation: u_x(L) = rho * omega^2 * L^3 / (3 * E)
+    //    Exact total centrifugal force: F_c = 0.5 * rho * A * omega^2 * L^2
+    let l = 0.50_f64;
+    let w = 0.01_f64;
+    let rpm = 15_000.0;
+    let omega = rpm * TAU / 60.0;
+    let mat = lookup_material("Al6061_T6").unwrap();
+
+    let u_tip_exact = mat.density * omega * omega * l.powi(3) / (3.0 * mat.youngs_modulus);
+    let sigma_root_exact = 0.5 * mat.density * omega * omega * l * l;
+    let fc_exact = 0.5 * mat.density * (w * w) * omega * omega * l * l;
+
+    let min_pt = Vec3::new(0.0, -0.5 * w, -0.5 * w);
+    let box_size = Vec3::new(l, w, w);
+    let hex_mesh = VolumeMesh::structured_hex8_box(min_pt, box_size, 20, 1, 1);
+    let tet4_mesh = VolumeMesh::structured_tet4_box(min_pt, box_size, 20, 1, 1);
+    let tet10_mesh = VolumeMesh::structured_tet10_box(min_pt, box_size, 12, 1, 1);
+
+    for (label, mesh) in [
+        ("HEX8", &hex_mesh),
+        ("TET4", &tet4_mesh),
+        ("TET10", &tet10_mesh),
+    ] {
+        let mut prob = StaticProblem::new(mat.clone());
+        let root_nodes = mesh.select_nodes(|_, p| p.x.abs() < 1e-9);
+        for &ni in &root_nodes {
+            prob.constraints.push(NodeConstraint::roller_x(ni));
+        }
+        // Minimal Y/Z rigid-body restraint on x=0 plane without restricting Poisson contraction
+        let n_pin = root_nodes
+            .iter()
+            .copied()
+            .min_by(|&a, &b| {
+                let pa = mesh.nodes[a];
+                let pb = mesh.nodes[b];
+                (pa.y * pa.y + pa.z * pa.z).total_cmp(&(pb.y * pb.y + pb.z * pb.z))
+            })
+            .unwrap();
+        prob.constraints.push(NodeConstraint::roller_y(n_pin));
+        prob.constraints.push(NodeConstraint::roller_z(n_pin));
+        // Prevent rigid roll about X-axis using a root node displaced in +Y
+        let n_roll = root_nodes
+            .iter()
+            .copied()
+            .max_by(|&a, &b| mesh.nodes[a].y.total_cmp(&mesh.nodes[b].y))
+            .unwrap();
+        prob.constraints.push(NodeConstraint::roller_z(n_roll));
+        prob.reaction_groups.push(ReactionGroup {
+            name: "hub_root".into(),
+            nodes: root_nodes.clone(),
+        });
+
+        prob.loads.push(StructuralLoad::Centrifugal {
+            omega_rad_s: omega,
+            axis: Vec3::new(0.0, 0.0, 1.0),
+            origin: Vec3::ZERO,
+        });
+
+        let res = solve_static(mesh, &prob).unwrap();
+
+        let tip_nodes = mesh.select_nodes(|_, p| (p.x - l).abs() < 1e-6);
+        let u_tip_avg = tip_nodes
+            .iter()
+            .map(|&ni| res.displacements[ni].x)
+            .sum::<f64>()
+            / tip_nodes.len() as f64;
+        let err_u = (u_tip_avg - u_tip_exact).abs() / u_tip_exact;
+
+        let s_root_avg = root_nodes
+            .iter()
+            .map(|&ni| res.nodal_stresses[ni].voigt[0])
+            .sum::<f64>()
+            / root_nodes.len() as f64;
+        let err_s = (s_root_avg - sigma_root_exact).abs() / sigma_root_exact;
+
+        let err_fc = (res.applied_force_sum.x - fc_exact).abs() / fc_exact;
+        let eq_f_err = (res.applied_force_sum + res.reaction_force_sum).norm() / fc_exact;
+
+        println!(
+            "[Centrifugal {label}] u_tip={:.5}mm (exact {:.5}mm, err={:.3}%) | sig_root={:.2}MPa (exact {:.2}MPa, err={:.2}%) | Fc={:.2}N (err={:.4}%, eq={:.2e})",
+            u_tip_avg * 1e3,
+            u_tip_exact * 1e3,
+            err_u * 100.0,
+            s_root_avg * 1e-6,
+            sigma_root_exact * 1e-6,
+            err_s * 100.0,
+            res.applied_force_sum.x,
+            err_fc * 100.0,
+            eq_f_err
+        );
+
+        assert!(err_u < 0.01, "{label} tip elongation error {:.3}% >= 1%", err_u * 100.0);
+        if label != "TET4" {
+            assert!(
+                err_s < 0.01,
+                "{label} root axial stress error {:.2}% >= 1%",
+                err_s * 100.0
+            );
+        }
+        assert!(err_fc < 1e-4, "{label} centrifugal force error {:.4}%", err_fc * 100.0);
+        assert!(eq_f_err < 1e-5, "{label} static force equilibrium error {eq_f_err:.2e}");
+        assert_eq!(res.anchor_reactions.len(), 1);
+        assert_eq!(res.anchor_reactions[0].anchor, "hub_root");
+        assert!(
+            (res.anchor_reactions[0].force_n.x + fc_exact).abs() / fc_exact < 1e-4,
+            "{label} hub_root Fx reaction mismatch"
+        );
+    }
+
+    // 2. Per-Boundary-Face 6-DOF Reaction Force & Moment Audit on Cantilever Beam (DSL + JSON + MCP eval):
+    //    Beam [0, 0.4] x [0, 0.04] x [0, 0.04], fixed at "left" (x=0), Fy = -1000 N at "right" (x=0.4m)
+    //    Exact 6-DOF reaction at "left": Fy = +1000 N, Mz = +400.0 N*m (about origin [0,0,0])!
+    let dsl_cant = r#"model "cantilever_6dof_rx" {
+  geometry: box(400mm, 40mm, 40mm)
+  mesh: hex8(size=20mm)
+  material: Al6061_T6
+  fix(face="left")
+  load(face="right", force=[0, -1000N, 0])
+  solve: static(safety_factor=2.0)
+}"#;
+    let exec_cant = execute_spec(parse_dsl(dsl_cant).unwrap(), None).unwrap();
+    let st = match &exec_cant.outcome {
+        SimulationOutcome::Static(r) => r,
+        _ => panic!("Expected Static outcome"),
+    };
+    assert_eq!(st.anchor_reactions.len(), 1);
+    let rx = &st.anchor_reactions[0];
+    assert_eq!(rx.anchor, "left");
+    let w6 = rx.wrench_6dof();
+    let err_fy = (w6[1] - 1000.0).abs();
+    let err_mz = (w6[5] - 400.0).abs();
+    let eq_f = (st.applied_force_sum + st.reaction_force_sum).norm();
+    let eq_m = (st.applied_moment_sum + st.reaction_moment_sum).norm();
+    println!(
+        "[6-DOF Reactions] anchor='{}' wrench=[Fx={:.2}N, Fy={:.2}N, Fz={:.2}N, Mx={:.2}Nm, My={:.2}Nm, Mz={:.2}Nm] | eq_F={:.2e}N eq_M={:.2e}Nm",
+        rx.anchor, w6[0], w6[1], w6[2], w6[3], w6[4], w6[5], eq_f, eq_m
+    );
+    assert!(err_fy < 1e-2, "Expected Fy=+1000N, got {:.4}N", w6[1]);
+    assert!(err_mz < 1e-2, "Expected Mz=+400Nm, got {:.4}Nm", w6[5]);
+    assert!(eq_f < 1e-3, "Global force residual {eq_f:.3e} N");
+    assert!(eq_m < 1e-3, "Global moment residual {eq_m:.3e} Nm");
+
+    // 3. Multi-anchor + spin() DSL -> MCP voigt_solve & voigt_eval JSON check
+    let dsl_spin = r#"model "spinning_rotor_bar" {
+  geometry: box(200mm, 20mm, 20mm)
+  mesh: hex8(size=20mm)
+  material: Ti_6Al_4V
+  fix(face="left")
+  fix(face="right")
+  spin(rpm=15000, axis=[0, 0, 1], origin=[0, 0, 0])
+  solve: static(safety_factor=2.0)
+}"#;
+    let escaped = dsl_spin
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n");
+    let req_solve = format!(
+        r#"{{"jsonrpc":"2.0","id":38,"method":"tools/call","params":{{"name":"voigt_solve","arguments":{{"dsl":"{escaped}"}}}}}}"#
+    );
+    let resp_solve = handle_mcp_message(&req_solve).unwrap().to_json_string();
+    assert!(!resp_solve.contains("\"isError\":true"), "MCP solve error: {resp_solve}");
+    assert!(resp_solve.contains("reactions"));
+    assert!(resp_solve.contains("wrench_6dof"));
+    assert!(resp_solve.contains("equilibrium"));
+    assert!(resp_solve.contains("left") && resp_solve.contains("right"));
+
+    let req_eval = format!(
+        r#"{{"jsonrpc":"2.0","id":39,"method":"tools/call","params":{{"name":"voigt_eval","arguments":{{"dsl":"{escaped}"}}}}}}"#
+    );
+    let resp_eval = handle_mcp_message(&req_eval).unwrap().to_json_string();
+    assert!(!resp_eval.contains("\"isError\":true"), "MCP eval error: {resp_eval}");
+    assert!(resp_eval.contains("reactions"));
+    assert!(resp_eval.contains("equilibrium_force_residual_n"));
+    assert!(resp_eval.contains("equilibrium_moment_residual_nm"));
+}

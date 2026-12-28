@@ -262,3 +262,19 @@
 - **黄金解析基准与全红线验收**：
   - 新增 `golden_random_vibration_miles_equation_and_steinberg_fatigue`：实测 Miles 方程位移 RMS `3.0708 mm` vs `3.0467 mm`（误差 **0.79%**）、加速度 `5.92 g` vs `5.86 g`（误差 **1.01%**）、零穿越频率 `21.83 Hz` vs `21.86 Hz`（误差 **0.10%**），全数远优于 `< 2.0%` 门槛，并完整打通 NASA/MIL-STD-810 DSL + MCP + 零 CDN HTML5 双对数 PSD 查看器闭环。
   - 全量验收：`#![forbid(unsafe_code)]`、生产代码 `0 unwrap/expect`、唯一外部依赖 `flate2`、`RUSTFLAGS="-D warnings" cargo clippy --all-targets -- -D warnings` 零警告、`wasm32-unknown-unknown` 零警告、`RUSTFLAGS="-D warnings" cargo test` **58/58 全绿**、`release-lite` 单文件体积 **930 KB**（`952,064 bytes`，严格 `<= 980 KB`）、`release` **1.36 MB**（`1,428,208 bytes`）。
+
+
+## v3.6.1 — 离心旋转体积载荷（`spin()`）、按边界锚点 6-DOF 支反力/力矩审计与 CI 队列优化
+- **CI 触发队列优化（`.github/workflows/ci.yml`）**：
+  - 移除 `ci.yml` 中冗余的 `tags: ["v*"]` 触发条件（保留 `branches: [main]` 与 `pull_request`），避免发版打标时与 `release.yml` 重复排队。
+- **一致离心旋转体积载荷（`src/element.rs`, `src/structural.rs`, `src/dsl.rs`, `src/topopt.rs`）**：
+  - 在 `src/element.rs` 新增精确一致高斯积分 `element_centrifugal_load`（HEX8 2×2×2、TET4 4 点、TET10 11 点），精确计算向外离心体积力 $\mathbf{f}_c(\mathbf{x}) = \rho_e \omega^2 \mathbf{r}_\perp = -\rho_e (\boldsymbol{\omega} \times (\boldsymbol{\omega} \times (\mathbf{x} - \mathbf{x}_0)))$，兼容多材料逐单元密度 $\rho_e$。
+  - 新增 `StructuralLoad::Centrifugal` 与 `.vgt` DSL `spin(rpm=15000, axis=[0, 0, 1], origin=[0, 0, 0])`，贯通线性静力学、Total Lagrangian 大变形、J2 弹塑性、SIMP 拓扑优化与 MCP 工具。
+- **按边界锚点 6 自由度支反力与力矩审计（`src/structural.rs`, `src/nonlinear.rs`, `src/plastic.rs`, `src/dsl.rs`, `src/export.rs`, `src/audit.rs`）**：
+  - 新增 `ReactionGroup`、`AnchorReaction`（`wrench_6dof: [Fx, Fy, Fz, Mx, My, Mz]`）与 `compute_anchor_reactions`（共享节点按归属组均分防重复计入，严格保证 $\sum \mathbf{R}_F + \sum \mathbf{F}_{\text{ext}} = \mathbf{0}$ 且 $\sum \mathbf{R}_M + \sum \mathbf{M}_{\text{ext}} = \mathbf{0}$）。
+  - 自动捕获 `.vgt` DSL 每个 `fix(face="...")` 命名边界锚点，在 JSON 报告（`reactions` + `equilibrium`）与 `eval` 审计（`reactions` + `equilibrium_force_residual_n` + `equilibrium_moment_residual_nm`）全量输出。
+- **黄金解析基准与全红线验收**：
+  - 新增 `golden_centrifugal_rotating_bar_and_6dof_anchor_reactions`：
+    - 15,000 RPM 高速旋转细长杆（HEX8/TET4/TET10）：端部伸长误差 **0.003% / 0.012% / 0.007%**，根部轴向应力误差 **0.08% / 0.10% / 0.11%**，总离心力误差 **0.0000%**，静力平衡残差 **`5.06e-14`**；
+    - 悬臂梁 6-DOF 锚点支反力审计：`"left"` 精确输出 `Fy = +1000.00 N`、`Mx = -20.00 N·m`、`Mz = +400.00 N·m`，力/力矩平衡残差 **`2.24e-9 N` / `6.85e-10 N·m`**，并打通双锚点 `spin()` + MCP `voigt_solve`/`voigt_eval` 闭环。
+  - 全量验收：`#![forbid(unsafe_code)]`、`PRODUCTION_UNWRAP_EXPECT_COUNT=0`、唯一依赖 `flate2`、`cargo clippy --all-targets -- -D warnings` 零警告、`wasm32-unknown-unknown` 零警告、`cargo test` **59/59 全绿**、`release-lite` **946 KB**（`968,640 bytes`，严格 `<= 995 KB`）、`release` **1.38 MB**（`1,444,720 bytes`）。
