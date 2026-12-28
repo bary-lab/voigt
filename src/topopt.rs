@@ -320,31 +320,30 @@ pub fn run_topology_optimization(
 
         // Assemble scaled stiffness K(rho_phys) directly into pre-built CSR pattern (zero triplet overhead!)
         let mut values = vec![0.0_f64; nnz];
-        for (ei, elem) in mesh.elements.iter().enumerate() {
-            let scale = e_min_ratio + rho_phys[ei].powf(p) * (1.0 - e_min_ratio);
-            let ke = &ke_list[ei];
+        for (((elem, &rp), ke), sc) in mesh
+            .elements
+            .iter()
+            .zip(rho_phys.iter())
+            .zip(ke_list.iter())
+            .zip(elem_scatter.iter())
+        {
+            let scale = e_min_ratio + rp.powf(p) * (1.0 - e_min_ratio);
             let en = elem.nodes();
             let m = en.len();
             let dim = 3 * m;
-            let sc = &elem_scatter[ei];
-            for (a, &na) in en.iter().enumerate() {
-                let r0_base = base_row_ptr[3 * na];
-                let r1_base = base_row_ptr[3 * na + 1];
-                let r2_base = base_row_ptr[3 * na + 2];
-                for b in 0..m {
-                    let c_off = sc[a * m + b];
-                    let k0 = (3 * a) * dim + 3 * b;
-                    let k1 = (3 * a + 1) * dim + 3 * b;
-                    let k2 = (3 * a + 2) * dim + 3 * b;
-                    values[r0_base + c_off] += ke[k0] * scale;
-                    values[r0_base + c_off + 1] += ke[k0 + 1] * scale;
-                    values[r0_base + c_off + 2] += ke[k0 + 2] * scale;
-                    values[r1_base + c_off] += ke[k1] * scale;
-                    values[r1_base + c_off + 1] += ke[k1 + 1] * scale;
-                    values[r1_base + c_off + 2] += ke[k1 + 2] * scale;
-                    values[r2_base + c_off] += ke[k2] * scale;
-                    values[r2_base + c_off + 1] += ke[k2 + 1] * scale;
-                    values[r2_base + c_off + 2] += ke[k2 + 2] * scale;
+            for (a, (&na, sc_row)) in en.iter().zip(sc.chunks_exact(m)).enumerate() {
+                for (b, &c_off) in sc_row.iter().enumerate() {
+                    crate::sparse::scatter_3x3_scaled(
+                        &mut values,
+                        &base_row_ptr,
+                        na,
+                        c_off,
+                        ke,
+                        a,
+                        b,
+                        dim,
+                        scale,
+                    );
                 }
             }
         }
@@ -395,24 +394,19 @@ pub fn run_topology_optimization(
                 let en = mesh.elements[ei].nodes();
                 let dim = 3 * en.len();
                 let mut ue = [0.0_f64; 30];
-                for (a, &na) in en.iter().enumerate() {
-                    ue[3 * a] = u[3 * na];
-                    ue[3 * a + 1] = u[3 * na + 1];
-                    ue[3 * a + 2] = u[3 * na + 2];
+                for (&na, dst) in en.iter().zip(ue.chunks_exact_mut(3)) {
+                    dst.copy_from_slice(&u[3 * na..3 * na + 3]);
                 }
                 let ke = &ke_list[ei];
                 let mut ce = 0.0;
-                for r in 0..dim {
-                    let ur = ue[r];
-                    let mut row_dot = 0.0;
-                    for (c, &uc) in ue.iter().enumerate().take(dim) {
-                        row_dot += ke[r * dim + c] * uc;
-                    }
+                for (&ur, row) in ue.iter().take(dim).zip(ke.chunks_exact(dim)) {
+                    let row_dot: f64 = row.iter().zip(ue.iter().take(dim)).map(|(&k, &uc)| k * uc).sum();
                     ce += ur * row_dot;
                 }
-                let scale = e_min_ratio + rho_phys[ei].powf(p) * (1.0 - e_min_ratio);
+                let rp = rho_phys[ei];
+                let scale = e_min_ratio + rp.powf(p) * (1.0 - e_min_ratio);
                 local_c += scale * ce;
-                local_dc.push(-p * rho_phys[ei].powf(p - 1.0) * (1.0 - e_min_ratio) * ce);
+                local_dc.push(-p * rp.powf(p - 1.0) * (1.0 - e_min_ratio) * ce);
             }
             (local_c, local_dc)
         });
@@ -426,7 +420,12 @@ pub fn run_topology_optimization(
         // Exact chain rule through Heaviside + density filter
         let mut dc_filt = vec![0.0; n_elem];
         let mut dv_filt = vec![0.0; n_elem];
-        for (ei, nbrs) in filter_transpose.iter().enumerate() {
+        for (((nbrs, dc_slot), dv_slot), &vol_e) in filter_transpose
+            .iter()
+            .zip(dc_filt.iter_mut())
+            .zip(dv_filt.iter_mut())
+            .zip(elem_vols.iter())
+        {
             let mut sum_c = 0.0;
             let mut sum_v = 0.0;
             for &(ef, w) in nbrs {
@@ -436,8 +435,8 @@ pub fn run_topology_optimization(
                     sum_v += w * elem_vols[ef] * dh;
                 }
             }
-            dc_filt[ei] = sum_c;
-            dv_filt[ei] = sum_v.max(elem_vols[ei] * 1e-8);
+            *dc_slot = sum_c;
+            *dv_slot = sum_v.max(vol_e * 1e-8);
         }
 
         // Optimality Criteria (OC) bisection update enforcing exact Heaviside physical volume fraction
@@ -450,18 +449,29 @@ pub fn run_topology_optimization(
 
         while (l2 - l1) / (l1 + l2 + 1e-18) > 1e-4 {
             let lmid = 0.5 * (l1 + l2);
-            for ei in 0..n_elem {
-                if passive_solid[ei] {
-                    rho_new[ei] = 1.0;
+            for ((((rn, &r_old), &pass), &dcf), &dvf) in rho_new
+                .iter_mut()
+                .zip(rho.iter())
+                .zip(passive_solid.iter())
+                .zip(dc_filt.iter())
+                .zip(dv_filt.iter())
+            {
+                *rn = if pass {
+                    1.0
                 } else {
-                    let b_e = (-dc_filt[ei] / (lmid * dv_filt[ei]).max(1e-30)).max(1e-12);
-                    rho_new[ei] = (rho[ei] * b_e.sqrt())
-                        .clamp((rho[ei] - move_lim).max(rho_min), (rho[ei] + move_lim).min(1.0));
-                }
+                    let b_e = (-dcf / (lmid * dvf).max(1e-30)).max(1e-12);
+                    (r_old * b_e.sqrt())
+                        .clamp((r_old - move_lim).max(rho_min), (r_old + move_lim).min(1.0))
+                };
             }
             let mut cur_vol = 0.0;
-            for (ei, nbrs) in filter_nbrs.iter().enumerate() {
-                let rp = if passive_solid[ei] {
+            for (((nbrs, &pass), rpc), &vol_e) in filter_nbrs
+                .iter()
+                .zip(passive_solid.iter())
+                .zip(rho_phys_cand.iter_mut())
+                .zip(elem_vols.iter())
+            {
+                let rp = if pass {
                     1.0
                 } else {
                     let mut val = 0.0;
@@ -470,8 +480,8 @@ pub fn run_topology_optimization(
                     }
                     heaviside(val.clamp(rho_min, 1.0), beta).0
                 };
-                rho_phys_cand[ei] = rp;
-                cur_vol += rp * elem_vols[ei];
+                *rpc = rp;
+                cur_vol += rp * vol_e;
             }
             if cur_vol > target_vol {
                 l1 = lmid;
@@ -482,9 +492,14 @@ pub fn run_topology_optimization(
 
         let mut max_chg = 0.0_f64;
         let mut vf_sum = 0.0;
-        for ei in 0..n_elem {
-            max_chg = max_chg.max((rho_new[ei] - rho[ei]).abs());
-            vf_sum += rho_phys_cand[ei] * elem_vols[ei];
+        for (((&rn, &ro), &rpc), &vol_e) in rho_new
+            .iter()
+            .zip(rho.iter())
+            .zip(rho_phys_cand.iter())
+            .zip(elem_vols.iter())
+        {
+            max_chg = max_chg.max((rn - ro).abs());
+            vf_sum += rpc * vol_e;
         }
         rho = rho_new;
         rho_phys = rho_phys_cand;

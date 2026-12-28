@@ -127,7 +127,11 @@ impl TriMesh {
         if data.len() < 84 {
             return Err(VoigtError::geom("Binary STL shorter than 84 bytes"));
         }
-        let n_tri = u32::from_le_bytes([data[80], data[81], data[82], data[83]]) as usize;
+        let n_tri = u32::from_le_bytes(
+            data[80..84]
+                .try_into()
+                .map_err(|_| VoigtError::geom("Invalid STL triangle count"))?,
+        ) as usize;
         let needed = 84usize
             .checked_add(n_tri.checked_mul(50).ok_or_else(|| {
                 VoigtError::geom("Binary STL triangle count overflow")
@@ -139,24 +143,20 @@ impl TriMesh {
                 data.len()
             )));
         }
-        let mut raw_tris = Vec::with_capacity(n_tri);
-        for i in 0..n_tri {
-            let off = 84 + i * 50;
-            let read_v = |o: usize| -> Result<Vec3> {
-                let x = f32::from_le_bytes([data[o], data[o + 1], data[o + 2], data[o + 3]]) as f64;
-                let y =
-                    f32::from_le_bytes([data[o + 4], data[o + 5], data[o + 6], data[o + 7]]) as f64;
-                let z = f32::from_le_bytes([data[o + 8], data[o + 9], data[o + 10], data[o + 11]])
-                    as f64;
-                if !(x.is_finite() && y.is_finite() && z.is_finite()) {
+        let read_v = |rec: &[u8]| -> Result<Vec3> {
+            let mut xyz = [0.0_f64; 3];
+            for (dst, chunk) in xyz.iter_mut().zip(rec.chunks_exact(4)) {
+                let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as f64;
+                if !v.is_finite() {
                     return Err(VoigtError::geom("Non-finite vertex coordinate in binary STL"));
                 }
-                Ok(Vec3::new(x, y, z))
-            };
-            let v0 = read_v(off + 12)?;
-            let v1 = read_v(off + 24)?;
-            let v2 = read_v(off + 36)?;
-            raw_tris.push([v0, v1, v2]);
+                *dst = v;
+            }
+            Ok(Vec3::new(xyz[0], xyz[1], xyz[2]))
+        };
+        let mut raw_tris = Vec::with_capacity(n_tri);
+        for rec in data[84..needed].chunks_exact(50) {
+            raw_tris.push([read_v(&rec[12..24])?, read_v(&rec[24..36])?, read_v(&rec[36..48])?]);
         }
         Ok(Self::from_unindexed_triangles(&raw_tris, 1e-7))
     }
@@ -182,8 +182,8 @@ impl TriMesh {
                         return Err(VoigtError::geom("Non-finite ASCII STL vertex"));
                     }
                     cur.push(Vec3::new(x, y, z));
-                    if cur.len() == 3 {
-                        raw_tris.push([cur[0], cur[1], cur[2]]);
+                    if let &[a, b, c] = cur.as_slice() {
+                        raw_tris.push([a, b, c]);
                         cur.clear();
                     }
                 }
@@ -289,10 +289,13 @@ impl TriMesh {
                                 .map_err(|_| VoigtError::geom("Invalid OBJ vertex"))
                         })
                         .collect::<Result<Vec<_>>>()?;
-                    if coords.len() < 3 || !coords.iter().all(|c| c.is_finite()) {
+                    let &[x, y, z] = coords.as_slice() else {
+                        return Err(VoigtError::geom("Malformed OBJ vertex line"));
+                    };
+                    if !(x.is_finite() && y.is_finite() && z.is_finite()) {
                         return Err(VoigtError::geom("Malformed OBJ vertex line"));
                     }
-                    vertices.push(Vec3::new(coords[0], coords[1], coords[2]));
+                    vertices.push(Vec3::new(x, y, z));
                 }
                 Some("f") => {
                     let mut idx_list = Vec::new();
@@ -317,9 +320,9 @@ impl TriMesh {
                         }
                         idx_list.push(vid);
                     }
-                    if idx_list.len() >= 3 {
-                        for i in 1..(idx_list.len() - 1) {
-                            triangles.push([idx_list[0], idx_list[i], idx_list[i + 1]]);
+                    if let Some((&v0, rest)) = idx_list.split_first() {
+                        for w in rest.windows(2) {
+                            triangles.push([v0, w[0], w[1]]);
                         }
                     }
                 }

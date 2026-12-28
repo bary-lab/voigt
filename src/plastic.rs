@@ -13,7 +13,7 @@ use crate::sparse::CsrMatrix;
 use crate::structural::{
     ElasticFoundation, LinearSolverChoice, NodeConstraint, PreparedLinearSolver, ReactionGroup,
     StaticResult, StructuralLoad, assemble_foundation_stiffness, assemble_structural_rhs,
-    compute_anchor_reactions, solve_linear_system,
+    solve_linear_system,
 };
 
 /// Configuration for 3D J2 Von Mises Elasto-Plastic incremental Newton-Raphson solver.
@@ -280,12 +280,7 @@ fn precompute_kinematics(
     for elem in &mesh.elements {
         match *elem {
             Element::Tet4(n) => {
-                let p = [
-                    mesh.nodes[n[0]],
-                    mesh.nodes[n[1]],
-                    mesh.nodes[n[2]],
-                    mesh.nodes[n[3]],
-                ];
+                let p = crate::element::tet4_pts(&mesh.nodes, n);
                 let dn_ref = [
                     [-1.0, -1.0, -1.0],
                     [1.0, 0.0, 0.0],
@@ -313,7 +308,7 @@ fn precompute_kinematics(
                 total_vol += vol;
             }
             Element::Tet10(n) => {
-                let p: [Vec3; 10] = std::array::from_fn(|i| mesh.nodes[n[i]]);
+                let p = crate::element::tet10_pts(&mesh.nodes, n);
                 let mut weights = Vec::with_capacity(4);
                 let mut all_grads = Vec::with_capacity(4);
                 let mut vol = 0.0;
@@ -343,7 +338,7 @@ fn precompute_kinematics(
                 total_vol += vol;
             }
             Element::Hex8(n) => {
-                let p: [Vec3; 8] = std::array::from_fn(|i| mesh.nodes[n[i]]);
+                let p = crate::element::hex8_pts(&mesh.nodes, n);
                 let mut weights = Vec::with_capacity(8);
                 let mut all_grads = Vec::with_capacity(8);
                 let mut vol = 0.0;
@@ -621,21 +616,21 @@ fn assemble_tangent_and_fint(
                     *dst += src;
                 }
                 let nbrs_a = &node_nbrs[na];
-                let rows = [row_ptr[3 * na], row_ptr[3 * na + 1], row_ptr[3 * na + 2]];
                 for (b, &nb) in en.iter().enumerate() {
                     let Ok(pos) = nbrs_a.binary_search(&nb) else {
                         continue;
                     };
-                    let c_off = 3 * pos;
-                    for (ri, &base_r) in rows.iter().enumerate() {
-                        let rk = (3 * a + ri) * dim + 3 * b;
-                        for (dst, &src) in values[base_r + c_off..base_r + c_off + 3]
-                            .iter_mut()
-                            .zip(&ke[rk..rk + 3])
-                        {
-                            *dst += src;
-                        }
-                    }
+                    crate::sparse::scatter_3x3_scaled(
+                        &mut values,
+                        row_ptr,
+                        na,
+                        3 * pos,
+                        &ke,
+                        a,
+                        b,
+                        dim,
+                        1.0,
+                    );
                 }
             }
             for (gp_idx, st_new, sigma) in gp_out {
@@ -791,9 +786,14 @@ pub fn solve_plastic(mesh: &VolumeMesh, problem: &PlasticProblem) -> Result<Plas
             }
 
             let mut residual = vec![0.0; n_dof];
-            for dof in 0..n_dof {
-                if fixed_map[dof].is_none() {
-                    residual[dof] = f_target[dof] - f_int[dof];
+            for (((res_i, &fm), &ft), &fi) in residual
+                .iter_mut()
+                .zip(fixed_map.iter())
+                .zip(f_target.iter())
+                .zip(f_int.iter())
+            {
+                if fm.is_none() {
+                    *res_i = ft - fi;
                 }
             }
             let r_norm = norm2(&residual);
@@ -824,11 +824,12 @@ pub fn solve_plastic(mesh: &VolumeMesh, problem: &PlasticProblem) -> Result<Plas
             match solve_res {
                 Ok((_, _, name)) => {
                     last_solver_name = format!("Newton-Raphson J2 ({name})");
-                    for dof in 0..n_dof {
-                        if let Some(v) = fixed_map[dof] {
-                            u_trial[dof] = lam * v;
+                    for ((ut, &fm), &dui) in u_trial.iter_mut().zip(fixed_map.iter()).zip(du.iter())
+                    {
+                        if let Some(v) = fm {
+                            *ut = lam * v;
                         } else {
-                            u_trial[dof] += du[dof];
+                            *ut += dui;
                         }
                     }
                 }
@@ -858,9 +859,13 @@ pub fn solve_plastic(mesh: &VolumeMesh, problem: &PlasticProblem) -> Result<Plas
                     }
                 }
                 let mut r_sq = 0.0;
-                for dof in 0..n_dof {
-                    if fixed_map[dof].is_none() {
-                        let d = f_target[dof] - f_int_end[dof];
+                for ((&fm, &ft), &fi) in fixed_map
+                    .iter()
+                    .zip(f_target.iter())
+                    .zip(f_int_end.iter())
+                {
+                    if fm.is_none() {
+                        let d = ft - fi;
                         r_sq += d * d;
                     }
                 }
@@ -903,9 +908,8 @@ pub fn solve_plastic(mesh: &VolumeMesh, problem: &PlasticProblem) -> Result<Plas
         last_rel_res = step_rel;
 
         let mut step_max_disp = 0.0_f64;
-        for i in 0..n_nodes {
-            let mag = Vec3::new(u[3 * i], u[3 * i + 1], u[3 * i + 2]).norm();
-            step_max_disp = step_max_disp.max(mag);
+        for ch in u.chunks_exact(3) {
+            step_max_disp = step_max_disp.max(Vec3::new(ch[0], ch[1], ch[2]).norm());
         }
         let step_max_vm = final_gp_stresses
             .iter()
@@ -927,57 +931,23 @@ pub fn solve_plastic(mesh: &VolumeMesh, problem: &PlasticProblem) -> Result<Plas
     let solve_time_ms = t_solve.elapsed_ms();
 
     // Post-process displacements, stresses, equivalent plastic strain, reactions, and ZZ error
-    let mut displacements = Vec::with_capacity(n_nodes);
-    let mut max_disp = 0.0;
-    let mut max_disp_node = 0usize;
-    for i in 0..n_nodes {
-        let d = Vec3::new(u[3 * i], u[3 * i + 1], u[3 * i + 2]);
-        let mag = d.norm();
-        if mag > max_disp {
-            max_disp = mag;
-            max_disp_node = i;
-        }
-        displacements.push(d);
-    }
-
-    let mut applied_sum = Vec3::ZERO;
-    let mut applied_moment_sum = Vec3::ZERO;
-    let mut reaction_sum = Vec3::ZERO;
-    let mut reaction_moment_sum = Vec3::ZERO;
-    let mut nodal_reactions = vec![Vec3::ZERO; n_nodes];
-    let mut is_reaction_node = vec![false; n_nodes];
-    let mut compliance = 0.0;
-    for i in 0..n_nodes {
-        let fi_ext = Vec3::new(f_ext[3 * i], f_ext[3 * i + 1], f_ext[3 * i + 2]);
-        applied_sum += fi_ext;
-        applied_moment_sum += mesh.nodes[i].cross(fi_ext);
-        let mut r_node = Vec3::ZERO;
-        let mut any_rx = false;
-        for axis in 0..3 {
-            let dof = 3 * i + axis;
-            compliance += u[dof] * f_ext[dof];
-            if fixed_map[dof].is_some() {
-                let r = final_f_int[dof] - f_ext[dof];
-                any_rx = true;
-                match axis {
-                    0 => r_node.x = r,
-                    1 => r_node.y = r,
-                    _ => r_node.z = r,
-                }
-            }
-        }
-        if any_rx {
-            is_reaction_node[i] = true;
-            nodal_reactions[i] = r_node;
-            reaction_sum += r_node;
-            reaction_moment_sum += mesh.nodes[i].cross(r_node);
-        }
-    }
     let no_contact = vec![false; n_nodes];
-    let anchor_reactions = compute_anchor_reactions(
+    let crate::structural::DispReactionSummary {
+        displacements,
+        max_disp,
+        max_disp_node,
+        applied_sum,
+        applied_moment_sum,
+        reaction_sum,
+        reaction_moment_sum,
+        compliance,
+        anchor_reactions,
+    } = crate::structural::compute_displacements_and_reactions(
         &mesh.nodes,
-        &nodal_reactions,
-        &is_reaction_node,
+        &u,
+        &f_ext,
+        &final_f_int,
+        &fixed_map,
         &no_contact,
         &problem.reaction_groups,
     );
@@ -1591,11 +1561,10 @@ pub fn solve_creep(mesh: &VolumeMesh, problem: &CreepProblem) -> Result<CreepRes
     let mut gp_sig = recover_gp_stress(&u, &eps_c);
 
     let max_u_mag = |u_vec: &[f64]| -> f64 {
-        let mut m = 0.0_f64;
-        for i in 0..n_nodes {
-            m = m.max(Vec3::new(u_vec[3 * i], u_vec[3 * i + 1], u_vec[3 * i + 2]).norm());
-        }
-        m
+        u_vec
+            .chunks_exact(3)
+            .map(|c| Vec3::new(c[0], c[1], c[2]).norm())
+            .fold(0.0_f64, f64::max)
     };
     let max_vm_gp = |sigs: &[[f64; 6]]| -> f64 {
         sigs.iter()
@@ -1646,29 +1615,34 @@ pub fn solve_creep(mesh: &VolumeMesh, problem: &CreepProblem) -> Result<CreepRes
             let mut sig_next = gp_sig.clone();
             let mut u_next = u.clone();
             for _iter in 0..16 {
-                for g in 0..total_gp {
-                    let s0 = gp_sig[g];
-                    let s1 = sig_next[g];
+                for (((((&s0, &s1), &a_eff), &ec0), &eq0), (tec, teq)) in gp_sig
+                    .iter()
+                    .zip(sig_next.iter())
+                    .zip(gp_a_eff.iter())
+                    .zip(eps_c.iter())
+                    .zip(eq_c.iter())
+                    .zip(trial_eps_c.iter_mut().zip(trial_eq_c.iter_mut()))
+                {
                     let sm: [f64; 6] = std::array::from_fn(|k| 0.5 * (s0[k] + s1[k]));
                     let p_m = (sm[0] + sm[1] + sm[2]) / 3.0;
                     let dev = [sm[0] - p_m, sm[1] - p_m, sm[2] - p_m, sm[3], sm[4], sm[5]];
                     let q_m = StressTensor::from_voigt(sm).von_mises();
-                    if q_m > 1e-3 && gp_a_eff[g] > 0.0 {
-                        let d_eq = gp_a_eff[g] * q_m.powf(n_exp) * dt_sub;
+                    if q_m > 1e-3 && a_eff > 0.0 {
+                        let d_eq = a_eff * q_m.powf(n_exp) * dt_sub;
                         let fac_n = 1.5 * d_eq / q_m;
                         let fac_s = 3.0 * d_eq / q_m;
-                        trial_eps_c[g] = [
-                            eps_c[g][0] + fac_n * dev[0],
-                            eps_c[g][1] + fac_n * dev[1],
-                            eps_c[g][2] + fac_n * dev[2],
-                            eps_c[g][3] + fac_s * dev[3],
-                            eps_c[g][4] + fac_s * dev[4],
-                            eps_c[g][5] + fac_s * dev[5],
+                        *tec = [
+                            ec0[0] + fac_n * dev[0],
+                            ec0[1] + fac_n * dev[1],
+                            ec0[2] + fac_n * dev[2],
+                            ec0[3] + fac_s * dev[3],
+                            ec0[4] + fac_s * dev[4],
+                            ec0[5] + fac_s * dev[5],
                         ];
-                        trial_eq_c[g] = eq_c[g] + d_eq;
+                        *teq = eq0 + d_eq;
                     } else {
-                        trial_eps_c[g] = eps_c[g];
-                        trial_eq_c[g] = eq_c[g];
+                        *tec = ec0;
+                        *teq = eq0;
                     }
                 }
                 let fc = assemble_fc(&trial_eps_c);
@@ -1708,58 +1682,25 @@ pub fn solve_creep(mesh: &VolumeMesh, problem: &CreepProblem) -> Result<CreepRes
     let solve_time_ms = t_solve.elapsed_ms();
 
     // Post-process displacements, stresses, nodal creep strains, reactions & ZZ error
-    let mut displacements = Vec::with_capacity(n_nodes);
-    let mut max_disp = 0.0_f64;
-    let mut max_disp_node = 0usize;
-    for i in 0..n_nodes {
-        let d = Vec3::new(u[3 * i], u[3 * i + 1], u[3 * i + 2]);
-        let mag = d.norm();
-        if mag > max_disp {
-            max_disp = mag;
-            max_disp_node = i;
-        }
-        displacements.push(d);
-    }
-
     let final_fc = assemble_fc(&eps_c);
     let ku = k_struct.mul_vec(&u);
-    let mut applied_sum = Vec3::ZERO;
-    let mut applied_moment_sum = Vec3::ZERO;
-    let mut reaction_sum = Vec3::ZERO;
-    let mut reaction_moment_sum = Vec3::ZERO;
-    let mut nodal_reactions = vec![Vec3::ZERO; n_nodes];
-    let mut is_reaction_node = vec![false; n_nodes];
-    let mut compliance = 0.0;
-    for i in 0..n_nodes {
-        let fi_ext = Vec3::new(f_ext[3 * i], f_ext[3 * i + 1], f_ext[3 * i + 2]);
-        applied_sum += fi_ext;
-        applied_moment_sum += mesh.nodes[i].cross(fi_ext);
-        let mut r_node = Vec3::ZERO;
-        let mut any_rx = false;
-        for axis in 0..3 {
-            let dof = 3 * i + axis;
-            compliance += u[dof] * f_ext[dof];
-            if fixed_map[dof].is_some() || is_found_node[i] {
-                let r = (ku[dof] - final_fc[dof]) - f_ext[dof];
-                any_rx = true;
-                match axis {
-                    0 => r_node.x = r,
-                    1 => r_node.y = r,
-                    _ => r_node.z = r,
-                }
-            }
-        }
-        if any_rx {
-            is_reaction_node[i] = true;
-            nodal_reactions[i] = r_node;
-            reaction_sum += r_node;
-            reaction_moment_sum += mesh.nodes[i].cross(r_node);
-        }
-    }
-    let anchor_reactions = compute_anchor_reactions(
+    let f_int_creep: Vec<f64> = ku.iter().zip(final_fc.iter()).map(|(&a, &b)| a - b).collect();
+    let crate::structural::DispReactionSummary {
+        displacements,
+        max_disp,
+        max_disp_node,
+        applied_sum,
+        applied_moment_sum,
+        reaction_sum,
+        reaction_moment_sum,
+        compliance,
+        anchor_reactions,
+    } = crate::structural::compute_displacements_and_reactions(
         &mesh.nodes,
-        &nodal_reactions,
-        &is_reaction_node,
+        &u,
+        &f_ext,
+        &f_int_creep,
+        &fixed_map,
         &is_found_node,
         &problem.reaction_groups,
     );

@@ -10,8 +10,7 @@ use crate::plastic::build_nodal_csr_pattern;
 use crate::sparse::CsrMatrix;
 use crate::structural::{
     ElasticFoundation, LinearSolverChoice, NodeConstraint, ReactionGroup, StaticResult,
-    StructuralLoad, assemble_foundation_stiffness, assemble_structural_rhs,
-    compute_anchor_reactions, solve_linear_system,
+    StructuralLoad, assemble_foundation_stiffness, assemble_structural_rhs, solve_linear_system,
 };
 
 /// Finite-strain hyperelastic / nonlinear constitutive model for Total Lagrangian FEA.
@@ -173,12 +172,7 @@ fn precompute_tl_kinematics(mesh: &VolumeMesh) -> Result<(Vec<TlElemKinematics>,
     for elem in &mesh.elements {
         match *elem {
             Element::Tet4(n) => {
-                let p = [
-                    mesh.nodes[n[0]],
-                    mesh.nodes[n[1]],
-                    mesh.nodes[n[2]],
-                    mesh.nodes[n[3]],
-                ];
+                let p = crate::element::tet4_pts(&mesh.nodes, n);
                 let dn_ref = [
                     [-1.0, -1.0, -1.0],
                     [1.0, 0.0, 0.0],
@@ -205,7 +199,7 @@ fn precompute_tl_kinematics(mesh: &VolumeMesh) -> Result<(Vec<TlElemKinematics>,
                 total_vol += vol;
             }
             Element::Tet10(n) => {
-                let p: [Vec3; 10] = std::array::from_fn(|i| mesh.nodes[n[i]]);
+                let p = crate::element::tet10_pts(&mesh.nodes, n);
                 let mut weights0 = Vec::with_capacity(4);
                 let mut grads0 = Vec::with_capacity(4);
                 let mut vol = 0.0;
@@ -234,7 +228,7 @@ fn precompute_tl_kinematics(mesh: &VolumeMesh) -> Result<(Vec<TlElemKinematics>,
                 total_vol += vol;
             }
             Element::Hex8(n) => {
-                let p: [Vec3; 8] = std::array::from_fn(|i| mesh.nodes[n[i]]);
+                let p = crate::element::hex8_pts(&mesh.nodes, n);
                 let mut weights0 = Vec::with_capacity(8);
                 let mut grads0 = Vec::with_capacity(8);
                 let mut vol = 0.0;
@@ -624,31 +618,25 @@ fn assemble_tl_system(
             let en = mesh.elements[ei].nodes();
             let dim = 3 * en.len();
             for (a, &na) in en.iter().enumerate() {
-                f_int[3 * na] += fe[3 * a];
-                f_int[3 * na + 1] += fe[3 * a + 1];
-                f_int[3 * na + 2] += fe[3 * a + 2];
-
+                for (dst, &fv) in f_int[3 * na..3 * na + 3].iter_mut().zip(fe[3 * a..3 * a + 3].iter()) {
+                    *dst += fv;
+                }
                 let nbrs_a = &node_nbrs[na];
-                let base_r0 = row_ptr[3 * na];
-                let base_r1 = row_ptr[3 * na + 1];
-                let base_r2 = row_ptr[3 * na + 2];
                 for (b, &nb) in en.iter().enumerate() {
                     let Ok(pos) = nbrs_a.binary_search(&nb) else {
                         continue;
                     };
-                    let c_off = 3 * pos;
-                    let r0 = (3 * a) * dim + 3 * b;
-                    let r1 = (3 * a + 1) * dim + 3 * b;
-                    let r2 = (3 * a + 2) * dim + 3 * b;
-                    values[base_r0 + c_off] += ke[r0];
-                    values[base_r0 + c_off + 1] += ke[r0 + 1];
-                    values[base_r0 + c_off + 2] += ke[r0 + 2];
-                    values[base_r1 + c_off] += ke[r1];
-                    values[base_r1 + c_off + 1] += ke[r1 + 1];
-                    values[base_r1 + c_off + 2] += ke[r1 + 2];
-                    values[base_r2 + c_off] += ke[r2];
-                    values[base_r2 + c_off + 1] += ke[r2 + 1];
-                    values[base_r2 + c_off + 2] += ke[r2 + 2];
+                    crate::sparse::scatter_3x3_scaled(
+                        &mut values,
+                        row_ptr,
+                        na,
+                        3 * pos,
+                        &ke,
+                        a,
+                        b,
+                        dim,
+                        1.0,
+                    );
                 }
             }
             for (gp_idx, c_sig) in gp_out {
@@ -851,9 +839,14 @@ pub fn solve_nonlinear_static(
             }
 
             let mut residual = vec![0.0; n_dof];
-            for dof in 0..n_dof {
-                if fixed_map[dof].is_none() {
-                    residual[dof] = f_target[dof] - asm.f_int[dof];
+            for (((res_i, &fm), &ft), &fi) in residual
+                .iter_mut()
+                .zip(fixed_map.iter())
+                .zip(f_target.iter())
+                .zip(asm.f_int.iter())
+            {
+                if fm.is_none() {
+                    *res_i = ft - fi;
                 }
             }
             let r_norm = norm2(&residual);
@@ -879,11 +872,12 @@ pub fn solve_nonlinear_static(
             ) {
                 Ok((_, _, name)) => {
                     last_solver_name = format!("Total-Lagrangian NR ({name})");
-                    for dof in 0..n_dof {
-                        if let Some(v) = fixed_map[dof] {
-                            u_trial[dof] = lam * v;
+                    for ((ut, &fm), &dui) in u_trial.iter_mut().zip(fixed_map.iter()).zip(du.iter())
+                    {
+                        if let Some(v) = fm {
+                            *ut = lam * v;
                         } else {
-                            u_trial[dof] += du[dof];
+                            *ut += dui;
                         }
                     }
                 }
@@ -904,9 +898,13 @@ pub fn solve_nonlinear_static(
                     }
                 }
                 let mut r_sq = 0.0;
-                for dof in 0..n_dof {
-                    if fixed_map[dof].is_none() {
-                        let diff = f_target[dof] - asm_end.f_int[dof];
+                for ((&fm, &ft), &fi) in fixed_map
+                    .iter()
+                    .zip(f_target.iter())
+                    .zip(asm_end.f_int.iter())
+                {
+                    if fm.is_none() {
+                        let diff = ft - fi;
                         r_sq += diff * diff;
                     }
                 }
@@ -955,9 +953,8 @@ pub fn solve_nonlinear_static(
         last_rel_res = step_rel;
 
         let mut step_max_disp = 0.0_f64;
-        for i in 0..n_nodes {
-            step_max_disp =
-                step_max_disp.max(Vec3::new(u[3 * i], u[3 * i + 1], u[3 * i + 2]).norm());
+        for ch in u.chunks_exact(3) {
+            step_max_disp = step_max_disp.max(Vec3::new(ch[0], ch[1], ch[2]).norm());
         }
         let step_max_vm = final_gp_cauchy
             .iter()
@@ -978,57 +975,23 @@ pub fn solve_nonlinear_static(
     let solve_time_ms = t_solve.elapsed_ms();
 
     // Post-process displacements, reactions, Cauchy stresses, Tsai-Wu & ZZ error
-    let mut displacements = Vec::with_capacity(n_nodes);
-    let mut max_disp = 0.0;
-    let mut max_disp_node = 0usize;
-    for i in 0..n_nodes {
-        let d = Vec3::new(u[3 * i], u[3 * i + 1], u[3 * i + 2]);
-        let mag = d.norm();
-        if mag > max_disp {
-            max_disp = mag;
-            max_disp_node = i;
-        }
-        displacements.push(d);
-    }
-
-    let mut applied_sum = Vec3::ZERO;
-    let mut applied_moment_sum = Vec3::ZERO;
-    let mut reaction_sum = Vec3::ZERO;
-    let mut reaction_moment_sum = Vec3::ZERO;
-    let mut nodal_reactions = vec![Vec3::ZERO; n_nodes];
-    let mut is_reaction_node = vec![false; n_nodes];
-    let mut compliance = 0.0;
-    for i in 0..n_nodes {
-        let fi_ext = Vec3::new(f_ext[3 * i], f_ext[3 * i + 1], f_ext[3 * i + 2]);
-        applied_sum += fi_ext;
-        applied_moment_sum += mesh.nodes[i].cross(fi_ext);
-        let mut r_node = Vec3::ZERO;
-        let mut any_rx = false;
-        for axis in 0..3 {
-            let dof = 3 * i + axis;
-            compliance += u[dof] * f_ext[dof];
-            if fixed_map[dof].is_some() {
-                let r = final_f_int[dof] - f_ext[dof];
-                any_rx = true;
-                match axis {
-                    0 => r_node.x = r,
-                    1 => r_node.y = r,
-                    _ => r_node.z = r,
-                }
-            }
-        }
-        if any_rx {
-            is_reaction_node[i] = true;
-            nodal_reactions[i] = r_node;
-            reaction_sum += r_node;
-            reaction_moment_sum += mesh.nodes[i].cross(r_node);
-        }
-    }
     let no_contact = vec![false; n_nodes];
-    let anchor_reactions = compute_anchor_reactions(
+    let crate::structural::DispReactionSummary {
+        displacements,
+        max_disp,
+        max_disp_node,
+        applied_sum,
+        applied_moment_sum,
+        reaction_sum,
+        reaction_moment_sum,
+        compliance,
+        anchor_reactions,
+    } = crate::structural::compute_displacements_and_reactions(
         &mesh.nodes,
-        &nodal_reactions,
-        &is_reaction_node,
+        &u,
+        &f_ext,
+        &final_f_int,
+        &fixed_map,
         &no_contact,
         &problem.reaction_groups,
     );

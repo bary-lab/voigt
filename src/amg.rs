@@ -132,9 +132,10 @@ impl AmgPreconditioner {
             let c_base = agg * b;
             for k in 0..b {
                 let r = base + k;
+                let (cols, vals) = lvl.a.row_slice(r);
                 let mut ax = 0.0;
-                for idx in lvl.a.row_ptr[r]..lvl.a.row_ptr[r + 1] {
-                    ax += lvl.a.values[idx] * x[lvl.a.col_idx[idx]];
+                for (&v, &c) in vals.iter().zip(cols.iter()) {
+                    ax += v * x[c];
                 }
                 r_c[c_base + k] += rhs[r] - ax;
             }
@@ -213,17 +214,22 @@ fn aggregate_nodes(a: &CsrMatrix, b: usize) -> (Vec<usize>, usize) {
     // Filter strong connections: ||A_ij||_F >= theta * sqrt(||A_ii|| * ||A_jj||)
     let theta = 0.05;
     let mut strong: Vec<Vec<usize>> = vec![Vec::new(); n_nodes];
-    for i in 0..n_nodes {
-        if is_dirichlet_node[i] {
+    for (((st_i, &dir_i), nb_i), &dn_i) in strong
+        .iter_mut()
+        .zip(is_dirichlet_node.iter())
+        .zip(nbrs.iter())
+        .zip(node_diag_norm.iter())
+    {
+        if dir_i {
             continue;
         }
-        for &(j, f_sq) in &nbrs[i] {
+        for &(j, f_sq) in nb_i {
             if is_dirichlet_node[j] {
                 continue;
             }
-            let strength = f_sq.sqrt() / (node_diag_norm[i] * node_diag_norm[j]).sqrt();
+            let strength = f_sq.sqrt() / (dn_i * node_diag_norm[j]).sqrt();
             if strength >= theta {
-                strong[i].push(j);
+                st_i.push(j);
             }
         }
     }
@@ -233,22 +239,18 @@ fn aggregate_nodes(a: &CsrMatrix, b: usize) -> (Vec<usize>, usize) {
     let mut agg_sizes: Vec<usize> = Vec::new();
     let max_agg_size = if b == 3 { 12 } else { 10 };
 
-    for seed in 0..n_nodes {
-        if is_dirichlet_node[seed] || agg[seed] != usize::MAX {
+    for (seed, (&dir_s, st_s)) in is_dirichlet_node.iter().zip(strong.iter()).enumerate() {
+        if dir_s || agg[seed] != usize::MAX {
             continue;
         }
-        // Only start a new aggregate if all strong neighbors are unaggregated (MIS-like spacing)
-        let free_strong = strong[seed]
-            .iter()
-            .filter(|&&nb| agg[nb] == usize::MAX)
-            .count();
+        let free_strong = st_s.iter().filter(|&&nb| agg[nb] == usize::MAX).count();
         if free_strong == 0 {
             continue;
         }
         let aid = agg_sizes.len();
         agg[seed] = aid;
         let mut sz = 1usize;
-        for &nb in &strong[seed] {
+        for &nb in st_s {
             if agg[nb] == usize::MAX && sz < max_agg_size {
                 agg[nb] = aid;
                 sz += 1;
@@ -258,13 +260,13 @@ fn aggregate_nodes(a: &CsrMatrix, b: usize) -> (Vec<usize>, usize) {
     }
 
     // Pass 2: Attach leftover unaggregated nodes to smallest neighboring aggregate (or start new one)
-    for i in 0..n_nodes {
-        if is_dirichlet_node[i] || agg[i] != usize::MAX {
+    for (i, (&dir_i, st_i)) in is_dirichlet_node.iter().zip(strong.iter()).enumerate() {
+        if dir_i || agg[i] != usize::MAX {
             continue;
         }
         let mut best_agg = None;
         let mut best_sz = usize::MAX;
-        for &nb in &strong[i] {
+        for &nb in st_i {
             let a_nb = agg[nb];
             if a_nb != usize::MAX && agg_sizes[a_nb] < best_sz {
                 best_sz = agg_sizes[a_nb];
@@ -289,28 +291,22 @@ fn aggregate_nodes(a: &CsrMatrix, b: usize) -> (Vec<usize>, usize) {
 fn galerkin_coarsen(a: &CsrMatrix, agg: &[usize], b: usize, n_aggs: usize) -> CsrMatrix {
     let n_coarse = n_aggs * b;
     let mut tb = TripletBuilder::with_capacity(n_coarse, n_coarse, a.nnz() / 2 + n_coarse);
-    let n_nodes = a.nrows / b;
-    for node_i in 0..n_nodes {
-        let ai = agg[node_i];
+    for (node_i, &ai) in agg.iter().enumerate() {
         if ai == usize::MAX {
             continue;
         }
         for ki in 0..b {
             let r = node_i * b + ki;
             let cr = ai * b + ki;
-            for idx in a.row_ptr[r]..a.row_ptr[r + 1] {
-                let v = a.values[idx];
+            let rng = a.row_ptr[r]..a.row_ptr[r + 1];
+            for (&col, &v) in a.col_idx[rng.clone()].iter().zip(a.values[rng].iter()) {
                 if v == 0.0 {
                     continue;
                 }
-                let col = a.col_idx[idx];
-                let node_j = col / b;
-                let aj = agg[node_j];
-                if aj == usize::MAX {
-                    continue;
+                let aj = agg[col / b];
+                if aj != usize::MAX {
+                    tb.add(cr, aj * b + (col % b), v);
                 }
-                let kj = col % b;
-                tb.add(cr, aj * b + kj, v);
             }
         }
     }
@@ -324,11 +320,10 @@ fn extract_block3_inverses(a: &CsrMatrix) -> Vec<Mat3> {
             let base = node * 3;
             let mut m = [[0.0; 3]; 3];
             for (i, row_m) in m.iter_mut().enumerate() {
-                let r = base + i;
-                for idx in a.row_ptr[r]..a.row_ptr[r + 1] {
-                    let c = a.col_idx[idx];
+                let (cols, vals) = a.row_slice(base + i);
+                for (&c, &v) in cols.iter().zip(vals.iter()) {
                     if c >= base && c < base + 3 {
-                        row_m[c - base] = a.values[idx];
+                        row_m[c - base] = v;
                     }
                 }
             }
@@ -338,12 +333,8 @@ fn extract_block3_inverses(a: &CsrMatrix) -> Vec<Mat3> {
                 }
             }
             let mut fb = [[0.0; 3]; 3];
-            for i in 0..3 {
-                fb[i][i] = if m[i][i].abs() > 1e-20 {
-                    1.0 / m[i][i]
-                } else {
-                    1.0
-                };
+            for (i, (fb_r, m_r)) in fb.iter_mut().zip(m.iter()).enumerate() {
+                fb_r[i] = if m_r[i].abs() > 1e-20 { 1.0 / m_r[i] } else { 1.0 };
             }
             Mat3(fb)
         })
@@ -356,8 +347,8 @@ fn gs_row_scalar(a: &CsrMatrix, diag: &[f64], rhs: &[f64], x: &mut [f64], r: usi
         return;
     }
     let mut sum = rhs[r];
-    let rng = a.row_ptr[r]..a.row_ptr[r + 1];
-    for (&c, &v) in a.col_idx[rng.clone()].iter().zip(a.values[rng].iter()) {
+    let (cols, vals) = a.row_slice(r);
+    for (&c, &v) in cols.iter().zip(vals.iter()) {
         if c != r {
             sum -= v * x[c];
         }
@@ -379,11 +370,11 @@ fn gs_backward_scalar(a: &CsrMatrix, diag: &[f64], rhs: &[f64], x: &mut [f64]) {
 
 fn gs_node_block3(a: &CsrMatrix, inv_b: &Mat3, rhs: &[f64], x: &mut [f64], node: usize) {
     let base = node * 3;
-    let mut res = [rhs[base], rhs[base + 1], rhs[base + 2]];
+    let mut res = [0.0; 3];
+    res.copy_from_slice(&rhs[base..base + 3]);
     for (i, slot) in res.iter_mut().enumerate() {
-        let r = base + i;
-        let rng = a.row_ptr[r]..a.row_ptr[r + 1];
-        for (&c, &v) in a.col_idx[rng.clone()].iter().zip(a.values[rng].iter()) {
+        let (cols, vals) = a.row_slice(base + i);
+        for (&c, &v) in cols.iter().zip(vals.iter()) {
             if c < base || c >= base + 3 {
                 *slot -= v * x[c];
             }

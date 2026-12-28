@@ -114,9 +114,8 @@ pub fn solve_harmonic(mesh: &VolumeMesh, problem: &HarmonicProblem) -> Result<Ha
         modal_freqs.push(mode.frequency_hz);
         let scale = mode.m_norm_scale;
         let mut dot = 0.0;
-        for (ni, d) in mode.displacements.iter().enumerate() {
-            dot += scale
-                * (d.x * f_ext[3 * ni] + d.y * f_ext[3 * ni + 1] + d.z * f_ext[3 * ni + 2]);
+        for (d, fc) in mode.displacements.iter().zip(f_ext.chunks_exact(3)) {
+            dot += scale * (d.x * fc[0] + d.y * fc[1] + d.z * fc[2]);
         }
         p_modal[r] = dot;
     }

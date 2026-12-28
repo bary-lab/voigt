@@ -23,7 +23,8 @@ use crate::structural::{
     StressLinearizationResult, SubmodelResult,
 };
 use crate::thermal::{
-    DarcyResult, ElectroThermalResult, PoroelasticResult, ThermalResult, ThermalShockResult,
+    DarcyResult, DiffusionStressResult, ElectroThermalResult, PoroelasticResult, ThermalResult,
+    ThermalShockResult,
 };
 use crate::topopt::TopOptResult;
 
@@ -1882,6 +1883,34 @@ pub fn format_html_for_executed(exec: &ExecutedSimulation) -> String {
             );
             format_html_viewer(&exec.mesh, &p_kpa, Some(&r.displacements), &meta)
         }
+        SimulationOutcome::DiffusionStress(ds) => {
+            let r = &ds.peak_static;
+            let meta = html_meta(
+                title,
+                if ds.is_transient {
+                    format!("3D Fickian Diffusion Stress (t={:.1}s, c_avg={:.3})", ds.duration_s, ds.avg_conc)
+                } else {
+                    "3D Steady Fickian Diffusion Stress".into()
+                },
+                mat_id,
+                "Concentration",
+                "conc",
+                ds.min_conc,
+                ds.max_conc.max(ds.min_conc + 1e-9),
+                Some(ds.min_safety_factor),
+                Some(r.zz_error_pct),
+                r.max_displacement,
+                r.max_von_mises_pos,
+                auto_deform_scale(&exec.mesh, r.max_displacement),
+                "3D Fickian Diffusion-Stress FEA".into(),
+                Some((
+                    "Peak VM / Tensile".into(),
+                    format!("{:.1} | {:.1} MPa", ds.peak_von_mises_pa * 1e-6, ds.max_tensile_principal_pa * 1e-6),
+                )),
+                None,
+            );
+            format_html_viewer(&exec.mesh, &ds.concentrations, Some(&r.displacements), &meta)
+        }
         SimulationOutcome::PrestressedModal(pm) => {
             let m1 = &pm.prestressed_modal.modes[0];
             let mag = norm_scale_slice(&m1.displacements, 1.0);
@@ -2066,6 +2095,19 @@ fn svg_polyline_norm(pts: &[(f64, f64)], h_scale: f64) -> String {
 }
 
 #[inline(never)]
+fn svg_single_line_card(title: &str, color: &str, norm: &[(f64, f64)], h_scale: f64, note: &str) -> String {
+    let pts = svg_polyline_norm(norm, h_scale);
+    wrap_svg_card(
+        title,
+        88,
+        &format!(
+            "<polyline fill='none' stroke='{color}' stroke-width='2' points='{pts}'/>\
+            <text x='8' y='13' fill='#94a3b8' font-size='9'>{note}</text>"
+        ),
+    )
+}
+
+#[inline(never)]
 fn build_frf_svg(hm: &HarmonicResult) -> String {
     if hm.sweep.len() < 2 {
         return String::new();
@@ -2078,15 +2120,12 @@ fn build_frf_svg(hm: &HarmonicResult) -> String {
         .iter()
         .map(|p| ((p.freq_hz - f_min) / (f_max - f_min), p.max_amplitude_m / a_max))
         .collect();
-    let pts = svg_polyline_norm(&norm, 66.0);
-    wrap_svg_card(
+    svg_single_line_card(
         &format!("FRF Sweep ({f_min:.0}..{f_max:.0} Hz)"),
-        88,
-        &format!(
-            "<polyline fill='none' stroke='#38bdf8' stroke-width='2' points='{pts}'/>\
-            <text x='8' y='14' fill='#94a3b8' font-size='9'>Peak {:.1}Hz (Q={:.1}x)</text>",
-            hm.peak_freq_hz, hm.peak_amplification_q
-        ),
+        "#38bdf8",
+        &norm,
+        66.0,
+        &format!("Peak {:.1}Hz (Q={:.1}x)", hm.peak_freq_hz, hm.peak_amplification_q),
     )
 }
 
@@ -2186,16 +2225,12 @@ fn build_time_history_svg(td: &TransientDynamicResult) -> String {
         .iter()
         .map(|s| (s.time_s / t_max, s.max_displacement_m / d_max))
         .collect();
-    let pts = svg_polyline_norm(&norm, 66.0);
-    wrap_svg_card(
+    svg_single_line_card(
         &format!("Time History (0..{:.1} ms)", t_max * 1e3),
-        88,
-        &format!(
-            "<polyline fill='none' stroke='#f59e0b' stroke-width='2' points='{pts}'/>\
-            <text x='8' y='14' fill='#94a3b8' font-size='9'>Peak {:.3}mm @ {:.1}ms</text>",
-            d_max * 1e3,
-            td.peak_time_s * 1e3
-        ),
+        "#f59e0b",
+        &norm,
+        66.0,
+        &format!("Peak {:.3}mm @ {:.1}ms", d_max * 1e3, td.peak_time_s * 1e3),
     )
 }
 
@@ -2255,13 +2290,13 @@ fn build_param_opt_svg(po: &ParamOptResult) -> String {
         .enumerate()
         .map(|(i, s)| (i as f64 / n, s.mass_kg / m_max))
         .collect();
-    let pts = svg_polyline_norm(&norm, 60.0);
-    wrap_svg_card(
+    svg_single_line_card(
         &format!("Parametric Optimization ({} evals)", po.total_evals),
-        88,
+        "#10b981",
+        &norm,
+        60.0,
         &format!(
-            "<polyline fill='none' stroke='#10b981' stroke-width='2' points='{pts}'/>\
-            <text x='8' y='13' fill='#94a3b8' font-size='9'>Mass {:.3}-&gt;{:.3}kg (-{:.1}%) FoS {:.2}x</text>",
+            "Mass {:.3}-&gt;{:.3}kg (-{:.1}%) FoS {:.2}x",
             po.initial_mass_kg, po.optimized_mass_kg, po.mass_reduction_pct, po.optimized_fos
         ),
     )
@@ -2279,13 +2314,13 @@ fn build_thermal_shock_svg(ts: &ThermalShockResult) -> String {
         .iter()
         .map(|s| (s.time_s / t_max, s.max_von_mises_pa / vm_max))
         .collect();
-    let pts = svg_polyline_norm(&norm, 62.0);
-    wrap_svg_card(
+    svg_single_line_card(
         &format!("Thermal Shock Stress History (0..{t_max:.2} s)"),
-        88,
+        "#ef4444",
+        &norm,
+        62.0,
         &format!(
-            "<polyline fill='none' stroke='#ef4444' stroke-width='2' points='{pts}'/>\
-            <text x='8' y='13' fill='#94a3b8' font-size='9'>Peak {:.1}MPa @ {:.2}s (Amp {:.2}x)</text>",
+            "Peak {:.1}MPa @ {:.2}s (Amp {:.2}x)",
             ts.peak_von_mises_pa * 1e-6,
             ts.critical_time_s,
             ts.shock_amplification
@@ -2596,6 +2631,61 @@ pub fn poroelastic_summary_json(pe: &PoroelasticResult) -> JsonValue {
     JsonValue::Object(m)
 }
 
+/// Build VTU fields for 3D Fickian Diffusion & Chemical Swelling Stress.
+pub fn vtu_fields_from_diffusion(ds: &DiffusionStressResult) -> VtuFields {
+    VtuFields {
+        point_scalars: vec![
+            ("Concentration".into(), ds.concentrations.clone()),
+            (
+                "VonMises_MPa".into(),
+                scale_slice(&ds.peak_static.nodal_von_mises, 1e-6),
+            ),
+        ],
+        point_vectors: vec![("Displacement_m".into(), ds.peak_static.displacements.clone())],
+        cell_scalars: vec![(
+            "ElementVonMises_MPa".into(),
+            scale_slice(&ds.peak_static.element_von_mises, 1e-6),
+        )],
+    }
+}
+
+/// Compact structured JSON summary for 3D Fickian Diffusion & Chemical Swelling Stress.
+#[inline(never)]
+pub fn diffusion_stress_summary_json(ds: &DiffusionStressResult) -> JsonValue {
+    let mut m = BTreeMap::new();
+    j_bool(&mut m, "is_transient", ds.is_transient);
+    j_num(&mut m, "diffusivity_m2_s", ds.diffusivity_m2_s);
+    j_num(&mut m, "swelling_coeff", ds.swelling_coeff);
+    j_r6(&mut m, "min_conc", ds.min_conc);
+    j_r6(&mut m, "max_conc", ds.max_conc);
+    j_r6(&mut m, "avg_conc", ds.avg_conc);
+    j_num(&mut m, "total_flux", ds.total_flux);
+    j_num(&mut m, "max_grad", ds.max_grad);
+    j_r4(&mut m, "critical_time_s", ds.critical_time_s);
+    j_r4(&mut m, "peak_von_mises_mpa", ds.peak_von_mises_pa * 1e-6);
+    j_r4(&mut m, "max_tensile_mpa", ds.max_tensile_principal_pa * 1e-6);
+    j_r4(&mut m, "min_compressive_mpa", ds.min_compressive_principal_pa * 1e-6);
+    j_r4(&mut m, "min_safety_factor", ds.min_safety_factor);
+    if !ds.time_history.is_empty() {
+        let hist: Vec<JsonValue> = ds
+            .time_history
+            .iter()
+            .map(|s| {
+                let mut sm = BTreeMap::new();
+                j_num(&mut sm, "step", s.step as f64);
+                j_r4(&mut sm, "time_s", s.time_s);
+                j_r6(&mut sm, "avg_conc", s.avg_conc);
+                j_r6(&mut sm, "max_conc", s.max_conc);
+                j_r4(&mut sm, "max_vm_mpa", s.max_vm_mpa);
+                j_r4(&mut sm, "max_tensile_mpa", s.max_tensile_mpa);
+                JsonValue::Object(sm)
+            })
+            .collect();
+        j_val(&mut m, "time_history", JsonValue::Array(hist));
+    }
+    JsonValue::Object(m)
+}
+
 /// Compact inline SVG Campbell Diagram (natural frequency vs RPM + 1X & 2X synchronous rays).
 #[inline(never)]
 fn build_campbell_svg(cb: &CampbellResult) -> String {
@@ -2724,6 +2814,20 @@ pub fn poroelastic_result_to_json(
     j_r6(&mut m, "total_mass_kg", pe.static_result.total_mass_kg);
     j_val(&mut m, "poroelastic", poroelastic_summary_json(pe));
     j_r4(&mut m, "solve_time_ms", pe.total_time_ms);
+    JsonValue::Object(m)
+}
+
+/// Full JSON report for 3D Fickian Diffusion & Chemical Swelling Stress.
+pub fn diffusion_stress_result_to_json(
+    model_name: &str,
+    mesh: &VolumeMesh,
+    mat: &Material,
+    ds: &DiffusionStressResult,
+) -> JsonValue {
+    let mut m = report_header("diffusion_stress", model_name, Some(mat), Some(mesh));
+    j_r6(&mut m, "total_mass_kg", ds.peak_static.total_mass_kg);
+    j_val(&mut m, "diffusion_stress", diffusion_stress_summary_json(ds));
+    j_r4(&mut m, "solve_time_ms", ds.total_time_ms);
     JsonValue::Object(m)
 }
 
@@ -2982,6 +3086,7 @@ pub fn write_vtu_for_executed(path: &Path, exec: &ExecutedSimulation) -> Result<
         SimulationOutcome::PortStiffness(ps) => (&exec.mesh, vtu_fields_from_port_stiffness(ps)),
         SimulationOutcome::Darcy(dr) => (&exec.mesh, vtu_fields_from_darcy(dr)),
         SimulationOutcome::Poroelastic(pe) => (&exec.mesh, vtu_fields_from_poroelastic(pe)),
+        SimulationOutcome::DiffusionStress(ds) => (&exec.mesh, vtu_fields_from_diffusion(ds)),
         SimulationOutcome::Harmonic(hm) => (&exec.mesh, vtu_fields_from_harmonic(hm)),
         SimulationOutcome::TransientDynamic(td) => (&exec.mesh, vtu_fields_from_dynamic(td)),
         SimulationOutcome::RandomVibration(rv) => (&exec.mesh, vtu_fields_from_random_vib(rv)),
@@ -3051,6 +3156,9 @@ pub fn executed_simulation_to_json(exec: &ExecutedSimulation) -> JsonValue {
         SimulationOutcome::Darcy(dr) => darcy_result_to_json(&exec.spec.name, &exec.mesh, dr),
         SimulationOutcome::Poroelastic(pe) => {
             poroelastic_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, pe)
+        }
+        SimulationOutcome::DiffusionStress(ds) => {
+            diffusion_stress_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, ds)
         }
         SimulationOutcome::Harmonic(hm) => {
             harmonic_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, hm)

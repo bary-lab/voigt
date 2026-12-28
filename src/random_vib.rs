@@ -556,9 +556,9 @@ pub fn solve_random_vibration(
         let sc = mode.m_norm_scale;
         let mut phi = Vec::with_capacity(n_nodes);
         let mut g_dot = 0.0;
-        for (ni, &d) in mode.displacements.iter().enumerate() {
+        for (&d, mrc) in mode.displacements.iter().zip(mr.chunks_exact(3)) {
             let p = d * sc;
-            g_dot += p.x * mr[3 * ni] + p.y * mr[3 * ni + 1] + p.z * mr[3 * ni + 2];
+            g_dot += p.x * mrc[0] + p.y * mrc[1] + p.z * mrc[2];
             phi.push(p);
         }
         gamma_r[r] = g_dot;
@@ -1305,25 +1305,28 @@ pub fn solve_response_spectrum(
     let mut max_vm_pa = 0.0_f64;
     let mut peak_vm_node = 0usize;
 
-    for ni in 0..n_nodes {
+    for (ni, (u_slot, vm_slot)) in nodal_disp_mag_m
+        .iter_mut()
+        .zip(nodal_vm_pa.iter_mut())
+        .enumerate()
+    {
         let mut u_sq = 0.0_f64;
         let mut vm_sq = 0.0_f64;
-        for i in 0..m_count {
-            let ui = modal_u[i][ni];
-            let si = &modal_nodal_s[i][ni];
-            for j in 0..m_count {
-                let r = rho[i][j];
+        for ((mu_i, ms_i), rho_i) in modal_u.iter().zip(modal_nodal_s.iter()).zip(rho.iter()) {
+            let ui = mu_i[ni];
+            let si = &ms_i[ni];
+            for ((mu_j, ms_j), &r) in modal_u.iter().zip(modal_nodal_s.iter()).zip(rho_i.iter()) {
                 if r == 0.0 {
                     continue;
                 }
-                u_sq += r * ui.dot(modal_u[j][ni]);
-                vm_sq += r * von_mises_bilinear(si, &modal_nodal_s[j][ni]);
+                u_sq += r * ui.dot(mu_j[ni]);
+                vm_sq += r * von_mises_bilinear(si, &ms_j[ni]);
             }
         }
         let um = u_sq.max(0.0).sqrt();
         let vm = vm_sq.max(0.0).sqrt();
-        nodal_disp_mag_m[ni] = um;
-        nodal_vm_pa[ni] = vm;
+        *u_slot = um;
+        *vm_slot = vm;
         if um > max_disp_m {
             max_disp_m = um;
             peak_disp_node = ni;
@@ -1337,14 +1340,13 @@ pub fn solve_response_spectrum(
     let mut element_vm_pa = vec![0.0; n_elem];
     for (ei, slot) in element_vm_pa.iter_mut().enumerate() {
         let mut vm_sq = 0.0_f64;
-        for i in 0..m_count {
-            let si = &modal_elem_s[i][ei];
-            for j in 0..m_count {
-                let r = rho[i][j];
+        for (ms_i, rho_i) in modal_elem_s.iter().zip(rho.iter()) {
+            let si = &ms_i[ei];
+            for (ms_j, &r) in modal_elem_s.iter().zip(rho_i.iter()) {
                 if r == 0.0 {
                     continue;
                 }
-                vm_sq += r * von_mises_bilinear(si, &modal_elem_s[j][ei]);
+                vm_sq += r * von_mises_bilinear(si, &ms_j[ei]);
             }
         }
         *slot = vm_sq.max(0.0).sqrt();

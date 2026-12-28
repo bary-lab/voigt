@@ -267,7 +267,7 @@ impl VolumeMesh {
                 }
                 Element::Hex8(n) => {
                     for f in &hex_faces {
-                        let ori = [n[f[0]], n[f[1]], n[f[2]], n[f[3]]];
+                        let ori: [usize; 4] = std::array::from_fn(|i| n[f[i]]);
                         let mut k4 = ori;
                         crate::math::sort4_usize(&mut k4);
                         raw_faces.push((k4, 4, ori, ei));
@@ -316,7 +316,8 @@ impl VolumeMesh {
         }
         // Deterministic ordering for reproducible reports & renders
         crate::math::compact_sort_by(&mut faces, |a, b| {
-            (a.element_idx, a.nodes[0], a.nodes[1]).cmp(&(b.element_idx, b.nodes[0], b.nodes[1]))
+            (a.element_idx, a.nodes.first(), a.nodes.get(1))
+                .cmp(&(b.element_idx, b.nodes.first(), b.nodes.get(1)))
         });
         self.surface_faces = faces;
     }

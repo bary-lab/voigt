@@ -671,3 +671,22 @@
     - **高速旋转转轴 1X 同步临界转速基准**：1X 临界转速 `6712.46 RPM`（`111.874 Hz`）与直接 FEA 复算 `111.874 Hz` 误差 **`0.0000%`**；
     - 同步验证 `.vgt` DSL `solve: campbell(...)`、API 617 `CRITICAL_SPEED_PROXIMITY`（近临界触发 / 远临界清除）、`wasm_api`、零 CDN HTML5 内联 Campbell SVG 与 MCP `voigt_eval` 全链路贯通。
   - 全量验收：`#![forbid(unsafe_code)]`、`PRODUCTION_UNWRAP_EXPECT_COUNT=0`、全库 **0 `HashMap`/`HashSet`**、唯一依赖 `flate2`、`cargo clippy --all-targets -- -D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings` 零警告、`wasm32-unknown-unknown` 零警告、`cargo test` **85/85 全绿**（33 unit + **46 项黄金解析基准** + 6 chaos）、`release-lite` **`1,140 KB`**（`1,167,664 bytes` / `1.114 MiB`，严格满足 `<= 1,145 KB` 目标与 `<= 1.15 MiB` 红线，`__DATA_CONST` 稳守 4 页 `65,080 B`）、`release` **`1.65 MiB`**（`1,725,936 bytes`）。
+
+
+
+## v3.6.27 — 3D Fick 物质扩散与化学膨胀/嵌锂扩散应力求解器（`solve: diffusion(...)`，第 47 项黄金解析基准）+ `__DATA_CONST`/`__TEXT` 深度无损瘦身（`-32.3 KB` 压回 `1,108 KB`！）
+- **3D Fick 物质扩散与化学膨胀耦合应力引擎（`src/thermal.rs`）**：
+  - 极简复用标量稳态/瞬态 Crank-Nicolson 扩散内核、`element_scalar_stress_load` 与单次预分解 `PreparedLinearSolver`（`solve_static_loadcases`），实现 `DiffusionBC`（`FixedConcentration` Dirichlet 浓度边界 / `SpeciesFlux` Neumann 恒流摩尔通量边界）、`DiffusionStep`、`DiffusionStressProblem`、`DiffusionStressResult` 与 `solve_diffusion_stress`；
+  - 精确求解菲克第一/第二定律 $\partial_t c - \nabla\cdot(D\nabla c)=0$ 与各向同性化学膨胀应变 $\boldsymbol{\varepsilon}_{\text{chem}} = \beta_c(c - c_{\text{ref}})\mathbf{I}$ 诱发的 3D 扩散应力（Diffusion-Induced Stress, DIS），同步输出精确体积加权平均浓度 $\bar{c}(t)$（含 `TET10` 中点精确积分）、峰值空间浓度梯度 $\|\nabla c\|_{\max}$、稳态精确扩散总通量 $Q_c$、峰值拉/压主应力、安全系数与全时程曲线 `time_history`。
+- **`.vgt` DSL 与全栈贯通（`src/dsl.rs`, `src/export.rs`, `src/audit.rs`, `src/report_gfx.rs`, `src/main.rs`）**：
+  - 新增 `concentration(face=..., value=...)`、`species_flux(face=..., flux=...)` 与 `solve: diffusion(diffusivity=..., swelling=..., duration=..., steps=..., initial=..., ref=...)`（兼容独立 `diffusion(...)` 块），将 `diffusion_stress` 完整贯通 JSON、CLI、VTU（`Concentration`, `VonMises_MPa`, `Displacement_m`）、2.5K QHD PNG、零 CDN HTML5 查看器、`eval` 审计（超限触发 `DIFFUSION_STRESS_RISK` 改型建议）、MCP 与 `wasm_api`。
+- **精准 `__DATA_CONST` & `__TEXT` 无损瘦身（`release-lite`: `1,140.3 KB → 1,108.0 KB`，净降 `-33,024 B / -32.3 KB`，收回 2 个完整 16 KB Mach-O 页；`release`: `1.646 MiB → 1.615 MiB`，净降 `-32.2 KB`）**：
+  - 通过二进制 Mach-O `Location<'static>` 逐行解码定位 2,447 个 24 B panic 位置热点：抽离共享 `#[inline(never)]` 辅助核（`sparse::scatter_3x3_scaled`、`sparse::CsrMatrix::row_slice`、`element::{tet4_pts, hex8_pts, tet10_pts, dof_vec3, tet4_avg, tet10_face_nodes, recover_hex8_bubble_dofs}`、`structural::{compute_displacements_and_reactions, direct_rel_residual, add_vec3_rhs, add_slice3_rhs}`、`audit::flag_audit_risk`、`export::svg_single_line_card`、`step_io::push_oriented_quad`），并将密集索引循环替换为零越界检查迭代器与切片模式匹配；
+  - 将 `__DATA_CONST.__const` 从 **`65,080 B`（4 页）直降至 `49,096 B`（3 页，净省 `-15,984 B`，距 64 KB 页界留出 16+ KB 空间！）**，同步将 `__TEXT` 从 `1,064,960 B`（65 页）压回 **`1,048,576 B`（64 页）**，为冲刺第 50 项黄金解析基准留出 `69.5 KB` 充足余量！
+- **第 47 项黄金解析基准与 86/86 全红线验收**：
+  - 新增 `golden_3d_fickian_diffusion_and_intercalation_stress`：
+    - **稳态 Fick 第一定律基准（`HEX8` & `TET10`）**：总通量 $Q_c = 3.200000\times 10^{-11}$（误差 **`0.00000%`**）、平均浓度 `0.600000`（误差 **`0.00000%`**）、浓度梯度 `8.0000`（误差 **`0.00000%`**）；
+    - **恒流充电质量守恒与侧限锂电池电极 DIS 基准**：4 时刻质量守恒 $\bar{c}(t) = c_0 + Jt/L$ 误差 **`0.00000%`**；$t=100\,\text{s}$ 表面浓度 vs 傅里叶解析级数误差 **`0.0282%`**，侧限双轴应力 `-222.838 MPa` vs 精确 `-222.747 MPa`（误差 **`0.0410%`**）；
+    - **对称充电自由电极板 Prussin (1961) 嵌锂应力基准**：面内净反力 `R_y = 5.20e-12 N`（真自由膨胀），心部拉应力 `19.975 MPa`（误差 **`0.0000%`**）、表层压应力 `-31.400 MPa`（误差 **`0.0000%`**）；
+    - 同步验证 `.vgt` DSL `solve: diffusion(...)` + `DIFFUSION_STRESS_RISK` + `wasm_api` + 零 CDN HTML5 + MCP `voigt_eval` 全链路贯通。
+  - 全量验收：`#![forbid(unsafe_code)]`、`PRODUCTION_UNWRAP_EXPECT_COUNT=0`、全库 **0 `HashMap`/`HashSet`**、唯一依赖 `flate2`、`cargo clippy --all-targets -- -D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings` 零警告、`wasm32-unknown-unknown` 零警告、`cargo test` **86/86 全绿**（33 unit + **47 项黄金解析基准** + 6 chaos）、`release-lite` **`1,108 KB`**（`1,134,640 bytes` / `1.082 MiB`，严格 `<= 1,110 KB`）、`release` **`1.61 MiB`**（`1,692,944 bytes`）。

@@ -452,6 +452,17 @@ fn run_cli() -> Result<()> {
                         pe.total_time_ms
                     );
                 }
+                SimulationOutcome::DiffusionStress(ds) => {
+                    println!(
+                        "  [Fickian Diffusion Stress] c_avg={:.4} (max={:.4}) | peak_VM={:.2} MPa | tensile={:.2} MPa | FoS={:.2}x ({:.1} ms)",
+                        ds.avg_conc,
+                        ds.max_conc,
+                        ds.peak_von_mises_pa * 1e-6,
+                        ds.max_tensile_principal_pa * 1e-6,
+                        ds.min_safety_factor,
+                        ds.total_time_ms
+                    );
+                }
                 SimulationOutcome::Harmonic(hm) => {
                     println!(
                         "  [Harmonic FRF] peak={:.2} Hz | peak_amp={:.4} mm | static={:.4} mm | Q={:.1}x (zeta={:.3}, {} pts, {:.1} ms)",

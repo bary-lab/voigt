@@ -47,9 +47,10 @@ use crate::structural::{
     solve_static_loadcases, solve_submodel,
 };
 use crate::thermal::{
-    DarcyBC, DarcyProblem, DarcyResult, ElectricalBC, ElectroThermalProblem, ElectroThermalResult,
-    PoroelasticProblem, PoroelasticResult, ThermalBC, ThermalProblem, ThermalResult,
-    ThermalShockProblem, ThermalShockResult, darcy_medium_permeability, solve_darcy_seepage,
+    DarcyBC, DarcyProblem, DarcyResult, DiffusionBC, DiffusionStressProblem, DiffusionStressResult,
+    ElectricalBC, ElectroThermalProblem, ElectroThermalResult, PoroelasticProblem,
+    PoroelasticResult, ThermalBC, ThermalProblem, ThermalResult, ThermalShockProblem,
+    ThermalShockResult, darcy_medium_permeability, solve_darcy_seepage, solve_diffusion_stress,
     solve_electro_thermal, solve_poroelastic, solve_thermal_shock, solve_thermal_steady,
     solve_thermo_elastic,
 };
@@ -153,6 +154,15 @@ pub enum SolveSpec {
         num_steps: usize,
         initial_pressure_pa: Option<f64>,
         drainage_length_m: Option<f64>,
+        target_fos: f64,
+    },
+    Diffusion {
+        diffusivity_m2_s: f64,
+        swelling_coeff: f64,
+        ref_conc: f64,
+        initial_conc: f64,
+        duration_s: Option<f64>,
+        num_steps: usize,
         target_fos: f64,
     },
     Harmonic {
@@ -383,6 +393,14 @@ pub enum DslStatement {
         max: Vec3,
         permeability_m2: f64,
     },
+    FixedConcentration {
+        anchor: String,
+        value: f64,
+    },
+    SpeciesFlux {
+        anchor: String,
+        flux: f64,
+    },
 }
 
 /// Box-bounded multi-material region specification (`region(box=[x0,y0,z0, x1,y1,z1], material=...)`).
@@ -447,6 +465,7 @@ pub enum SimulationOutcome {
     PortStiffness(Box<PortStiffnessResult>),
     Darcy(Box<DarcyResult>),
     Poroelastic(Box<PoroelasticResult>),
+    DiffusionStress(Box<DiffusionStressResult>),
     Harmonic(Box<HarmonicResult>),
     TransientDynamic(Box<TransientDynamicResult>),
     RandomVibration(Box<RandomVibResult>),
@@ -927,6 +946,30 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
                 "poroelastic" | "biot" | "consolidation" => {
                     solve = parse_poroelastic_spec(&args, line_no + 1)?;
                     explicit_solve = true;
+                }
+                "diffusion" | "fick" | "intercalation" | "diffusion_stress" => {
+                    solve = parse_diffusion_spec(&args, line_no + 1)?;
+                    explicit_solve = true;
+                }
+                "concentration" | "conc" => {
+                    let anchor = get_anchor(&args, line_no + 1)?;
+                    let value = req_arg_f64(
+                        &args,
+                        "value|c|val",
+                        line_no + 1,
+                        "concentration() requires value=...",
+                    )?;
+                    statements.push(DslStatement::FixedConcentration { anchor, value });
+                }
+                "species_flux" | "molar_flux" | "mass_flux" => {
+                    let anchor = get_anchor(&args, line_no + 1)?;
+                    let flux = req_arg_f64(
+                        &args,
+                        "flux|j|value",
+                        line_no + 1,
+                        "species_flux() requires flux=...",
+                    )?;
+                    statements.push(DslStatement::SpeciesFlux { anchor, flux });
                 }
                 "campbell" | "rotordynamics" | "critical_speed" => {
                     solve = parse_campbell_spec(&args, line_no + 1)?;
@@ -1473,32 +1516,8 @@ fn execute_spec_single(
         let outcome = run_solve_on_mesh(&spec, &material, &mesh, &holes)?;
 
         if let Some(amr) = spec.adaptive {
-            let metrics = match &outcome {
-                SimulationOutcome::Static(r) => {
-                    Some((r.zz_error_pct, r.max_von_mises * 1e-6, r.max_displacement * 1e3))
-                }
-                SimulationOutcome::NonlinearStatic(nl) => Some((
-                    nl.static_result.zz_error_pct,
-                    nl.static_result.max_von_mises * 1e-6,
-                    nl.static_result.max_displacement * 1e3,
-                )),
-                SimulationOutcome::Plastic(pl) => Some((
-                    pl.static_result.zz_error_pct,
-                    pl.static_result.max_von_mises * 1e-6,
-                    pl.static_result.max_displacement * 1e3,
-                )),
-                SimulationOutcome::ThermoElastic(_, st) => Some((
-                    st.zz_error_pct,
-                    st.max_von_mises * 1e-6,
-                    st.max_displacement * 1e3,
-                )),
-                SimulationOutcome::ThermalShock(ts) => Some((
-                    ts.peak_static.zz_error_pct,
-                    ts.peak_static.max_von_mises * 1e-6,
-                    ts.peak_static.max_displacement * 1e3,
-                )),
-                _ => None,
-            };
+            let metrics = primary_static_result(&outcome)
+                .map(|r| (r.zz_error_pct, r.max_von_mises * 1e-6, r.max_displacement * 1e3));
             if let Some((eta, vm_mpa, disp_mm)) = metrics {
                 adaptive_history.push(AdaptiveStep {
                     iteration: iter,
@@ -1741,6 +1760,7 @@ pub fn primary_static_result(outcome: &SimulationOutcome) -> Option<&StaticResul
         SimulationOutcome::ElectroThermal(et) => et.static_result.as_ref(),
         SimulationOutcome::Piezo(pz) => Some(&pz.static_result),
         SimulationOutcome::Poroelastic(pe) => Some(&pe.static_result),
+        SimulationOutcome::DiffusionStress(ds) => Some(&ds.peak_static),
         SimulationOutcome::PrestressedModal(pm) => Some(&pm.preload_static),
         SimulationOutcome::TopOpt(tp) => Some(&tp.optimized_static),
         SimulationOutcome::ParamOptimize(po) => Some(&po.optimized_static),
@@ -1849,6 +1869,7 @@ fn run_solve_on_mesh(
     let mut piezo_bcs = Vec::new();
     let mut pressure_release_nodes = Vec::new();
     let mut darcy_bcs = Vec::new();
+    let mut diffusion_bcs = Vec::new();
     let mut perm_regions: Vec<(Vec3, Vec3, f64)> = Vec::new();
     let mut point_masses = Vec::new();
 
@@ -2023,6 +2044,20 @@ fn run_solve_on_mesh(
                 permeability_m2,
             } => {
                 perm_regions.push((*min, *max, *permeability_m2));
+            }
+            DslStatement::FixedConcentration { anchor, value } => {
+                let nodes = resolve_anchor_nodes(mesh, holes, anchor)?;
+                diffusion_bcs.push(DiffusionBC::FixedConcentration {
+                    nodes,
+                    value: *value,
+                });
+            }
+            DslStatement::SpeciesFlux { anchor, flux } => {
+                let faces = resolve_anchor_faces(mesh, holes, anchor)?;
+                diffusion_bcs.push(DiffusionBC::SpeciesFlux {
+                    face_indices: faces,
+                    flux: *flux,
+                });
             }
         }
     }
@@ -2307,6 +2342,28 @@ fn run_solve_on_mesh(
             prob.initial_pressure_pa = *initial_pressure_pa;
             prob.drainage_length_m = *drainage_length_m;
             SimulationOutcome::Poroelastic(Box::new(solve_poroelastic(mesh, &prob)?))
+        }
+        SolveSpec::Diffusion {
+            diffusivity_m2_s,
+            swelling_coeff,
+            ref_conc,
+            initial_conc,
+            duration_s,
+            num_steps,
+            ..
+        } => {
+            let mut prob =
+                DiffusionStressProblem::new(material.clone(), *diffusivity_m2_s, *swelling_coeff);
+            prob.ref_conc = *ref_conc;
+            prob.initial_conc = *initial_conc;
+            prob.duration_s = *duration_s;
+            prob.num_steps = *num_steps;
+            prob.bcs = diffusion_bcs;
+            prob.structural.constraints = constraints;
+            prob.structural.reaction_groups = reaction_groups;
+            prob.structural.foundations = foundations;
+            prob.structural.loads = struct_loads;
+            SimulationOutcome::DiffusionStress(Box::new(solve_diffusion_stress(mesh, &prob)?))
         }
         SolveSpec::Harmonic {
             freq_min_hz,
@@ -2843,53 +2900,40 @@ fn execute_param_optimize(
             let mut improved = false;
 
             // Coordinate exploratory moves (probe mass-reducing downward step first)
-            for i in 0..dim {
-                if ctx.eval_count >= max_evals {
-                    break;
-                }
-                let lo = cfg.vars[i].min_val;
-                let hi = cfg.vars[i].max_val;
-                let mut accepted = false;
-                let x_down = (cur_x[i] - steps[i]).clamp(lo, hi);
-                if (x_down - cur_x[i]).abs() > 1e-9 {
+            for (i, (&st_i, var)) in steps.iter().zip(cfg.vars.iter()).enumerate() {
+                for sign in [-1.0_f64, 1.0] {
+                    if ctx.eval_count >= max_evals {
+                        break;
+                    }
+                    let next_v = (cur_x[i] + sign * st_i).clamp(var.min_val, var.max_val);
+                    if (next_v - cur_x[i]).abs() <= 1e-9 {
+                        continue;
+                    }
                     let mut cand = cur_x.clone();
-                    cand[i] = x_down;
+                    cand[i] = next_v;
                     let r = ctx.eval(&cand)?;
                     if deb_better(&r, &best) {
                         cur_x = r.x.clone();
                         best = r;
                         improved = true;
-                        accepted = true;
-                    }
-                }
-                if !accepted && ctx.eval_count < max_evals {
-                    let x_up = (cur_x[i] + steps[i]).clamp(lo, hi);
-                    if (x_up - cur_x[i]).abs() > 1e-9 {
-                        let mut cand = cur_x.clone();
-                        cand[i] = x_up;
-                        let r = ctx.eval(&cand)?;
-                        if deb_better(&r, &best) {
-                            cur_x = r.x.clone();
-                            best = r;
-                            improved = true;
-                        }
+                        break;
                     }
                 }
             }
 
             // Active-constraint ridge-slide diagonal probe when axis moves stall at a feasible boundary
             if !improved && dim >= 2 && ctx.eval_count + 1 < max_evals {
-                'ridge: for i in 0..dim {
-                    for j in (i + 1)..dim {
+                'ridge: for (i, (vi, &si_step)) in cfg.vars.iter().zip(steps.iter()).enumerate() {
+                    for (j, (vj, &sj_step)) in
+                        cfg.vars.iter().zip(steps.iter()).enumerate().skip(i + 1)
+                    {
                         for &(si, sj) in &[(1.0, -1.5), (-1.5, 1.0)] {
                             if ctx.eval_count >= max_evals {
                                 break 'ridge;
                             }
                             let mut cand = cur_x.clone();
-                            cand[i] = (cand[i] + si * steps[i])
-                                .clamp(cfg.vars[i].min_val, cfg.vars[i].max_val);
-                            cand[j] = (cand[j] + sj * steps[j])
-                                .clamp(cfg.vars[j].min_val, cfg.vars[j].max_val);
+                            cand[i] = (cand[i] + si * si_step).clamp(vi.min_val, vi.max_val);
+                            cand[j] = (cand[j] + sj * sj_step).clamp(vj.min_val, vj.max_val);
                             if (cand[i] - cur_x[i]).abs() < 1e-9
                                 && (cand[j] - cur_x[j]).abs() < 1e-9
                             {
@@ -2909,13 +2953,12 @@ fn execute_param_optimize(
 
             if improved && ctx.eval_count < max_evals {
                 // Hooke-Jeeves pattern extrapolation along improving direction
-                let mut pat = Vec::with_capacity(dim);
-                for i in 0..dim {
-                    pat.push(
-                        (2.0 * cur_x[i] - prev_x[i])
-                            .clamp(cfg.vars[i].min_val, cfg.vars[i].max_val),
-                    );
-                }
+                let pat: Vec<f64> = cur_x
+                    .iter()
+                    .zip(prev_x.iter())
+                    .zip(cfg.vars.iter())
+                    .map(|((&cx, &px), v)| (2.0 * cx - px).clamp(v.min_val, v.max_val))
+                    .collect();
                 let diff: f64 = pat.iter().zip(cur_x.iter()).map(|(a, b)| (a - b).abs()).sum();
                 if diff > 1e-9 {
                     let r = ctx.eval(&pat)?;
@@ -3478,6 +3521,9 @@ fn parse_solve_expr(val: &str, params: &[DslParam], line_no: usize) -> Result<So
             }
             "darcy" | "seepage" | "porous" => parse_darcy_spec(&map, line_no),
             "poroelastic" | "biot" | "consolidation" => parse_poroelastic_spec(&map, line_no),
+            "diffusion" | "fick" | "intercalation" | "diffusion_stress" => {
+                parse_diffusion_spec(&map, line_no)
+            }
             "campbell" | "rotordynamics" | "critical_speed" => parse_campbell_spec(&map, line_no),
             "optimize" | "param_optimize" | "size_optimize" => {
                 Ok(SolveSpec::ParamOptimize(parse_optimize_spec(&map, params, line_no)?))
@@ -3811,6 +3857,26 @@ fn parse_poroelastic_spec(map: &ArgMap, line_no: usize) -> Result<SolveSpec> {
 }
 
 #[inline(never)]
+fn parse_diffusion_spec(map: &ArgMap, line_no: usize) -> Result<SolveSpec> {
+    let diffusivity_m2_s = opt_arg_f64(map, "diffusivity|d|diff", line_no)?.unwrap_or(1e-10);
+    let swelling_coeff = opt_arg_f64(map, "swelling|beta|omega|expansion", line_no)?.unwrap_or(0.05);
+    let ref_conc = opt_arg_f64(map, "ref|c_ref|ref_conc", line_no)?.unwrap_or(0.0);
+    let initial_conc = opt_arg_f64(map, "initial|c0|init|initial_conc", line_no)?.unwrap_or(0.0);
+    let duration_s = opt_arg_f64(map, "duration|time|t_end", line_no)?;
+    let num_steps = opt_arg_f64(map, "steps|n", line_no)?.unwrap_or(20.0) as usize;
+    let target_fos = opt_arg_f64(map, "safety_factor|fos", line_no)?.unwrap_or(1.5);
+    Ok(SolveSpec::Diffusion {
+        diffusivity_m2_s,
+        swelling_coeff,
+        ref_conc,
+        initial_conc,
+        duration_s,
+        num_steps: num_steps.max(4),
+        target_fos,
+    })
+}
+
+#[inline(never)]
 fn parse_optimize_spec(
     map: &ArgMap,
     params: &[DslParam],
@@ -3990,10 +4056,10 @@ fn parse_box6_expr(s: &str, line_no: usize) -> Result<(Vec3, Vec3)> {
         .iter()
         .map(|p| parse_value_with_unit(p, line_no))
         .collect::<Result<_>>()?;
-    Ok((
-        Vec3::new(vals[0], vals[1], vals[2]),
-        Vec3::new(vals[3], vals[4], vals[5]),
-    ))
+    match vals.as_slice() {
+        &[x0, y0, z0, x1, y1, z1] => Ok((Vec3::new(x0, y0, z0), Vec3::new(x1, y1, z1))),
+        _ => Err(parse_err_line(line_no, "box region requires 6 coordinates")),
+    }
 }
 
 fn parse_vec3_expr(s: &str, line_no: usize) -> Result<Vec3> {
@@ -4231,6 +4297,7 @@ pub fn inspect_dsl(dsl_text: &str, _base_dir: Option<&Path>) -> Result<DslDiagno
         SolveSpec::PortStiffness { .. } => "port_stiffness",
         SolveSpec::Darcy { .. } => "darcy_seepage",
         SolveSpec::Poroelastic { .. } => "poroelastic",
+        SolveSpec::Diffusion { .. } => "diffusion_stress",
         SolveSpec::Harmonic { .. } => "harmonic",
         SolveSpec::TransientDynamic { .. } => "transient_dynamic",
         SolveSpec::RandomVibration { .. } => "random_vibration",
@@ -4300,6 +4367,10 @@ pub fn inspect_dsl(dsl_text: &str, _base_dir: Option<&Path>) -> Result<DslDiagno
                 loads.push(format!("flow_rate({anchor}={:.3}L/min)", flow_m3_s * 60_000.0))
             }
             DslStatement::PermeabilityRegion { .. } => {}
+            DslStatement::FixedConcentration { anchor, .. } => {
+                bcs.push(tag_anchor("concentration", anchor))
+            }
+            DslStatement::SpeciesFlux { anchor, .. } => loads.push(tag_anchor("species_flux", anchor)),
             DslStatement::CurrentIn { anchor, amps } => {
                 loads.push(format!("current({anchor}={amps:.2}A)"))
             }

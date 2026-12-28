@@ -213,23 +213,25 @@ impl Canvas {
         }
     }
 
-    #[inline]
+    #[inline(never)]
     pub fn set_pixel(&mut self, x: usize, y: usize, color: [u8; 3]) {
         if x < self.width && y < self.height {
             let idx = (y * self.width + x) * 3;
-            self.pixels[idx] = color[0];
-            self.pixels[idx + 1] = color[1];
-            self.pixels[idx + 2] = color[2];
+            self.pixels[idx..idx + 3].copy_from_slice(&color);
         }
     }
 
-    #[inline]
+    #[inline(never)]
     pub fn get_pixel(&self, x: usize, y: usize) -> [u8; 3] {
         let idx = (y * self.width + x) * 3;
-        [self.pixels[idx], self.pixels[idx + 1], self.pixels[idx + 2]]
+        let mut out = [0u8; 3];
+        if let Some(s) = self.pixels.get(idx..idx + 3) {
+            out.copy_from_slice(s);
+        }
+        out
     }
 
-    #[inline]
+    #[inline(never)]
     pub fn blend_pixel(&mut self, x: isize, y: isize, color: [u8; 3], alpha: f64) {
         if x < 0 || y < 0 {
             return;
@@ -242,11 +244,9 @@ impl Canvas {
         let a = alpha.clamp(0.0, 1.0);
         let idx = (uy * self.width + ux) * 3;
         let inv = 1.0 - a;
-        self.pixels[idx] = (self.pixels[idx] as f64 * inv + color[0] as f64 * a).round() as u8;
-        self.pixels[idx + 1] =
-            (self.pixels[idx + 1] as f64 * inv + color[1] as f64 * a).round() as u8;
-        self.pixels[idx + 2] =
-            (self.pixels[idx + 2] as f64 * inv + color[2] as f64 * a).round() as u8;
+        for (dst, &c) in self.pixels[idx..idx + 3].iter_mut().zip(color.iter()) {
+            *dst = (*dst as f64 * inv + c as f64 * a).round() as u8;
+        }
     }
 
     pub fn fill_rect(&mut self, x0: usize, y0: usize, w: usize, h: usize, color: [u8; 3]) {
@@ -650,8 +650,10 @@ fn render_mesh_direct(
     let n_nodes = mesh.num_nodes();
     let deformed_nodes: Vec<Vec3> = if let Some(disp) = displacements {
         if opts.deform_scale != 0.0 {
-            (0..n_nodes)
-                .map(|i| mesh.nodes[i] + disp[i] * opts.deform_scale)
+            mesh.nodes
+                .iter()
+                .zip(disp.iter())
+                .map(|(&p, &d)| p + d * opts.deform_scale)
                 .collect()
         } else {
             mesh.nodes.clone()
@@ -678,10 +680,12 @@ fn render_mesh_direct(
     let mut face_normals = Vec::with_capacity(n_faces);
     let mut node_faces: Vec<Vec<usize>> = vec![Vec::new(); n_nodes];
     for (fi, f) in mesh.surface_faces.iter().enumerate() {
-        let p0 = deformed_nodes[f.nodes[0]];
-        let p1 = deformed_nodes[f.nodes[1]];
-        let p2 = deformed_nodes[f.nodes[2]];
-        let nrm = (p1 - p0).cross(p2 - p0).normalized();
+        let nrm = if let &[n0, n1, n2, ..] = f.nodes.as_slice() {
+            let p0 = deformed_nodes[n0];
+            (deformed_nodes[n1] - p0).cross(deformed_nodes[n2] - p0).normalized()
+        } else {
+            Vec3::ZERO
+        };
         face_normals.push(nrm);
         for &ni in &f.nodes {
             node_faces[ni].push(fi);
@@ -706,7 +710,7 @@ fn render_mesh_direct(
 
         // Compute crease-aware smooth normal at each corner of this face
         let mut corner_nrms = [Vec3::ZERO; 4];
-        for (ci, &ni) in f.nodes.iter().enumerate() {
+        for (dst, &ni) in corner_nrms.iter_mut().zip(f.nodes.iter()) {
             let mut acc = fnrm;
             for &adj_fi in &node_faces[ni] {
                 if adj_fi != fi {
@@ -717,48 +721,26 @@ fn render_mesh_direct(
                 }
             }
             let sn = acc.normalized();
-            corner_nrms[ci] = if sn.norm_sq() > 0.5 { sn * flip } else { fnrm * flip };
+            *dst = if sn.norm_sq() > 0.5 { sn * flip } else { fnrm * flip };
         }
 
-        if f.nodes.len() == 3 {
+        let mut fn4 = [0usize; 4];
+        for (d, &s) in fn4.iter_mut().zip(f.nodes.iter()) {
+            *d = s;
+        }
+        let tris: &[[usize; 3]] = match f.nodes.len() {
+            3 => &[[0, 1, 2]],
+            4 => &[[0, 1, 2], [0, 2, 3]],
+            _ => &[],
+        };
+        for &[a, b, c] in tris {
             rasterize_phong_tri(
                 canvas,
                 cam,
                 &deformed_nodes,
                 nodal_scalars,
-                [f.nodes[0], f.nodes[1], f.nodes[2]],
-                [corner_nrms[0], corner_nrms[1], corner_nrms[2]],
-                key_light,
-                fill_light,
-                rim_light,
-                opts.scalar_min,
-                inv_range,
-                opts.colormap,
-                opts.show_iso_contours,
-            );
-        } else if f.nodes.len() == 4 {
-            rasterize_phong_tri(
-                canvas,
-                cam,
-                &deformed_nodes,
-                nodal_scalars,
-                [f.nodes[0], f.nodes[1], f.nodes[2]],
-                [corner_nrms[0], corner_nrms[1], corner_nrms[2]],
-                key_light,
-                fill_light,
-                rim_light,
-                opts.scalar_min,
-                inv_range,
-                opts.colormap,
-                opts.show_iso_contours,
-            );
-            rasterize_phong_tri(
-                canvas,
-                cam,
-                &deformed_nodes,
-                nodal_scalars,
-                [f.nodes[0], f.nodes[2], f.nodes[3]],
-                [corner_nrms[0], corner_nrms[2], corner_nrms[3]],
+                [fn4[a], fn4[b], fn4[c]],
+                [corner_nrms[a], corner_nrms[b], corner_nrms[c]],
                 key_light,
                 fill_light,
                 rim_light,
@@ -1004,13 +986,13 @@ fn extract_crease_edges(
     let cos_thresh = angle_deg.to_radians().cos();
     let mut edge_normals: Vec<((usize, usize), Vec3)> = Vec::with_capacity(faces.len() * 4);
     for f in faces {
-        let p0 = nodes[f.nodes[0]];
-        let p1 = nodes[f.nodes[1]];
-        let p2 = nodes[f.nodes[2]];
-        let nrm = (p1 - p0).cross(p2 - p0).normalized();
+        let &[n0, n1, n2, ..] = f.nodes.as_slice() else {
+            continue;
+        };
+        let p0 = nodes[n0];
+        let nrm = (nodes[n1] - p0).cross(nodes[n2] - p0).normalized();
         let k = f.nodes.len();
-        for i in 0..k {
-            let a = f.nodes[i];
+        for (i, &a) in f.nodes.iter().enumerate() {
             let b = f.nodes[(i + 1) % k];
             let key = if a < b { (a, b) } else { (b, a) };
             edge_normals.push((key, nrm));
@@ -1020,13 +1002,14 @@ fn extract_crease_edges(
     let mut creases = Vec::new();
     let mut i = 0usize;
     while i < edge_normals.len() {
+        let (k0, n0) = edge_normals[i];
         let mut end = i + 1;
-        while end < edge_normals.len() && edge_normals[end].0 == edge_normals[i].0 {
+        while edge_normals.get(end).is_some_and(|e| e.0 == k0) {
             end += 1;
         }
         let cnt = end - i;
-        if cnt == 1 || (cnt >= 2 && edge_normals[i].1.dot(edge_normals[i + 1].1) < cos_thresh) {
-            creases.push(edge_normals[i].0);
+        if cnt == 1 || (cnt >= 2 && n0.dot(edge_normals[i + 1].1) < cos_thresh) {
+            creases.push(k0);
         }
         i = end;
     }

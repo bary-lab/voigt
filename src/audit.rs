@@ -6,7 +6,8 @@ use crate::dsl::{
 use crate::dynamics::TransientDynamicResult;
 use crate::export::{
     acoustic_summary_json, adaptive_history_json, campbell_summary_json, creep_summary_json,
-    darcy_summary_json, electro_thermal_summary_json, fatigue_summary_json,
+    darcy_summary_json, diffusion_stress_summary_json, electro_thermal_summary_json,
+    fatigue_summary_json,
     fracture_result_to_json, hertz_result_to_json, hyperelastic_summary_json,
     laminate_audit_to_json, material_regions_json, param_optimize_summary_json,
     piezo_summary_json, poroelastic_summary_json, port_stiffness_summary_json,
@@ -28,7 +29,8 @@ use crate::structural::{
     StaticResult, StressLinearizationResult,
 };
 use crate::thermal::{
-    DarcyResult, ElectroThermalResult, PoroelasticResult, ThermalResult, ThermalShockResult,
+    DarcyResult, DiffusionStressResult, ElectroThermalResult, PoroelasticResult, ThermalResult,
+    ThermalShockResult,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,6 +89,32 @@ fn push_rec(
         summary,
         quantitative_detail: detail,
     });
+}
+
+#[inline(never)]
+fn flag_audit_risk(
+    a: &mut EngineeringAudit,
+    is_fail: bool,
+    fail_score: u32,
+    warn_score: u32,
+    category: &str,
+    summary: String,
+    detail: &str,
+) {
+    if is_fail {
+        a.verdict = AuditVerdict::Fail;
+        a.score_0_100 = a.score_0_100.min(fail_score);
+    } else if a.verdict == AuditVerdict::Pass {
+        a.verdict = AuditVerdict::Warning;
+        a.score_0_100 = a.score_0_100.min(warn_score);
+    }
+    prepend_rec(
+        &mut a.recommendations,
+        category,
+        if is_fail { "CRITICAL" } else { "RECOMMENDED" },
+        summary,
+        detail.into(),
+    );
 }
 
 #[inline(never)]
@@ -166,6 +194,7 @@ pub struct EngineeringAudit {
     pub port_stiffness: Option<Box<PortStiffnessResult>>,
     pub darcy_seepage: Option<Box<DarcyResult>>,
     pub poroelastic: Option<Box<PoroelasticResult>>,
+    pub diffusion_stress: Option<Box<DiffusionStressResult>>,
     pub param_optimize: Option<Box<ParamOptResult>>,
     pub psd_fatigue: Option<Box<PsdFatigueResult>>,
     pub thermal_shock: Option<Box<ThermalShockResult>>,
@@ -222,6 +251,7 @@ impl EngineeringAudit {
             port_stiffness: None,
             darcy_seepage: None,
             poroelastic: None,
+            diffusion_stress: None,
             param_optimize: None,
             psd_fatigue: None,
             thermal_shock: None,
@@ -356,6 +386,9 @@ impl EngineeringAudit {
         }
         if let Some(ref pe) = self.poroelastic {
             j_val(&mut m, "poroelastic", poroelastic_summary_json(pe));
+        }
+        if let Some(ref ds) = self.diffusion_stress {
+            j_val(&mut m, "diffusion_stress", diffusion_stress_summary_json(ds));
         }
         if let Some(ref po) = self.param_optimize {
             j_val(&mut m, "param_optimize", param_optimize_summary_json(po));
@@ -513,18 +546,12 @@ pub fn audit_executed_simulation(exec: &ExecutedSimulation) -> EngineeringAudit 
             a.thermal_margin_c =
                 Some(exec.material.max_service_temp_c - ts.peak_thermal.max_temp_c);
             if ts.min_safety_factor < target || ts.shock_amplification > 1.5 {
-                let is_fail = ts.min_safety_factor < 1.0;
-                if is_fail {
-                    a.verdict = AuditVerdict::Fail;
-                    a.score_0_100 = a.score_0_100.min(25);
-                } else if a.verdict == AuditVerdict::Pass && ts.min_safety_factor < target {
-                    a.verdict = AuditVerdict::Warning;
-                    a.score_0_100 = a.score_0_100.min(65);
-                }
-                prepend_rec(
-                    &mut a.recommendations,
+                flag_audit_risk(
+                    &mut a,
+                    ts.min_safety_factor < 1.0,
+                    25,
+                    65,
                     "THERMAL_SHOCK_RISK",
-                    if is_fail { "CRITICAL" } else { "RECOMMENDED" },
                     format!(
                         "Transient thermal shock peak {:.1} MPa @ t={:.2}s (FoS {:.2}x, amp {:.2}x, grad {:.1} C/mm, Bi={:.2})",
                         ts.peak_von_mises_pa * 1e-6,
@@ -534,7 +561,7 @@ pub fn audit_executed_simulation(exec: &ExecutedSimulation) -> EngineeringAudit 
                         ts.max_temp_gradient_c_per_mm,
                         ts.biot_number
                     ),
-                    "Reduce quench rate / heat transfer coefficient h, lower section thickness L_c to cut Biot number, or switch to higher k/(E*alpha) alloy (e.g. Copper/Al or low-CTE Ti/Invar).".into(),
+                    "Reduce quench rate / heat transfer coefficient h, lower section thickness L_c to cut Biot number, or switch to higher k/(E*alpha) alloy (e.g. Copper/Al or low-CTE Ti/Invar).",
                 );
             }
             a.thermal_shock = Some(ts.clone());
@@ -561,25 +588,19 @@ pub fn audit_executed_simulation(exec: &ExecutedSimulation) -> EngineeringAudit 
             );
             a.analysis = "piezoelectric".into();
             if pz.depoling_risk {
-                let is_fail = pz.max_electric_field_kv_mm >= pz.depoling_limit_kv_mm;
-                if is_fail {
-                    a.verdict = AuditVerdict::Fail;
-                    a.score_0_100 = a.score_0_100.min(25);
-                } else if a.verdict == AuditVerdict::Pass {
-                    a.verdict = AuditVerdict::Warning;
-                    a.score_0_100 = a.score_0_100.min(65);
-                }
-                prepend_rec(
-                    &mut a.recommendations,
+                flag_audit_risk(
+                    &mut a,
+                    pz.max_electric_field_kv_mm >= pz.depoling_limit_kv_mm,
+                    25,
+                    65,
                     "PIEZO_DEPOLING_RISK",
-                    if is_fail { "CRITICAL" } else { "RECOMMENDED" },
                     format!(
                         "Electric field {:.3} kV/mm approaches/exceeds depoling limit {:.3} kV/mm ({:.0}%)",
                         pz.max_electric_field_kv_mm,
                         pz.depoling_limit_kv_mm,
                         (pz.max_electric_field_kv_mm / pz.depoling_limit_kv_mm.max(1e-9)) * 100.0
                     ),
-                    "Increase piezo layer thickness t, reduce drive voltage, or switch to harder PZT_4 / PVDF.".into(),
+                    "Increase piezo layer thickness t, reduce drive voltage, or switch to harder PZT_4 / PVDF.",
                 );
             }
             a.piezoelectric = Some(pz.clone());
@@ -605,26 +626,20 @@ pub fn audit_executed_simulation(exec: &ExecutedSimulation) -> EngineeringAudit 
             a.modal_mass_ratios_xyz = Some(cb.base_modal.cumulative_mass_ratios);
             if cb.critical_speed_risk {
                 let margin = cb.min_separation_margin_pct.unwrap_or(0.0);
-                let crit_rpm = cb.nearest_critical_rpm.unwrap_or(0.0);
-                let ord = cb.nearest_critical_order.unwrap_or(1);
-                a.verdict = if margin < 5.0 {
-                    AuditVerdict::Fail
-                } else {
-                    AuditVerdict::Warning
-                };
-                a.score_0_100 = if margin < 5.0 { 30 } else { 65 };
-                prepend_rec(
-                    &mut a.recommendations,
+                flag_audit_risk(
+                    &mut a,
+                    margin < 5.0,
+                    30,
+                    65,
                     "CRITICAL_SPEED_PROXIMITY",
-                    if margin < 5.0 { "CRITICAL" } else { "RECOMMENDED" },
                     format!(
                         "Operating speed {:.0} RPM is within {:.1}% of {}X critical speed {:.0} RPM (< 15% API 617 margin)",
                         cb.operating_rpm.unwrap_or(0.0),
                         margin,
-                        ord,
-                        crit_rpm
+                        cb.nearest_critical_order.unwrap_or(1),
+                        cb.nearest_critical_rpm.unwrap_or(0.0)
                     ),
-                    "Increase bearing/shaft stiffness, reduce overhung rotor mass, or shift operating speed outside the +-15% exclusion band.".into(),
+                    "Increase bearing/shaft stiffness, reduce overhung rotor mass, or shift operating speed outside the +-15% exclusion band.",
                 );
             }
             a.campbell = Some(cb.clone());
@@ -652,6 +667,39 @@ pub fn audit_executed_simulation(exec: &ExecutedSimulation) -> EngineeringAudit 
             }
             .into();
             a.poroelastic = Some(pe.clone());
+            a
+        }
+        SimulationOutcome::DiffusionStress(ds) => {
+            let target = match exec.spec.solve {
+                SolveSpec::Diffusion { target_fos, .. } => target_fos,
+                _ => 1.5,
+            };
+            let mut a = audit_static(
+                &exec.spec.name,
+                &exec.mesh,
+                &exec.material,
+                &ds.peak_static,
+                target,
+            );
+            a.analysis = "fickian_diffusion_stress".into();
+            if ds.min_safety_factor < target {
+                flag_audit_risk(
+                    &mut a,
+                    ds.min_safety_factor < 1.0,
+                    25,
+                    65,
+                    "DIFFUSION_STRESS_RISK",
+                    format!(
+                        "Diffusion-induced peak stress {:.1} MPa (tensile {:.1} MPa, FoS {:.2}x @ t={:.1}s)",
+                        ds.peak_von_mises_pa * 1e-6,
+                        ds.max_tensile_principal_pa * 1e-6,
+                        ds.min_safety_factor,
+                        ds.critical_time_s
+                    ),
+                    "Lower surface charge/flux rate J, reduce diffusion thickness L, or select lower swelling coefficient beta_c / higher diffusivity D.",
+                );
+            }
+            a.diffusion_stress = Some(ds.clone());
             a
         }
         SimulationOutcome::Harmonic(hm) => audit_harmonic(&exec.spec.name, hm),
@@ -748,13 +796,6 @@ pub fn audit_executed_simulation(exec: &ExecutedSimulation) -> EngineeringAudit 
             audit.min_safety_factor = Some(la.fpf_reserve_factor);
         }
         if la.fpf_reserve_factor < audit.target_safety_factor {
-            if la.fpf_reserve_factor < 1.0 {
-                audit.verdict = AuditVerdict::Fail;
-                audit.score_0_100 = audit.score_0_100.min(28);
-            } else if audit.verdict == AuditVerdict::Pass {
-                audit.verdict = AuditVerdict::Warning;
-                audit.score_0_100 = audit.score_0_100.min(68);
-            }
             let fix_hint = match la.fpf_mode.as_str() {
                 "matrix_tension" | "matrix_compression" => {
                     "Matrix cracking governs FPF: add +/-45 deg plies or re-orient transverse 90 deg plies toward principal load direction."
@@ -764,18 +805,22 @@ pub fn audit_executed_simulation(exec: &ExecutedSimulation) -> EngineeringAudit 
                 }
                 _ => "Fiber failure governs FPF: increase laminate ply count along primary load axis.",
             };
-            prepend_rec(&mut audit.recommendations, "LAMINATE_FPF", if la.fpf_reserve_factor < 1.0 {
-                        "CRITICAL"
-                    } else {
-                        "RECOMMENDED"
-                    }, format!(
-                        "First-Ply Failure at ply #{} ({:.1} deg): Tsai-Wu RF = {:.2}x (FI = {:.3}), mode = {}",
-                        la.fpf_ply_index,
-                        la.fpf_angle_deg,
-                        la.fpf_reserve_factor,
-                        la.fpf_tsai_wu_index,
-                        la.fpf_mode
-                    ), fix_hint.into());
+            flag_audit_risk(
+                &mut audit,
+                la.fpf_reserve_factor < 1.0,
+                28,
+                68,
+                "LAMINATE_FPF",
+                format!(
+                    "First-Ply Failure at ply #{} ({:.1} deg): Tsai-Wu RF = {:.2}x (FI = {:.3}), mode = {}",
+                    la.fpf_ply_index,
+                    la.fpf_angle_deg,
+                    la.fpf_reserve_factor,
+                    la.fpf_tsai_wu_index,
+                    la.fpf_mode
+                ),
+                fix_hint,
+            );
         }
         audit.laminate_audit = Some(la.clone());
     }
@@ -2174,6 +2219,7 @@ fn outcome_mass_kg(exec: &ExecutedSimulation) -> f64 {
         SimulationOutcome::PortStiffness(ps) => ps.total_mass_kg,
         SimulationOutcome::Darcy(dr) => dr.total_volume_m3 * 1000.0,
         SimulationOutcome::Poroelastic(pe) => pe.static_result.total_mass_kg,
+        SimulationOutcome::DiffusionStress(ds) => ds.peak_static.total_mass_kg,
         SimulationOutcome::Harmonic(hm) => hm.total_mass_kg,
         SimulationOutcome::TransientDynamic(td) => td.total_mass_kg,
         SimulationOutcome::RandomVibration(rv) => rv.total_mass_kg,

@@ -311,9 +311,9 @@ fn mesh_solid_dyn(oracle: &dyn SolidOracle, cfg: &MesherConfig) -> Result<Volume
                 }
             }
         }
-        for i in 0..grid.len() {
-            if comp_id[i] != best_comp {
-                grid[i] = false;
+        for (g, &c) in grid.iter_mut().zip(comp_id.iter()) {
+            if c != best_comp {
+                *g = false;
             }
         }
     }

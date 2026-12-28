@@ -1958,6 +1958,16 @@ pub fn render_executed_png(
             cm,
             None,
         ),
+        SimulationOutcome::DiffusionStress(ds) => render_static_report_png(
+            path,
+            &format!("{name} (DIFFUSION STRESS c_avg={:.2})", ds.avg_conc),
+            &exec.mesh,
+            &exec.material,
+            &ds.peak_static,
+            view,
+            cm,
+            None,
+        ),
         SimulationOutcome::Harmonic(hm) => {
             let stub = field_static_stub(
                 hm.peak_displacements.clone(),

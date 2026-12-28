@@ -366,9 +366,8 @@ pub fn solve_transient_dynamic(
         let mut best_work = -1.0_f64;
         for m in &mod_res.modes {
             let mut pf = 0.0_f64;
-            for (ni, &d) in m.displacements.iter().enumerate() {
-                pf += (d.x * f0[3 * ni] + d.y * f0[3 * ni + 1] + d.z * f0[3 * ni + 2])
-                    * m.m_norm_scale;
+            for (&d, fc) in m.displacements.iter().zip(f0.chunks_exact(3)) {
+                pf += (d.x * fc[0] + d.y * fc[1] + d.z * fc[2]) * m.m_norm_scale;
             }
             let work = (pf * pf) / m.omega_rad_s.powi(2).max(1e-12);
             if work > best_work {
@@ -422,8 +421,8 @@ pub fn solve_transient_dynamic(
         let (stat_sol, _) = ReusableEffSolver::build(k_stat)?;
         let u_stat = stat_sol.solve(&f_stat, &vec![0.0; n_dof])?;
         let mut s_max = 0.0_f64;
-        for ni in 0..n_nodes {
-            s_max = s_max.max(Vec3::new(u_stat[3 * ni], u_stat[3 * ni + 1], u_stat[3 * ni + 2]).norm());
+        for ch in u_stat.chunks_exact(3) {
+            s_max = s_max.max(Vec3::new(ch[0], ch[1], ch[2]).norm());
         }
         s_max
     } else {
@@ -441,10 +440,10 @@ pub fn solve_transient_dynamic(
         .clone()
         .filter(|x| x.len() == n_dof)
         .unwrap_or_else(|| vec![0.0; n_dof]);
-    for i in 0..n_dof {
-        if is_fixed[i] {
-            u[i] = 0.0;
-            v[i] = 0.0;
+    for ((ui, vi), &fx) in u.iter_mut().zip(v.iter_mut()).zip(is_fixed.iter()) {
+        if fx {
+            *ui = 0.0;
+            *vi = 0.0;
         }
     }
     let g0 = problem.load_profile.eval(0.0);
@@ -458,10 +457,17 @@ pub fn solve_transient_dynamic(
     }
     let mut rhs0 = vec![0.0; n_dof];
     let mut rhs0_norm = 0.0_f64;
-    for i in 0..n_dof {
-        if !is_fixed[i] {
-            let r = g0 * f0[i] - ku[i] - alpha_m * mv[i] - beta_k * kv0[i];
-            rhs0[i] = r;
+    for (((((dst, &fx), &fi), &kui), &mvi), &kv0i) in rhs0
+        .iter_mut()
+        .zip(is_fixed.iter())
+        .zip(f0.iter())
+        .zip(ku.iter())
+        .zip(mv.iter())
+        .zip(kv0.iter())
+    {
+        if !fx {
+            let r = g0 * fi - kui - alpha_m * mvi - beta_k * kv0i;
+            *dst = r;
             rhs0_norm = rhs0_norm.max(r.abs());
         }
     }
@@ -476,10 +482,9 @@ pub fn solve_transient_dynamic(
 
     let ke0 = (0.5 * v.iter().zip(mv.iter()).map(|(&x, &y)| x * y).sum::<f64>()).max(0.0);
     let se0 = (0.5 * u.iter().zip(ku.iter()).map(|(&x, &y)| x * y).sum::<f64>()).max(0.0);
-    let mut u0_max = 0.0_f64;
-    let mut u0_node = 0usize;
-    for ni in 0..n_nodes {
-        let mag = Vec3::new(u[3 * ni], u[3 * ni + 1], u[3 * ni + 2]).norm();
+    let (mut u0_max, mut u0_node) = (0.0_f64, 0usize);
+    for (ni, ch) in u.chunks_exact(3).enumerate() {
+        let mag = Vec3::new(ch[0], ch[1], ch[2]).norm();
         if mag > u0_max {
             u0_max = mag;
             u0_node = ni;
@@ -514,9 +519,15 @@ pub fn solve_transient_dynamic(
         let t_next = step as f64 * dt;
         let g_t = problem.load_profile.eval(t_next);
 
-        for i in 0..n_dof {
-            m_vec[i] = a0 * u[i] + a2 * v[i] + a3 * a[i];
-            c_vec[i] = a1 * u[i] + a4 * v[i] + a5 * a[i];
+        for ((((mv_s, cv_s), &ui), &vi), &ai) in m_vec
+            .iter_mut()
+            .zip(c_vec.iter_mut())
+            .zip(u.iter())
+            .zip(v.iter())
+            .zip(a.iter())
+        {
+            *mv_s = a0 * ui + a2 * vi + a3 * ai;
+            *cv_s = a1 * ui + a4 * vi + a5 * ai;
         }
         m_orig.spmv(&m_vec, &mut m_acc);
         if alpha_m > 0.0 {
@@ -526,34 +537,52 @@ pub fn solve_transient_dynamic(
             k_orig.spmv(&c_vec, &mut c_k_acc);
         }
 
-        for i in 0..n_dof {
-            if is_fixed[i] {
-                rhs_eff[i] = 0.0;
+        for (((((dst, &fx), &fi), &ma), &cma), &cka) in rhs_eff
+            .iter_mut()
+            .zip(is_fixed.iter())
+            .zip(f0.iter())
+            .zip(m_acc.iter())
+            .zip(c_m_acc.iter())
+            .zip(c_k_acc.iter())
+        {
+            *dst = if fx {
+                0.0
             } else {
-                let mut val = g_t * f0[i] + m_acc[i];
+                let mut val = g_t * fi + ma;
                 if alpha_m > 0.0 {
-                    val += alpha_m * c_m_acc[i];
+                    val += alpha_m * cma;
                 }
                 if beta_k > 0.0 {
-                    val += beta_k * c_k_acc[i];
+                    val += beta_k * cka;
                 }
-                rhs_eff[i] = val;
-            }
+                val
+            };
         }
 
         let u_next = eff_solver.solve(&rhs_eff, &u)?;
-        for i in 0..n_dof {
-            let a_next = a0 * (u_next[i] - u[i]) - a2 * v[i] - a3 * a[i];
-            let v_next = v[i] + a6 * a[i] + a7 * a_next;
-            u[i] = if is_fixed[i] { 0.0 } else { u_next[i] };
-            v[i] = if is_fixed[i] { 0.0 } else { v_next };
-            a[i] = if is_fixed[i] { 0.0 } else { a_next };
+        for ((((ui, vi), ai), &un), &fx) in u
+            .iter_mut()
+            .zip(v.iter_mut())
+            .zip(a.iter_mut())
+            .zip(u_next.iter())
+            .zip(is_fixed.iter())
+        {
+            if fx {
+                *ui = 0.0;
+                *vi = 0.0;
+                *ai = 0.0;
+            } else {
+                let a_next = a0 * (un - *ui) - a2 * *vi - a3 * *ai;
+                let v_next = *vi + a6 * *ai + a7 * a_next;
+                *ui = un;
+                *vi = v_next;
+                *ai = a_next;
+            }
         }
 
-        let mut step_max = 0.0_f64;
-        let mut step_max_node = 0usize;
-        for ni in 0..n_nodes {
-            let mag = Vec3::new(u[3 * ni], u[3 * ni + 1], u[3 * ni + 2]).norm();
+        let (mut step_max, mut step_max_node) = (0.0_f64, 0usize);
+        for (ni, ch) in u.chunks_exact(3).enumerate() {
+            let mag = Vec3::new(ch[0], ch[1], ch[2]).norm();
             if mag > step_max {
                 step_max = mag;
                 step_max_node = ni;

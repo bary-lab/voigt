@@ -404,20 +404,10 @@ fn assemble_radiation_residual_and_tangent(
             let Some(face) = mesh.surface_faces.get(fi) else {
                 continue;
             };
-            if face.nodes.len() == 4 {
-                let fnodes = [face.nodes[0], face.nodes[1], face.nodes[2], face.nodes[3]];
-                let pts = [
-                    mesh.nodes[fnodes[0]],
-                    mesh.nodes[fnodes[1]],
-                    mesh.nodes[fnodes[2]],
-                    mesh.nodes[fnodes[3]],
-                ];
-                let t_loc = [
-                    temps_c[fnodes[0]],
-                    temps_c[fnodes[1]],
-                    temps_c[fnodes[2]],
-                    temps_c[fnodes[3]],
-                ];
+            if let &[n0, n1, n2, n3] = face.nodes.as_slice() {
+                let fnodes = [n0, n1, n2, n3];
+                let pts = crate::element::tet4_pts(&mesh.nodes, fnodes);
+                let t_loc: [f64; 4] = std::array::from_fn(|i| temps_c[fnodes[i]]);
                 const QUAD_CORNERS: [[f64; 2]; 4] =
                     [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]];
                 for &xi in &GAUSS_2_PTS {
@@ -446,37 +436,11 @@ fn assemble_radiation_residual_and_tangent(
                         }
                     }
                 }
-            } else if face.nodes.len() == 3 {
-                let c0 = face.nodes[0];
-                let c1 = face.nodes[1];
-                let c2 = face.nodes[2];
+            } else if let &[c0, c1, c2] = face.nodes.as_slice() {
                 let area = face.area;
 
                 if let Element::Tet10(en) = mesh.elements[face.element_idx] {
-                    let edges = [
-                        (0usize, 1usize, 4usize),
-                        (1, 2, 5),
-                        (2, 0, 6),
-                        (0, 3, 7),
-                        (1, 3, 8),
-                        (2, 3, 9),
-                    ];
-                    let find_mid = |u: usize, v: usize| -> Option<usize> {
-                        for (ea, eb, ms) in edges {
-                            let na = en[ea];
-                            let nb = en[eb];
-                            if (na == u && nb == v) || (na == v && nb == u) {
-                                return Some(en[ms]);
-                            }
-                        }
-                        None
-                    };
-                    if let (Some(m01), Some(m12), Some(m20)) = (
-                        find_mid(c0, c1),
-                        find_mid(c1, c2),
-                        find_mid(c2, c0),
-                    ) {
-                        let n6 = [c0, c1, c2, m01, m12, m20];
+                    if let Some(n6) = crate::element::tet10_face_nodes(en, [c0, c1, c2]) {
                         const TRI_4: [([f64; 3], f64); 4] = [
                             ([1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0], -27.0 / 48.0),
                             ([0.6, 0.2, 0.2], 25.0 / 48.0),
@@ -752,11 +716,17 @@ pub fn solve_thermal_steady(
         let mut res = vec![0.0; n];
         let mut r_sq = 0.0;
         let mut int_sq = 0.0;
-        for i in 0..n {
-            if !is_fixed[i] {
-                let int_i = kt_t[i] + r_rad[i];
-                let ri = rhs[i] - int_i;
-                res[i] = ri;
+        for ((((res_i, &fix), &kt), &rr), &rh) in res
+            .iter_mut()
+            .zip(is_fixed.iter())
+            .zip(kt_t.iter())
+            .zip(r_rad.iter())
+            .zip(rhs.iter())
+        {
+            if !fix {
+                let int_i = kt + rr;
+                let ri = rh - int_i;
+                *res_i = ri;
                 r_sq += ri * ri;
                 int_sq += int_i * int_i;
             }
@@ -781,17 +751,17 @@ pub fn solve_thermal_steady(
 
         // Damped step ensuring every node stays physically above absolute zero (> -270 C)
         let mut alpha = 1.0_f64;
-        for (i, &d) in dt.iter().enumerate() {
-            if !is_fixed[i] && temps[i] + alpha * d < -270.0 {
-                let safe = ((-270.0 - temps[i]) / d).clamp(0.05, 1.0);
+        for ((&fix, &ti), &d) in is_fixed.iter().zip(temps.iter()).zip(dt.iter()) {
+            if !fix && ti + alpha * d < -270.0 {
+                let safe = ((-270.0 - ti) / d).clamp(0.05, 1.0);
                 alpha = alpha.min(safe * 0.5);
             }
         }
         let mut max_step = 0.0_f64;
-        for i in 0..n {
-            if !is_fixed[i] {
-                let step = alpha * dt[i];
-                temps[i] += step;
+        for ((ti, &fix), &d) in temps.iter_mut().zip(is_fixed.iter()).zip(dt.iter()) {
+            if !fix {
+                let step = alpha * d;
+                *ti += step;
                 max_step = max_step.max(step.abs());
             }
         }
@@ -915,29 +885,39 @@ fn solve_thermal_transient_inner(
         fixed_val[dof] = val;
     }
     let diag = a_eff.diagonal();
-    for r in 0..a_raw.nrows {
-        if is_fixed[r] {
-            a_orig_fixed_col_rhs[r] = diag[r] * fixed_val[r];
+    for ((((slot, &fix), &fv), &dg), w) in a_orig_fixed_col_rhs
+        .iter_mut()
+        .zip(is_fixed.iter())
+        .zip(fixed_val.iter())
+        .zip(diag.iter())
+        .zip(a_raw.row_ptr.windows(2))
+    {
+        if fix {
+            *slot = dg * fv;
         } else {
             let mut sub = 0.0;
-            for idx in a_raw.row_ptr[r]..a_raw.row_ptr[r + 1] {
-                let col = a_raw.col_idx[idx];
+            for (&col, &val) in a_raw.col_idx[w[0]..w[1]]
+                .iter()
+                .zip(a_raw.values[w[0]..w[1]].iter())
+            {
                 if is_fixed[col] {
-                    sub += a_raw.values[idx] * fixed_val[col];
+                    sub += val * fixed_val[col];
                 }
             }
-            a_orig_fixed_col_rhs[r] = -sub;
+            *slot = -sub;
         }
     }
 
     for step in 1..=num_steps {
         b_mat.spmv(&temps, &mut b_t);
-        for i in 0..mesh.num_nodes() {
-            if is_fixed[i] {
-                step_rhs[i] = a_orig_fixed_col_rhs[i];
-            } else {
-                step_rhs[i] = b_t[i] + q_rhs[i] + a_orig_fixed_col_rhs[i];
-            }
+        for ((((dst, &fix), &bt), &qr), &adj) in step_rhs
+            .iter_mut()
+            .zip(is_fixed.iter())
+            .zip(b_t.iter())
+            .zip(q_rhs.iter())
+            .zip(a_orig_fixed_col_rhs.iter())
+        {
+            *dst = if fix { adj } else { bt + qr + adj };
         }
         if let Some(ref fac) = direct_factor {
             temps = fac.solve(&step_rhs);
@@ -1935,7 +1915,13 @@ fn volume_weighted_scalar_avg(mesh: &VolumeMesh, elem_vols: &[f64], vals: &[f64]
     let mut den = 0.0;
     for (elem, &v) in mesh.elements.iter().zip(elem_vols.iter()) {
         let en = elem.nodes();
-        let avg_e: f64 = en.iter().map(|&ni| vals[ni]).sum::<f64>() / en.len().max(1) as f64;
+        // Exact integral average of nodal field over element:
+        // HEX8/TET4 -> arithmetic mean of all nodes; TET10 -> arithmetic mean of 6 mid-edge nodes!
+        let avg_e = if en.len() == 10 {
+            en[4..10].iter().map(|&ni| vals[ni]).sum::<f64>() / 6.0
+        } else {
+            en.iter().map(|&ni| vals[ni]).sum::<f64>() / en.len().max(1) as f64
+        };
         num += avg_e * v;
         den += v;
     }
@@ -2208,4 +2194,347 @@ pub fn solve_poroelastic(
         consolidation_history: history,
         total_time_ms: t_total.elapsed_ms(),
     })
+}
+
+/// Boundary conditions for 3D Fickian mass diffusion (`dc/dt - div(D * grad(c)) = 0`).
+#[derive(Debug, Clone)]
+pub enum DiffusionBC {
+    /// Prescribed Dirichlet species concentration c = value on listed nodes.
+    FixedConcentration { nodes: Vec<usize>, value: f64 },
+    /// Prescribed inward species/molar flux J = -D * grad(c) . n on listed surface faces.
+    SpeciesFlux { face_indices: Vec<usize>, flux: f64 },
+}
+
+/// One time step summary in transient 3D Fickian diffusion-induced stress simulation.
+#[derive(Debug, Clone)]
+pub struct DiffusionStep {
+    pub step: usize,
+    pub time_s: f64,
+    pub min_conc: f64,
+    pub max_conc: f64,
+    pub avg_conc: f64,
+    pub max_grad: f64,
+    pub max_vm_mpa: f64,
+    pub max_tensile_mpa: f64,
+    pub min_compressive_mpa: f64,
+    pub max_disp_mm: f64,
+}
+
+/// Problem specification for 3D Fickian Mass Diffusion & Chemical Swelling / Intercalation Stress.
+#[derive(Debug, Clone)]
+pub struct DiffusionStressProblem {
+    pub structural: StaticProblem,
+    /// Isotropic mass diffusivity D [m^2/s] (> 0).
+    pub diffusivity_m2_s: f64,
+    /// Chemical expansion / swelling coefficient beta_c (eps_chem = beta_c * (c - c_ref) * I).
+    pub swelling_coeff: f64,
+    /// Stress-free reference concentration c_ref (default 0.0).
+    pub ref_conc: f64,
+    /// Initial uniform concentration c_0 for transient diffusion (default 0.0).
+    pub initial_conc: f64,
+    /// Optional transient duration [s]. `None` runs steady-state Fick's First Law + swelling stress.
+    pub duration_s: Option<f64>,
+    /// Number of Crank-Nicolson transient steps (default 20).
+    pub num_steps: usize,
+    pub bcs: Vec<DiffusionBC>,
+}
+
+impl DiffusionStressProblem {
+    pub fn new(material: Material, diffusivity_m2_s: f64, swelling_coeff: f64) -> Self {
+        Self {
+            structural: StaticProblem::new(material),
+            diffusivity_m2_s,
+            swelling_coeff,
+            ref_conc: 0.0,
+            initial_conc: 0.0,
+            duration_s: None,
+            num_steps: 20,
+            bcs: Vec::new(),
+        }
+    }
+}
+
+/// Complete output of 3D Fickian Mass Diffusion & Chemical Swelling / Intercalation Stress solve.
+#[derive(Debug, Clone)]
+pub struct DiffusionStressResult {
+    pub is_transient: bool,
+    pub diffusivity_m2_s: f64,
+    pub swelling_coeff: f64,
+    pub ref_conc: f64,
+    pub initial_conc: f64,
+    pub duration_s: f64,
+    pub concentrations: Vec<f64>,
+    pub min_conc: f64,
+    pub max_conc: f64,
+    pub avg_conc: f64,
+    pub total_flux: f64,
+    pub max_grad: f64,
+    pub peak_static: StaticResult,
+    pub final_static: StaticResult,
+    pub critical_time_s: f64,
+    pub peak_von_mises_pa: f64,
+    pub max_tensile_principal_pa: f64,
+    pub min_compressive_principal_pa: f64,
+    pub min_safety_factor: f64,
+    pub time_history: Vec<DiffusionStep>,
+    pub total_time_ms: f64,
+}
+
+#[inline(never)]
+fn principal_extrema_pa(st: &StaticResult) -> (f64, f64) {
+    let mut max_t = f64::NEG_INFINITY;
+    let mut min_c = f64::INFINITY;
+    for s in &st.nodal_stresses {
+        let p = s.principal_stresses();
+        max_t = max_t.max(p[0]);
+        min_c = min_c.min(p[2]);
+    }
+    if !max_t.is_finite() {
+        (0.0, 0.0)
+    } else {
+        (max_t, min_c)
+    }
+}
+
+/// Solve 3D Fickian Mass Diffusion (`dc/dt - div(D grad c) = 0`) coupled to chemical swelling /
+/// intercalation stress (`eps_chem = beta_c * (c - c_ref) * I`), reusing existing scalar FEM and
+/// shared-K `solve_static_loadcases`.
+#[inline(never)]
+pub fn solve_diffusion_stress(
+    mesh: &VolumeMesh,
+    problem: &DiffusionStressProblem,
+) -> Result<DiffusionStressResult> {
+    if !(problem.diffusivity_m2_s.is_finite() && problem.diffusivity_m2_s > 0.0) {
+        return Err(VoigtError::inv("Diffusivity D must be positive finite"));
+    }
+    if !(problem.swelling_coeff.is_finite()
+        && problem.ref_conc.is_finite()
+        && problem.initial_conc.is_finite())
+    {
+        return Err(VoigtError::inv(
+            "Diffusion swelling_coeff, ref_conc, and initial_conc must be finite",
+        ));
+    }
+    problem.structural.material.validate()?;
+    let t_total = Timer::now();
+
+    // Map Fickian diffusion onto existing scalar thermal engine: k = D, rho = 1, cp = 1
+    let mut diff_mat = problem.structural.material.clone();
+    diff_mat.thermal_conductivity = problem.diffusivity_m2_s;
+    diff_mat.thermal_conductivity_xyz = None;
+    diff_mat.density = 1.0;
+    diff_mat.specific_heat = 1.0;
+    let mut diff_prob = ThermalProblem::new(diff_mat);
+    for bc in &problem.bcs {
+        match bc {
+            DiffusionBC::FixedConcentration { nodes, value } => {
+                diff_prob.bcs.push(ThermalBC::FixedTemp {
+                    nodes: nodes.clone(),
+                    temp_c: *value,
+                });
+            }
+            DiffusionBC::SpeciesFlux { face_indices, flux } => {
+                diff_prob.bcs.push(ThermalBC::HeatFlux {
+                    face_indices: face_indices.clone(),
+                    flux_w_m2: *flux,
+                });
+            }
+        }
+    }
+
+    // Prepare mechanical mesh & material with chemical expansion coefficient beta_c
+    let mut base_struct = problem.structural.clone();
+    base_struct.material.thermal_expansion = problem.swelling_coeff;
+    if base_struct.constraints.is_empty() && base_struct.foundations.is_empty() {
+        add_isostatic_321_pins(mesh, &mut base_struct.constraints);
+    }
+    let mesh_override: Option<VolumeMesh> = if mesh.material_ids.is_some() {
+        let mut m2 = mesh.clone();
+        for m in &mut m2.materials {
+            m.thermal_conductivity = problem.diffusivity_m2_s;
+            m.thermal_conductivity_xyz = None;
+            m.density = 1.0;
+            m.specific_heat = 1.0;
+            m.thermal_expansion = problem.swelling_coeff;
+        }
+        Some(m2)
+    } else {
+        None
+    };
+    let work_mesh = mesh_override.as_ref().unwrap_or(mesh);
+
+    let elem_vols: Vec<f64> = {
+        let zeros = vec![0.0; work_mesh.num_nodes()];
+        let mut vs = Vec::with_capacity(work_mesh.num_elements());
+        for elem in &work_mesh.elements {
+            let (_, _, v) = element_electric_field_and_joule(elem, &work_mesh.nodes, &zeros, 1.0)?;
+            vs.push(v);
+        }
+        vs
+    };
+
+    if let Some(dur) = problem.duration_s {
+        if !(dur.is_finite() && dur > 0.0) {
+            return Err(VoigtError::inv("Diffusion duration must be positive finite"));
+        }
+        let n_steps = problem.num_steps.max(4);
+        let dt_s = dur / n_steps as f64;
+        let (_, snapshots) = solve_thermal_transient_inner(
+            work_mesh,
+            &diff_prob,
+            problem.initial_conc,
+            dt_s,
+            n_steps,
+            0.5,
+            true,
+        )?;
+
+        let stride = (n_steps / 16).max(1);
+        let mut mech_steps: Vec<usize> = (1..=n_steps)
+            .filter(|&s| s == 1 || s % stride == 0 || s == n_steps)
+            .collect();
+        mech_steps.dedup();
+
+        let mut lc_specs = Vec::with_capacity(mech_steps.len());
+        for &s in &mech_steps {
+            let mut loads = base_struct.loads.clone();
+            loads.push(StructuralLoad::ThermalField {
+                nodal_temp_c: snapshots[s - 1].clone(),
+                ref_temp_c: problem.ref_conc,
+            });
+            lc_specs.push(LoadcaseSpec {
+                name: format!("step_{s}"),
+                loads,
+                prescribed_displacements: Vec::new(),
+            });
+        }
+        let mut shared_base = base_struct;
+        shared_base.loads.clear();
+        let env = solve_static_loadcases(work_mesh, &shared_base, &lc_specs)?;
+
+        let mut history = Vec::with_capacity(n_steps);
+        let mut max_grad_all = 0.0_f64;
+        let mut crit_case_idx = 0usize;
+        let mut peak_vm = -1.0_f64;
+        let mut m_ptr = 0usize;
+        let (mut last_vm, mut last_t, mut last_c, mut last_d) = (0.0, 0.0, 0.0, 0.0);
+
+        for (idx, snap) in snapshots.iter().enumerate() {
+            let step = idx + 1;
+            let t_s = step as f64 * dt_s;
+            let min_c = snap.iter().copied().fold(f64::INFINITY, f64::min);
+            let max_c = snap.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let avg_c = volume_weighted_scalar_avg(work_mesh, &elem_vols, snap);
+            let mut step_grad = 0.0_f64;
+            for elem in &work_mesh.elements {
+                let (g, _, _) = element_electric_field_and_joule(elem, &work_mesh.nodes, snap, 1.0)?;
+                step_grad = step_grad.max(g.norm());
+            }
+            max_grad_all = max_grad_all.max(step_grad);
+            if m_ptr < mech_steps.len() && mech_steps[m_ptr] == step {
+                let sr = &env.cases[m_ptr].result;
+                let (mt, mc) = principal_extrema_pa(sr);
+                last_vm = sr.max_von_mises * 1e-6;
+                last_t = mt * 1e-6;
+                last_c = mc * 1e-6;
+                last_d = sr.max_displacement * 1e3;
+                if sr.max_von_mises > peak_vm {
+                    peak_vm = sr.max_von_mises;
+                    crit_case_idx = m_ptr;
+                }
+                m_ptr += 1;
+            }
+            history.push(DiffusionStep {
+                step,
+                time_s: t_s,
+                min_conc: min_c,
+                max_conc: max_c,
+                avg_conc: avg_c,
+                max_grad: step_grad,
+                max_vm_mpa: last_vm,
+                max_tensile_mpa: last_t,
+                min_compressive_mpa: last_c,
+                max_disp_mm: last_d,
+            });
+        }
+
+        let crit_time_s = mech_steps[crit_case_idx] as f64 * dt_s;
+        let peak_static = env.cases[crit_case_idx].result.clone();
+        let final_static = env
+            .cases
+            .last()
+            .map(|c| c.result.clone())
+            .unwrap_or_else(|| peak_static.clone());
+        let (max_t, min_c) = principal_extrema_pa(&peak_static);
+        let final_conc = snapshots
+            .last()
+            .cloned()
+            .unwrap_or_else(|| vec![problem.initial_conc; work_mesh.num_nodes()]);
+        let (f_min, f_max, f_avg) = history
+            .last()
+            .map(|h| (h.min_conc, h.max_conc, h.avg_conc))
+            .unwrap_or((problem.initial_conc, problem.initial_conc, problem.initial_conc));
+
+        Ok(DiffusionStressResult {
+            is_transient: true,
+            diffusivity_m2_s: problem.diffusivity_m2_s,
+            swelling_coeff: problem.swelling_coeff,
+            ref_conc: problem.ref_conc,
+            initial_conc: problem.initial_conc,
+            duration_s: dur,
+            concentrations: final_conc,
+            min_conc: f_min,
+            max_conc: f_max,
+            avg_conc: f_avg,
+            total_flux: 0.0,
+            max_grad: max_grad_all,
+            min_safety_factor: peak_static.min_safety_factor,
+            peak_von_mises_pa: peak_static.max_von_mises,
+            max_tensile_principal_pa: max_t,
+            min_compressive_principal_pa: min_c,
+            peak_static,
+            final_static,
+            critical_time_s: crit_time_s,
+            time_history: history,
+            total_time_ms: t_total.elapsed_ms(),
+        })
+    } else {
+        let th_res = solve_thermal_steady(work_mesh, &diff_prob)?;
+        let conc = th_res.temperatures_c;
+        let avg_c = volume_weighted_scalar_avg(work_mesh, &elem_vols, &conc);
+        let mut max_grad = 0.0_f64;
+        for elem in &work_mesh.elements {
+            let (g, _, _) = element_electric_field_and_joule(elem, &work_mesh.nodes, &conc, 1.0)?;
+            max_grad = max_grad.max(g.norm());
+        }
+        base_struct.loads.push(StructuralLoad::ThermalField {
+            nodal_temp_c: conc.clone(),
+            ref_temp_c: problem.ref_conc,
+        });
+        let st_res = solve_static(work_mesh, &base_struct)?;
+        let (max_t, min_c) = principal_extrema_pa(&st_res);
+        Ok(DiffusionStressResult {
+            is_transient: false,
+            diffusivity_m2_s: problem.diffusivity_m2_s,
+            swelling_coeff: problem.swelling_coeff,
+            ref_conc: problem.ref_conc,
+            initial_conc: problem.initial_conc,
+            duration_s: 0.0,
+            concentrations: conc,
+            min_conc: th_res.min_temp_c,
+            max_conc: th_res.max_temp_c,
+            avg_conc: avg_c,
+            total_flux: th_res.total_heat_conducted_w,
+            max_grad,
+            min_safety_factor: st_res.min_safety_factor,
+            peak_von_mises_pa: st_res.max_von_mises,
+            max_tensile_principal_pa: max_t,
+            min_compressive_principal_pa: min_c,
+            final_static: st_res.clone(),
+            peak_static: st_res,
+            critical_time_s: 0.0,
+            time_history: Vec::new(),
+            total_time_ms: t_total.elapsed_ms(),
+        })
+    }
 }

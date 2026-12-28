@@ -62,18 +62,20 @@ impl TripletBuilder {
                 counts[r] += 1;
             }
         }
-        let mut offsets = vec![0usize; nrows + 1];
-        for r in 0..nrows {
-            offsets[r + 1] = offsets[r] + counts[r];
+        let mut offsets = Vec::with_capacity(nrows + 1);
+        let mut run = 0usize;
+        offsets.push(0);
+        for &c in &counts {
+            run += c;
+            offsets.push(run);
         }
-        let total = offsets[nrows];
-        let mut buckets: Vec<(usize, f64)> = vec![(0, 0.0); total];
+        let mut buckets: Vec<(usize, f64)> = vec![(0, 0.0); run];
         let mut cursor = offsets[..nrows].to_vec();
         for (r, c, v) in self.entries {
-            if r < nrows && c < ncols {
-                let pos = cursor[r];
+            if let (Some(pos_ref), true) = (cursor.get_mut(r), c < ncols) {
+                let pos = *pos_ref;
                 buckets[pos] = (c, v);
-                cursor[r] = pos + 1;
+                *pos_ref = pos + 1;
             }
         }
 
@@ -84,8 +86,8 @@ impl TripletBuilder {
             let mut local_vals = Vec::new();
             let mut row_tmp: Vec<(usize, f64)> = Vec::new();
 
-            for r in r_lo..r_hi {
-                let slice = &buckets[offsets[r]..offsets[r + 1]];
+            for w in offsets[r_lo..=r_hi].windows(2) {
+                let slice = &buckets[w[0]..w[1]];
                 if slice.is_empty() {
                     local_lens.push(0usize);
                     continue;
@@ -185,22 +187,24 @@ impl CsrMatrix {
         }
     }
 
+    /// Borrow `(col_idx, values)` slices for CSR row `r` with a single out-of-line bounds check.
+    #[inline(never)]
+    pub(crate) fn row_slice(&self, r: usize) -> (&[usize], &[f64]) {
+        let s = self.row_ptr[r];
+        let e = self.row_ptr[r + 1];
+        (&self.col_idx[s..e], &self.values[s..e])
+    }
+
     /// Multi-threaded y = A * x.
     pub fn spmv(&self, x: &[f64], y: &mut [f64]) {
         debug_assert_eq!(x.len(), self.ncols);
         debug_assert_eq!(y.len(), self.nrows);
-        let row_ptr = &self.row_ptr;
-        let col_idx = &self.col_idx;
-        let values = &self.values;
-
         parallel_fill_mut(y, 1024, |r_offset, y_chunk| {
             for (local_r, slot) in y_chunk.iter_mut().enumerate() {
-                let r = r_offset + local_r;
-                let start = row_ptr[r];
-                let end = row_ptr[r + 1];
+                let (cols, vals) = self.row_slice(r_offset + local_r);
                 let mut sum = 0.0;
-                for idx in start..end {
-                    sum += values[idx] * x[col_idx[idx]];
+                for (&v, &c) in vals.iter().zip(cols.iter()) {
+                    sum += v * x[c];
                 }
                 *slot = sum;
             }
@@ -219,9 +223,9 @@ impl CsrMatrix {
         let n = self.nrows.min(self.ncols);
         let mut d = vec![0.0; n];
         for (r, slot) in d.iter_mut().enumerate() {
-            let cols = &self.col_idx[self.row_ptr[r]..self.row_ptr[r + 1]];
+            let (cols, vals) = self.row_slice(r);
             if let Ok(off) = cols.binary_search(&r) {
-                *slot = self.values[self.row_ptr[r] + off];
+                *slot = vals[off];
             }
         }
         d
@@ -229,13 +233,8 @@ impl CsrMatrix {
 
     /// Lookup entry (r, c), returning 0.0 if absent.
     pub fn get(&self, r: usize, c: usize) -> f64 {
-        let start = self.row_ptr[r];
-        let end = self.row_ptr[r + 1];
-        if let Ok(off) = self.col_idx[start..end].binary_search(&c) {
-            self.values[start + off]
-        } else {
-            0.0
-        }
+        let (cols, vals) = self.row_slice(r);
+        cols.binary_search(&c).map(|off| vals[off]).unwrap_or(0.0)
     }
 
     /// Add `delta` to an existing CSR entry `(r, c)`. Returns true if found.
@@ -323,27 +322,25 @@ impl CsrMatrix {
         let mut values = Vec::with_capacity(self.nnz().max(other.nnz()));
         row_ptr.push(0);
 
-        for (wa, wb) in self
-            .row_ptr
-            .windows(2)
-            .zip(other.row_ptr.windows(2))
-            .take(nrows)
-        {
-            let (ac, av) = (&self.col_idx[wa[0]..wa[1]], &self.values[wa[0]..wa[1]]);
-            let (bc, bv) = (&other.col_idx[wb[0]..wb[1]], &other.values[wb[0]..wb[1]]);
+        for r in 0..nrows {
+            let (ac, av) = self.row_slice(r);
+            let (bc, bv) = other.row_slice(r);
             let (mut i, mut j) = (0usize, 0usize);
-            while i < ac.len() && j < bc.len() {
-                if ac[i] < bc[j] {
-                    col_idx.push(ac[i]);
-                    values.push(alpha * av[i]);
+            while let (Some((&ca, &va)), Some((&cb, &vb))) = (
+                ac.get(i).zip(av.get(i)),
+                bc.get(j).zip(bv.get(j)),
+            ) {
+                if ca < cb {
+                    col_idx.push(ca);
+                    values.push(alpha * va);
                     i += 1;
-                } else if bc[j] < ac[i] {
-                    col_idx.push(bc[j]);
-                    values.push(beta * bv[j]);
+                } else if cb < ca {
+                    col_idx.push(cb);
+                    values.push(beta * vb);
                     j += 1;
                 } else {
-                    col_idx.push(ac[i]);
-                    values.push(alpha * av[i] + beta * bv[j]);
+                    col_idx.push(ca);
+                    values.push(alpha * va + beta * vb);
                     i += 1;
                     j += 1;
                 }
@@ -533,16 +530,12 @@ impl Preconditioner for BlockJacobi3Preconditioner {
     fn apply(&self, r: &[f64], z: &mut [f64]) {
         let blocks = &self.inv_blocks;
         parallel_fill_mut(z, 3072, |offset, z_slice| {
-            // Note: offset may not be multiple of 3 if chunk isn't aligned; handle arbitrary offset cleanly.
-            let mut idx = 0;
-            while idx < z_slice.len() {
+            for (idx, dst) in z_slice.iter_mut().enumerate() {
                 let global = offset + idx;
-                let node = global / 3;
-                let comp = global % 3;
-                let base = node * 3;
-                let row = blocks[node].0[comp];
-                z_slice[idx] = row[0] * r[base] + row[1] * r[base + 1] + row[2] * r[base + 2];
-                idx += 1;
+                let base = (global / 3) * 3;
+                let row = blocks[global / 3].0[global % 3];
+                let rb = &r[base..base + 3];
+                *dst = row[0] * rb[0] + row[1] * rb[1] + row[2] * rb[2];
             }
         });
     }
@@ -571,11 +564,11 @@ impl Ic0Preconditioner {
         let mut a_lower = Vec::with_capacity(a.nnz() / 2 + n);
         l_row_ptr.push(0);
         for r in 0..n {
-            for idx in a.row_ptr[r]..a.row_ptr[r + 1] {
-                let c = a.col_idx[idx];
+            let (cols, vals) = a.row_slice(r);
+            for (&c, &v) in cols.iter().zip(vals.iter()) {
                 if c <= r {
                     l_col_idx.push(c);
-                    a_lower.push(a.values[idx]);
+                    a_lower.push(v);
                 }
             }
             if l_col_idx.last().copied() != Some(r) {
@@ -588,21 +581,17 @@ impl Ic0Preconditioner {
         for &shift in &shifts {
             let mut l_val = a_lower.clone();
             if shift > 0.0 {
-                for r in 0..n {
-                    let d_idx = l_row_ptr[r + 1] - 1;
-                    l_val[d_idx] *= 1.0 + shift;
+                for &end in &l_row_ptr[1..] {
+                    l_val[end - 1] *= 1.0 + shift;
                 }
             }
             let mut ok = true;
-            for i in 0..n {
-                let i_start = l_row_ptr[i];
-                let i_end = l_row_ptr[i + 1];
-                let i_diag = i_end - 1;
+            for w in l_row_ptr.windows(2) {
+                let (i_start, i_diag) = (w[0], w[1] - 1);
 
                 for p in i_start..i_diag {
                     let j = l_col_idx[p];
-                    let j_start = l_row_ptr[j];
-                    let j_diag = l_row_ptr[j + 1] - 1;
+                    let (j_start, j_diag) = (l_row_ptr[j], l_row_ptr[j + 1] - 1);
 
                     // Dot product of L[i, 0..j) and L[j, 0..j)
                     let mut sum = l_val[p];
@@ -649,20 +638,22 @@ impl Ic0Preconditioner {
                 for &c in &l_col_idx {
                     lt_counts[c] += 1;
                 }
-                let mut lt_row_ptr = vec![0usize; n + 1];
-                for r in 0..n {
-                    lt_row_ptr[r + 1] = lt_row_ptr[r] + lt_counts[r];
+                let mut lt_row_ptr = Vec::with_capacity(n + 1);
+                let mut run = 0usize;
+                lt_row_ptr.push(0);
+                for &c in &lt_counts {
+                    run += c;
+                    lt_row_ptr.push(run);
                 }
                 let nnz = l_val.len();
                 let mut lt_col_idx = vec![0usize; nnz];
                 let mut lt_val = vec![0.0; nnz];
                 let mut next = lt_row_ptr[..n].to_vec();
-                for r in 0..n {
-                    for idx in l_row_ptr[r]..l_row_ptr[r + 1] {
-                        let c = l_col_idx[idx];
+                for (r, w) in l_row_ptr.windows(2).enumerate() {
+                    for (&c, &v) in l_col_idx[w[0]..w[1]].iter().zip(l_val[w[0]..w[1]].iter()) {
                         let pos = next[c];
                         lt_col_idx[pos] = r;
-                        lt_val[pos] = l_val[idx];
+                        lt_val[pos] = v;
                         next[c] = pos + 1;
                     }
                 }
@@ -705,6 +696,31 @@ impl Preconditioner for Ic0Preconditioner {
                 sum -= lv * z[c];
             }
             z[i] = sum / self.lt_val[start];
+        }
+    }
+}
+
+/// Shared zero-bloat 3x3 nodal block scatter `values[row_ptr[3*na+d] + c_off .. +3] += ke[(3*a+d)*dim + 3*b .. +3] * scale`.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn scatter_3x3_scaled(
+    values: &mut [f64],
+    row_ptr: &[usize],
+    na: usize,
+    c_off: usize,
+    ke: &[f64],
+    a: usize,
+    b: usize,
+    dim: usize,
+    scale: f64,
+) {
+    let rb = &row_ptr[3 * na..3 * na + 3];
+    for (d, &r_base) in rb.iter().enumerate() {
+        let dst = &mut values[r_base + c_off..r_base + c_off + 3];
+        let k0 = (3 * a + d) * dim + 3 * b;
+        let src = &ke[k0..k0 + 3];
+        for (v, &kv) in dst.iter_mut().zip(src.iter()) {
+            *v += kv * scale;
         }
     }
 }
@@ -835,16 +851,24 @@ impl SkylineLdlt {
                 let fc_j = first_col[j];
                 let off_j = row_offset[j];
                 let k_start = fc_i.max(fc_j);
+                let len = j - k_start;
+                let (li_off, lj_off) = (off_i + (k_start - fc_i), off_j + (k_start - fc_j));
                 let mut sum = l_profile[off_i + (j - fc_i)];
-                for k in k_start..j {
-                    sum -= l_profile[off_i + (k - fc_i)] * l_profile[off_j + (k - fc_j)] * d[k];
+                for ((&lik, &ljk), &dk) in l_profile[li_off..li_off + len]
+                    .iter()
+                    .zip(l_profile[lj_off..lj_off + len].iter())
+                    .zip(d[k_start..j].iter())
+                {
+                    sum -= lik * ljk * dk;
                 }
                 l_profile[off_i + (j - fc_i)] = sum / d[j];
             }
             let mut diag = d[i];
-            for k in fc_i..i {
-                let lik = l_profile[off_i + (k - fc_i)];
-                diag -= lik * lik * d[k];
+            for (&lik, &dk) in l_profile[off_i..off_i + (i - fc_i)]
+                .iter()
+                .zip(d[fc_i..i].iter())
+            {
+                diag -= lik * lik * dk;
             }
             if !diag.is_finite() || diag.abs() < 1e-22 {
                 return Err(VoigtError::SingularMatrix(format!(
@@ -1008,9 +1032,14 @@ fn pcg_solve_dyn(
         }
 
         let alpha = rz_old / p_ap;
-        for i in 0..n {
-            x[i] += alpha * p[i];
-            r[i] -= alpha * ap[i];
+        for (((xi, &pi), ri), &api) in x
+            .iter_mut()
+            .zip(p.iter())
+            .zip(r.iter_mut())
+            .zip(ap.iter())
+        {
+            *xi += alpha * pi;
+            *ri -= alpha * api;
         }
 
         rel_res = norm2(&r) / b_norm;
@@ -1039,8 +1068,8 @@ fn pcg_solve_dyn(
             });
         }
         let beta = rz_new / rz_old;
-        for i in 0..n {
-            p[i] = z[i] + beta * p[i];
+        for (pi, &zi) in p.iter_mut().zip(z.iter()) {
+            *pi = zi + beta * *pi;
         }
         rz_old = rz_new;
     }

@@ -291,22 +291,24 @@ fn solve_reduced_spd_eigen(p: usize, k_sub: &[f64], m_sub: &[f64]) -> Result<(Ve
 
     // Standard symmetric matrix S = L^{-1} * K_sub * L^{-T}
     let mut tmp = vec![0.0; p * p];
-    for i in 0..p {
-        for j in 0..p {
+    for (i, (li_row, tmp_row)) in l_inv.chunks_exact(p).zip(tmp.chunks_exact_mut(p)).enumerate() {
+        for (j, slot) in tmp_row.iter_mut().enumerate() {
             let mut sum = 0.0;
-            for k in 0..=i {
-                sum += l_inv[i * p + k] * k_sub[k * p + j];
+            for (k, &lik) in li_row.iter().enumerate().take(i + 1) {
+                sum += lik * k_sub[k * p + j];
             }
-            tmp[i * p + j] = sum;
+            *slot = sum;
         }
     }
     let mut s = vec![0.0; p * p];
-    for i in 0..p {
-        for j in i..p {
-            let mut sum = 0.0;
-            for k in 0..=j {
-                sum += tmp[i * p + k] * l_inv[j * p + k];
-            }
+    for (i, tmp_row) in tmp.chunks_exact(p).enumerate() {
+        for (j, lj_row) in l_inv.chunks_exact(p).enumerate().skip(i) {
+            let sum: f64 = tmp_row
+                .iter()
+                .zip(lj_row.iter())
+                .take(j + 1)
+                .map(|(&a, &b)| a * b)
+                .sum();
             s[i * p + j] = sum;
             s[j * p + i] = sum;
         }
@@ -315,13 +317,13 @@ fn solve_reduced_spd_eigen(p: usize, k_sub: &[f64], m_sub: &[f64]) -> Result<(Ve
     let (evals, w_vecs) = dense_symmetric_eigen(p, s);
     // Back-transform Z = L^{-T} * W
     let mut z = vec![0.0; p * p];
-    for col in 0..p {
-        for row in 0..p {
+    for (row, z_row) in z.chunks_exact_mut(p).enumerate() {
+        for (col, slot) in z_row.iter_mut().enumerate() {
             let mut sum = 0.0;
-            for k in row..p {
-                sum += l_inv[k * p + row] * w_vecs[k * p + col];
+            for (li_k, w_k) in l_inv.chunks_exact(p).zip(w_vecs.chunks_exact(p)).skip(row) {
+                sum += li_k[row] * w_k[col];
             }
-            z[row * p + col] = sum;
+            *slot = sum;
         }
     }
     Ok((evals, z))
@@ -948,10 +950,10 @@ fn solve_spd_bathe_subspace(
                 let l2 = x.iter().map(|a| a * a).sum::<f64>().sqrt().max(1e-300);
                 1.0 / l2
             };
-            for i in 0..n_free {
-                x[i] *= scale;
-                y[i] *= scale;
-                mx[i] *= scale;
+            for ((xi, yi), mxi) in x.iter_mut().zip(y.iter_mut()).zip(mx.iter_mut()) {
+                *xi *= scale;
+                *yi *= scale;
+                *mxi *= scale;
             }
             y_cols.push(y);
             x_cols.push(x);
@@ -960,13 +962,13 @@ fn solve_spd_bathe_subspace(
 
         let mut k_sub = vec![0.0; p * p];
         let mut m_sub = vec![0.0; p * p];
-        for i in 0..p {
+        for (i, x_i) in x_cols.iter().enumerate() {
             for j in i..p {
                 let mut kij = 0.0;
                 let mut mij = 0.0;
-                for row in 0..n_free {
-                    kij += x_cols[i][row] * y_cols[j][row];
-                    mij += x_cols[i][row] * mx_cols[j][row];
+                for ((&xr, &yr), &mxr) in x_i.iter().zip(y_cols[j].iter()).zip(mx_cols[j].iter()) {
+                    kij += xr * yr;
+                    mij += xr * mxr;
                 }
                 k_sub[i * p + j] = kij;
                 k_sub[j * p + i] = kij;
@@ -979,22 +981,23 @@ fn solve_spd_bathe_subspace(
         evals = new_evals;
 
         let mut next_q = vec![vec![0.0; n_free]; p];
-        for col in 0..p {
-            for k in 0..p {
+        for (col, nq) in next_q.iter_mut().enumerate() {
+            for (k, xk) in x_cols.iter().enumerate() {
                 let z_kc = z[k * p + col];
-                for row in 0..n_free {
-                    next_q[col][row] += x_cols[k][row] * z_kc;
+                for (dst, &xv) in nq.iter_mut().zip(xk.iter()) {
+                    *dst += xv * z_kc;
                 }
             }
         }
         q = next_q;
 
         if iter >= 2 {
-            let mut max_rel = 0.0_f64;
-            for i in 0..req_modes {
-                let denom = evals[i].abs().max(1e-12);
-                max_rel = max_rel.max((evals[i] - prev_evals[i]).abs() / denom);
-            }
+            let max_rel = evals
+                .iter()
+                .zip(prev_evals.iter())
+                .take(req_modes)
+                .map(|(&ev, &pev)| (ev - pev).abs() / ev.abs().max(1e-12))
+                .fold(0.0_f64, f64::max);
             if max_rel < tol {
                 break;
             }

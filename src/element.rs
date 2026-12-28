@@ -126,40 +126,120 @@ pub(crate) fn accumulate_btdb(
         let r0 = 3 * a;
         for (b, dbb) in db.iter().enumerate().take(m).skip(a) {
             let c0 = 3 * b;
-            let k00 = (gax * dbb[0][0] + gay * dbb[3][0] + gaz * dbb[5][0]) * weight;
-            let k01 = (gax * dbb[0][1] + gay * dbb[3][1] + gaz * dbb[5][1]) * weight;
-            let k02 = (gax * dbb[0][2] + gay * dbb[3][2] + gaz * dbb[5][2]) * weight;
-
-            let k10 = (gay * dbb[1][0] + gax * dbb[3][0] + gaz * dbb[4][0]) * weight;
-            let k11 = (gay * dbb[1][1] + gax * dbb[3][1] + gaz * dbb[4][1]) * weight;
-            let k12 = (gay * dbb[1][2] + gax * dbb[3][2] + gaz * dbb[4][2]) * weight;
-
-            let k20 = (gaz * dbb[2][0] + gay * dbb[4][0] + gax * dbb[5][0]) * weight;
-            let k21 = (gaz * dbb[2][1] + gay * dbb[4][1] + gax * dbb[5][1]) * weight;
-            let k22 = (gaz * dbb[2][2] + gay * dbb[4][2] + gax * dbb[5][2]) * weight;
-
-            ke[r0 * dim + c0] += k00;
-            ke[r0 * dim + c0 + 1] += k01;
-            ke[r0 * dim + c0 + 2] += k02;
-            ke[(r0 + 1) * dim + c0] += k10;
-            ke[(r0 + 1) * dim + c0 + 1] += k11;
-            ke[(r0 + 1) * dim + c0 + 2] += k12;
-            ke[(r0 + 2) * dim + c0] += k20;
-            ke[(r0 + 2) * dim + c0 + 1] += k21;
-            ke[(r0 + 2) * dim + c0 + 2] += k22;
-
+            let blk = [
+                [
+                    (gax * dbb[0][0] + gay * dbb[3][0] + gaz * dbb[5][0]) * weight,
+                    (gax * dbb[0][1] + gay * dbb[3][1] + gaz * dbb[5][1]) * weight,
+                    (gax * dbb[0][2] + gay * dbb[3][2] + gaz * dbb[5][2]) * weight,
+                ],
+                [
+                    (gay * dbb[1][0] + gax * dbb[3][0] + gaz * dbb[4][0]) * weight,
+                    (gay * dbb[1][1] + gax * dbb[3][1] + gaz * dbb[4][1]) * weight,
+                    (gay * dbb[1][2] + gax * dbb[3][2] + gaz * dbb[4][2]) * weight,
+                ],
+                [
+                    (gaz * dbb[2][0] + gay * dbb[4][0] + gax * dbb[5][0]) * weight,
+                    (gaz * dbb[2][1] + gay * dbb[4][1] + gax * dbb[5][1]) * weight,
+                    (gaz * dbb[2][2] + gay * dbb[4][2] + gax * dbb[5][2]) * weight,
+                ],
+            ];
+            for (di, row) in blk.iter().enumerate() {
+                let off = (r0 + di) * dim + c0;
+                for (dst, &v) in ke[off..off + 3].iter_mut().zip(row.iter()) {
+                    *dst += v;
+                }
+            }
             if a != b {
-                ke[c0 * dim + r0] += k00;
-                ke[c0 * dim + r0 + 1] += k10;
-                ke[c0 * dim + r0 + 2] += k20;
-                ke[(c0 + 1) * dim + r0] += k01;
-                ke[(c0 + 1) * dim + r0 + 1] += k11;
-                ke[(c0 + 1) * dim + r0 + 2] += k21;
-                ke[(c0 + 2) * dim + r0] += k02;
-                ke[(c0 + 2) * dim + r0 + 1] += k12;
-                ke[(c0 + 2) * dim + r0 + 2] += k22;
+                for (di, dst_row) in ke[c0 * dim..].chunks_exact_mut(dim).take(3).enumerate() {
+                    for (d_elem, blk_row) in dst_row[r0..r0 + 3].iter_mut().zip(blk.iter()) {
+                        *d_elem += blk_row[di];
+                    }
+                }
             }
         }
+    }
+}
+
+/// Shared HEX8 Wilson-Taylor-Beresford incompatible bubble DOF recovery `a = -K_aa^{-1} K_au u_e`.
+#[inline(never)]
+fn recover_hex8_bubble_dofs(
+    p: &[Vec3; 8],
+    n: &[usize; 8],
+    d: &[[f64; 6]; 6],
+    u: &[f64],
+    j0_inv: &Mat3,
+    det0: f64,
+) -> [f64; 9] {
+    let mut k_full = vec![0.0; 33 * 33];
+    for &xi in &GAUSS_2_PTS {
+        for &eta in &GAUSS_2_PTS {
+            for &zeta in &GAUSS_2_PTS {
+                let (_, dn) = hex8_shape(xi, eta, zeta);
+                if let Some((j_inv, det)) = jacobian_from_dn(p, &dn).inverse() {
+                    let mut grads = [[0.0; 3]; 11];
+                    for (g, &dni) in grads.iter_mut().zip(dn.iter()) {
+                        *g = j_inv.mul_vec(dni);
+                    }
+                    let scale = det0 / det;
+                    let dm = [
+                        [-2.0 * xi, 0.0, 0.0],
+                        [0.0, -2.0 * eta, 0.0],
+                        [0.0, 0.0, -2.0 * zeta],
+                    ];
+                    for (g_slot, dmi) in grads[8..11].iter_mut().zip(dm.iter()) {
+                        let g = j0_inv.mul_vec(*dmi);
+                        *g_slot = [g[0] * scale, g[1] * scale, g[2] * scale];
+                    }
+                    accumulate_btdb(&mut k_full, 11, &grads, d, det);
+                }
+            }
+        }
+    }
+    let mut k_aa = [0.0; 81];
+    let mut rhs = [0.0; 9];
+    for (i, (aa_row, r_slot)) in k_aa.chunks_exact_mut(9).zip(rhs.iter_mut()).enumerate() {
+        let kf_row = &k_full[(24 + i) * 33..(25 + i) * 33];
+        aa_row.copy_from_slice(&kf_row[24..33]);
+        let mut sum = 0.0;
+        for (c, &nc) in n.iter().enumerate() {
+            let kf_c = &kf_row[3 * c..3 * c + 3];
+            let uc = &u[3 * nc..3 * nc + 3];
+            sum += kf_c[0] * uc[0] + kf_c[1] * uc[1] + kf_c[2] * uc[2];
+        }
+        *r_slot = -sum;
+    }
+    let mut a_dofs = [0.0; 9];
+    if let Some(sol) = dense_cholesky_solve(9, &k_aa, &rhs) {
+        a_dofs.copy_from_slice(&sol);
+    }
+    a_dofs
+}
+
+#[inline(never)]
+fn add_hex8_bubble_strain(
+    eps: &mut [f64; 6],
+    a_dofs: &[f64; 9],
+    j0_inv: &Mat3,
+    scale: f64,
+    xi: f64,
+    eta: f64,
+    zeta: f64,
+) {
+    let dm = [
+        [-2.0 * xi, 0.0, 0.0],
+        [0.0, -2.0 * eta, 0.0],
+        [0.0, 0.0, -2.0 * zeta],
+    ];
+    for (dmi, a_blk) in dm.iter().zip(a_dofs.chunks_exact(3)) {
+        let g = j0_inv.mul_vec(*dmi);
+        let (gx, gy, gz) = (g[0] * scale, g[1] * scale, g[2] * scale);
+        let (ax, ay, az) = (a_blk[0], a_blk[1], a_blk[2]);
+        eps[0] += gx * ax;
+        eps[1] += gy * ay;
+        eps[2] += gz * az;
+        eps[3] += gy * ax + gx * ay;
+        eps[4] += gz * ay + gy * az;
+        eps[5] += gz * ax + gx * az;
     }
 }
 
@@ -181,7 +261,7 @@ pub fn element_structural_stiffness(
 ) -> Result<ElemStiffness> {
     match *elem {
         Element::Tet4(n) => {
-            let p = [nodes[n[0]], nodes[n[1]], nodes[n[2]], nodes[n[3]]];
+            let p = tet4_pts(nodes, n);
             let dn_ref = [
                 [-1.0, -1.0, -1.0],
                 [1.0, 0.0, 0.0],
@@ -211,7 +291,7 @@ pub fn element_structural_stiffness(
             })
         }
         Element::Tet10(n) => {
-            let p: [Vec3; 10] = std::array::from_fn(|i| nodes[n[i]]);
+            let p = tet10_pts(nodes, n);
             let mut ke = vec![0.0; 30 * 30];
             let mut vol = 0.0;
             for (gp, w) in tet_gauss_4() {
@@ -240,7 +320,7 @@ pub fn element_structural_stiffness(
             })
         }
         Element::Hex8(n) => {
-            let p: [Vec3; 8] = std::array::from_fn(|i| nodes[n[i]]);
+            let p = hex8_pts(nodes, n);
             if !incompatible_modes {
                 let mut ke = vec![0.0; 24 * 24];
                 let mut vol = 0.0;
@@ -413,7 +493,7 @@ fn element_scalar_stress_load(
     };
     match *elem {
         Element::Tet4(n) => {
-            let p = [nodes[n[0]], nodes[n[1]], nodes[n[2]], nodes[n[3]]];
+            let p = tet4_pts(nodes, n);
             let dn_ref = [
                 [-1.0, -1.0, -1.0],
                 [1.0, 0.0, 0.0],
@@ -434,7 +514,7 @@ fn element_scalar_stress_load(
             Ok(f)
         }
         Element::Tet10(n) => {
-            let p: [Vec3; 10] = std::array::from_fn(|i| nodes[n[i]]);
+            let p = tet10_pts(nodes, n);
             let mut f = vec![0.0; 30];
             for (gp, w) in tet_gauss_4() {
                 let (sf, dn) = tet10_shape(gp[0], gp[1], gp[2]);
@@ -453,7 +533,7 @@ fn element_scalar_stress_load(
             Ok(f)
         }
         Element::Hex8(n) => {
-            let p: [Vec3; 8] = std::array::from_fn(|i| nodes[n[i]]);
+            let p = hex8_pts(nodes, n);
             let mut f = vec![0.0; 24];
             for &xi in &GAUSS_2_PTS {
                 for &eta in &GAUSS_2_PTS {
@@ -490,7 +570,7 @@ pub fn element_structural_mass(
 ) -> Result<(Vec<f64>, f64)> {
     match *elem {
         Element::Tet4(n) => {
-            let p = [nodes[n[0]], nodes[n[1]], nodes[n[2]], nodes[n[3]]];
+            let p = tet4_pts(nodes, n);
             let dn_ref = [
                 [-1.0, -1.0, -1.0],
                 [1.0, 0.0, 0.0],
@@ -518,7 +598,7 @@ pub fn element_structural_mass(
             Ok((m, vol))
         }
         Element::Tet10(n) => {
-            let p: [Vec3; 10] = std::array::from_fn(|i| nodes[n[i]]);
+            let p = tet10_pts(nodes, n);
             let mut m_scalar = [[0.0; 10]; 10];
             let mut vol = 0.0;
             for (gp, w) in tet_gauss_11() {
@@ -565,7 +645,7 @@ pub fn element_structural_mass(
             Ok((m, vol))
         }
         Element::Hex8(n) => {
-            let p: [Vec3; 8] = std::array::from_fn(|i| nodes[n[i]]);
+            let p = hex8_pts(nodes, n);
             let mut m_scalar = [[0.0; 8]; 8];
             let mut vol = 0.0;
             for &xi in &GAUSS_2_PTS {
@@ -634,7 +714,7 @@ pub fn element_centrifugal_load(
 
     match *elem {
         Element::Tet4(n) => {
-            let p = [nodes[n[0]], nodes[n[1]], nodes[n[2]], nodes[n[3]]];
+            let p = tet4_pts(nodes, n);
             let dn_ref = [
                 [-1.0, -1.0, -1.0],
                 [1.0, 0.0, 0.0],
@@ -664,7 +744,7 @@ pub fn element_centrifugal_load(
             Ok(f)
         }
         Element::Tet10(n) => {
-            let p: [Vec3; 10] = std::array::from_fn(|i| nodes[n[i]]);
+            let p = tet10_pts(nodes, n);
             let mut f = vec![0.0; 30];
             for (gp, w) in tet_gauss_11() {
                 let (sf, dn) = tet10_shape(gp[0], gp[1], gp[2]);
@@ -688,7 +768,7 @@ pub fn element_centrifugal_load(
             Ok(f)
         }
         Element::Hex8(n) => {
-            let p: [Vec3; 8] = std::array::from_fn(|i| nodes[n[i]]);
+            let p = hex8_pts(nodes, n);
             let mut f = vec![0.0; 24];
             for &xi in &GAUSS_2_PTS {
                 for &eta in &GAUSS_2_PTS {
@@ -745,7 +825,7 @@ pub fn element_thermal_matrices_aniso(
     };
     match *elem {
         Element::Tet4(n) => {
-            let p = [nodes[n[0]], nodes[n[1]], nodes[n[2]], nodes[n[3]]];
+            let p = tet4_pts(nodes, n);
             let dn_ref = [
                 [-1.0, -1.0, -1.0],
                 [1.0, 0.0, 0.0],
@@ -775,7 +855,7 @@ pub fn element_thermal_matrices_aniso(
             Ok((kth, cth, vol))
         }
         Element::Tet10(n) => {
-            let p: [Vec3; 10] = std::array::from_fn(|i| nodes[n[i]]);
+            let p = tet10_pts(nodes, n);
             let mut kth = vec![0.0; 100];
             let mut cth = vec![0.0; 100];
             let mut vol = 0.0;
@@ -803,7 +883,7 @@ pub fn element_thermal_matrices_aniso(
             Ok((kth, cth, vol))
         }
         Element::Hex8(n) => {
-            let p: [Vec3; 8] = std::array::from_fn(|i| nodes[n[i]]);
+            let p = hex8_pts(nodes, n);
             let mut kth = vec![0.0; 64];
             let mut cth = vec![0.0; 64];
             let mut vol = 0.0;
@@ -844,12 +924,7 @@ pub fn compute_max_scalar_gradient(mesh: &VolumeMesh, field: &[f64]) -> f64 {
     for elem in &mesh.elements {
         let g = match *elem {
             Element::Tet4(n) => {
-                let p = [
-                    mesh.nodes[n[0]],
-                    mesh.nodes[n[1]],
-                    mesh.nodes[n[2]],
-                    mesh.nodes[n[3]],
-                ];
+                let p = tet4_pts(&mesh.nodes, n);
                 let dn = [
                     [-1.0, -1.0, -1.0],
                     [1.0, 0.0, 0.0],
@@ -871,7 +946,7 @@ pub fn compute_max_scalar_gradient(mesh: &VolumeMesh, field: &[f64]) -> f64 {
                 }
             }
             Element::Tet10(n) => {
-                let p: [Vec3; 10] = std::array::from_fn(|i| mesh.nodes[n[i]]);
+                let p = tet10_pts(&mesh.nodes, n);
                 let (_, dn) = tet10_shape(0.25, 0.25, 0.25);
                 if let Some((j_inv, _)) = jacobian_from_dn(&p, &dn).inverse() {
                     let mut gr = [0.0; 3];
@@ -888,7 +963,7 @@ pub fn compute_max_scalar_gradient(mesh: &VolumeMesh, field: &[f64]) -> f64 {
                 }
             }
             Element::Hex8(n) => {
-                let p: [Vec3; 8] = std::array::from_fn(|i| mesh.nodes[n[i]]);
+                let p = hex8_pts(&mesh.nodes, n);
                 let mut emax = 0.0_f64;
                 for &xi in &GAUSS_2_PTS {
                     for &eta in &GAUSS_2_PTS {
@@ -927,7 +1002,7 @@ pub fn element_scalar_volumetric_load(
 ) -> Result<(Vec<f64>, f64)> {
     match *elem {
         Element::Tet4(n) => {
-            let p = [nodes[n[0]], nodes[n[1]], nodes[n[2]], nodes[n[3]]];
+            let p = tet4_pts(nodes, n);
             let dn_ref = [
                 [-1.0, -1.0, -1.0],
                 [1.0, 0.0, 0.0],
@@ -943,7 +1018,7 @@ pub fn element_scalar_volumetric_load(
             Ok((vec![q_each; 4], vol))
         }
         Element::Tet10(n) => {
-            let p: [Vec3; 10] = std::array::from_fn(|i| nodes[n[i]]);
+            let p = tet10_pts(nodes, n);
             let mut f = vec![0.0; 10];
             let mut vol = 0.0;
             for (gp, w) in tet_gauss_4() {
@@ -961,7 +1036,7 @@ pub fn element_scalar_volumetric_load(
             Ok((f, vol))
         }
         Element::Hex8(n) => {
-            let p: [Vec3; 8] = std::array::from_fn(|i| nodes[n[i]]);
+            let p = hex8_pts(nodes, n);
             let mut f = vec![0.0; 8];
             let mut vol = 0.0;
             for &xi in &GAUSS_2_PTS {
@@ -994,7 +1069,7 @@ pub fn element_electric_field_and_joule(
 ) -> Result<(Vec3, f64, f64)> {
     match *elem {
         Element::Tet4(n) => {
-            let p = [nodes[n[0]], nodes[n[1]], nodes[n[2]], nodes[n[3]]];
+            let p = tet4_pts(nodes, n);
             let dn_ref = [
                 [-1.0, -1.0, -1.0],
                 [1.0, 0.0, 0.0],
@@ -1019,7 +1094,7 @@ pub fn element_electric_field_and_joule(
             Ok((e_field, power, vol))
         }
         Element::Tet10(n) => {
-            let p: [Vec3; 10] = std::array::from_fn(|i| nodes[n[i]]);
+            let p = tet10_pts(nodes, n);
             let mut e_sum = Vec3::ZERO;
             let mut power = 0.0;
             let mut vol = 0.0;
@@ -1045,7 +1120,7 @@ pub fn element_electric_field_and_joule(
             Ok((e_sum * (1.0 / vol.max(1e-30)), power, vol))
         }
         Element::Hex8(n) => {
-            let p: [Vec3; 8] = std::array::from_fn(|i| nodes[n[i]]);
+            let p = hex8_pts(nodes, n);
             let mut e_sum = Vec3::ZERO;
             let mut power = 0.0;
             let mut vol = 0.0;
@@ -1078,20 +1153,75 @@ pub fn element_electric_field_and_joule(
     }
 }
 
+/// Shared `#[inline(never)]` element coordinate gather helpers (eliminates ~100 duplicate panic Location sites).
+#[inline(never)]
+pub(crate) fn tet4_pts(nodes: &[Vec3], n: [usize; 4]) -> [Vec3; 4] {
+    std::array::from_fn(|i| nodes[n[i]])
+}
+
+#[inline(never)]
+pub(crate) fn hex8_pts(nodes: &[Vec3], n: [usize; 8]) -> [Vec3; 8] {
+    std::array::from_fn(|i| nodes[n[i]])
+}
+
+#[inline(never)]
+pub(crate) fn tet10_pts(nodes: &[Vec3], n: [usize; 10]) -> [Vec3; 10] {
+    std::array::from_fn(|i| nodes[n[i]])
+}
+
+#[inline(never)]
+pub(crate) fn tet4_avg(vals: &[f64], n: [usize; 4]) -> f64 {
+    n.iter().map(|&i| vals[i]).sum::<f64>() * 0.25
+}
+
+#[inline(never)]
+pub(crate) fn dof_vec3(u: &[f64], node: usize) -> Vec3 {
+    let s = &u[3 * node..3 * node + 3];
+    Vec3::new(s[0], s[1], s[2])
+}
+
+/// Find the 6 nodes `[c0, c1, c2, m01, m12, m20]` of a triangular face on a TET10 element.
+#[inline(never)]
+pub(crate) fn tet10_face_nodes(en: [usize; 10], c: [usize; 3]) -> Option<[usize; 6]> {
+    const EDGES: [(usize, usize, usize); 6] = [
+        (0, 1, 4),
+        (1, 2, 5),
+        (2, 0, 6),
+        (0, 3, 7),
+        (1, 3, 8),
+        (2, 3, 9),
+    ];
+    let find_mid = |u: usize, v: usize| -> Option<usize> {
+        for &(ea, eb, ms) in &EDGES {
+            let (na, nb) = (en[ea], en[eb]);
+            if (na == u && nb == v) || (na == v && nb == u) {
+                return Some(en[ms]);
+            }
+        }
+        None
+    };
+    Some([
+        c[0],
+        c[1],
+        c[2],
+        find_mid(c[0], c[1])?,
+        find_mid(c[1], c[2])?,
+        find_mid(c[2], c[0])?,
+    ])
+}
+
 /// Evaluate strain [exx, eyy, ezz, gxy, gyz, gzx] from nodal displacements `u` and shape gradients.
-#[inline]
+#[inline(never)]
 pub(crate) fn eval_strain(grads: &[[f64; 3]], elem_nodes: &[usize], u: &[f64]) -> [f64; 6] {
     let mut eps = [0.0; 6];
     for (&ni, g) in elem_nodes.iter().zip(grads.iter()) {
-        let ux = u[3 * ni];
-        let uy = u[3 * ni + 1];
-        let uz = u[3 * ni + 2];
-        eps[0] += g[0] * ux;
-        eps[1] += g[1] * uy;
-        eps[2] += g[2] * uz;
-        eps[3] += g[1] * ux + g[0] * uy;
-        eps[4] += g[2] * uy + g[1] * uz;
-        eps[5] += g[2] * ux + g[0] * uz;
+        let v = dof_vec3(u, ni);
+        eps[0] += g[0] * v.x;
+        eps[1] += g[1] * v.y;
+        eps[2] += g[2] * v.z;
+        eps[3] += g[1] * v.x + g[0] * v.y;
+        eps[4] += g[2] * v.y + g[1] * v.z;
+        eps[5] += g[2] * v.x + g[0] * v.z;
     }
     eps
 }
@@ -1131,7 +1261,7 @@ pub fn element_stress_recovery(
 ) -> Result<(StressTensor, Vec<StressTensor>, f64)> {
     match *elem {
         Element::Tet4(n) => {
-            let p = [nodes[n[0]], nodes[n[1]], nodes[n[2]], nodes[n[3]]];
+            let p = tet4_pts(nodes, n);
             let dn_ref = [
                 [-1.0, -1.0, -1.0],
                 [1.0, 0.0, 0.0],
@@ -1147,14 +1277,12 @@ pub fn element_stress_recovery(
                 grads[i] = j_inv.mul_vec(dn_ref[i]);
             }
             let eps = eval_strain(&grads, &n, u);
-            let dt = nodal_delta_t
-                .map(|t| 0.25 * (t[n[0]] + t[n[1]] + t[n[2]] + t[n[3]]))
-                .unwrap_or(0.0);
+            let dt = nodal_delta_t.map(|t| tet4_avg(t, n)).unwrap_or(0.0);
             let s = stress_from_strain(d, eps, mat.thermal_expansion * dt);
             Ok((s, vec![s; 4], vol))
         }
         Element::Tet10(n) => {
-            let p: [Vec3; 10] = std::array::from_fn(|i| nodes[n[i]]);
+            let p = tet10_pts(nodes, n);
             // Centroid stress at (0.25, 0.25, 0.25)
             let (sf_c, dn_c) = tet10_shape(0.25, 0.25, 0.25);
             let (j_inv_c, det_c) = jacobian_from_dn(&p, &dn_c)
@@ -1205,59 +1333,18 @@ pub fn element_stress_recovery(
             Ok((center_stress, nodal_s, vol))
         }
         Element::Hex8(n) => {
-            let p: [Vec3; 8] = std::array::from_fn(|i| nodes[n[i]]);
+            let p = hex8_pts(nodes, n);
             let (_, dn0) = hex8_shape(0.0, 0.0, 0.0);
             let (j0_inv, det0) = jacobian_from_dn(&p, &dn0)
                 .inverse()
                 .ok_or_else(|| VoigtError::mesh("Degenerate HEX8 in stress recovery"))?;
 
             // Recover internal incompatible DOFs `a` if enabled
-            let mut a_dofs = [0.0; 9];
-            if incompatible_modes {
-                let mut k_full = vec![0.0; 33 * 33];
-                for &xi in &GAUSS_2_PTS {
-                    for &eta in &GAUSS_2_PTS {
-                        for &zeta in &GAUSS_2_PTS {
-                            let (_, dn) = hex8_shape(xi, eta, zeta);
-                            if let Some((j_inv, det)) = jacobian_from_dn(&p, &dn).inverse() {
-                                let mut grads = [[0.0; 3]; 11];
-                                for i in 0..8 {
-                                    grads[i] = j_inv.mul_vec(dn[i]);
-                                }
-                                let scale = det0 / det;
-                                let dm = [
-                                    [-2.0 * xi, 0.0, 0.0],
-                                    [0.0, -2.0 * eta, 0.0],
-                                    [0.0, 0.0, -2.0 * zeta],
-                                ];
-                                for b in 0..3 {
-                                    let g = j0_inv.mul_vec(dm[b]);
-                                    grads[8 + b] = [g[0] * scale, g[1] * scale, g[2] * scale];
-                                }
-                                accumulate_btdb(&mut k_full, 11, &grads, d, det);
-                            }
-                        }
-                    }
-                }
-                let mut k_aa = vec![0.0; 9 * 9];
-                let mut rhs = [0.0; 9];
-                for i in 0..9 {
-                    for j in 0..9 {
-                        k_aa[i * 9 + j] = k_full[(24 + i) * 33 + (24 + j)];
-                    }
-                    let mut sum = 0.0;
-                    for c in 0..8 {
-                        let base = 3 * c;
-                        sum += k_full[(24 + i) * 33 + base] * u[3 * n[c]]
-                            + k_full[(24 + i) * 33 + base + 1] * u[3 * n[c] + 1]
-                            + k_full[(24 + i) * 33 + base + 2] * u[3 * n[c] + 2];
-                    }
-                    rhs[i] = -sum;
-                }
-                if let Some(sol) = dense_cholesky_solve(9, &k_aa, &rhs) {
-                    a_dofs.copy_from_slice(&sol);
-                }
-            }
+            let a_dofs = if incompatible_modes {
+                recover_hex8_bubble_dofs(&p, &n, d, u, &j0_inv, det0)
+            } else {
+                [0.0; 9]
+            };
 
             // Evaluate stress at the 8 Gauss points, then trilinearly extrapolate to the 8 corners
             // (exact superconvergent Gauss-point extrapolation by factor sqrt(3)!)
@@ -1274,32 +1361,12 @@ pub fn element_stress_recovery(
                     .unwrap_or((j0_inv, det0));
                 vol += det.abs();
                 let mut grads = [[0.0; 3]; 8];
-                for i in 0..8 {
-                    grads[i] = j_inv.mul_vec(dn[i]);
+                for (g, &dni) in grads.iter_mut().zip(dn.iter()) {
+                    *g = j_inv.mul_vec(dni);
                 }
                 let mut eps = eval_strain(&grads, &n, u);
                 if incompatible_modes {
-                    let scale = det0 / det;
-                    let dm = [
-                        [-2.0 * xi, 0.0, 0.0],
-                        [0.0, -2.0 * eta, 0.0],
-                        [0.0, 0.0, -2.0 * zeta],
-                    ];
-                    for b in 0..3 {
-                        let g = j0_inv.mul_vec(dm[b]);
-                        let gx = g[0] * scale;
-                        let gy = g[1] * scale;
-                        let gz = g[2] * scale;
-                        let ax = a_dofs[3 * b];
-                        let ay = a_dofs[3 * b + 1];
-                        let az = a_dofs[3 * b + 2];
-                        eps[0] += gx * ax;
-                        eps[1] += gy * ay;
-                        eps[2] += gz * az;
-                        eps[3] += gy * ax + gx * ay;
-                        eps[4] += gz * ay + gy * az;
-                        eps[5] += gz * ax + gx * az;
-                    }
+                    add_hex8_bubble_strain(&mut eps, &a_dofs, &j0_inv, det0 / det, xi, eta, zeta);
                 }
                 let dt = nodal_delta_t
                     .map(|t| (0..8).map(|i| sf[i] * t[n[i]]).sum())
@@ -1341,12 +1408,7 @@ pub fn audit_mesh_quality(mesh: &VolumeMesh) -> MeshQuality {
     for elem in &mesh.elements {
         match *elem {
             Element::Tet4(n) => {
-                let p = [
-                    mesh.nodes[n[0]],
-                    mesh.nodes[n[1]],
-                    mesh.nodes[n[2]],
-                    mesh.nodes[n[3]],
-                ];
+                let p = tet4_pts(&mesh.nodes, n);
                 let e1 = p[1] - p[0];
                 let e2 = p[2] - p[0];
                 let e3 = p[3] - p[0];
@@ -1378,7 +1440,7 @@ pub fn audit_mesh_quality(mesh: &VolumeMesh) -> MeshQuality {
                 sum_scaled_jac += sj;
             }
             Element::Tet10(n) => {
-                let p: [Vec3; 10] = std::array::from_fn(|i| mesh.nodes[n[i]]);
+                let p = tet10_pts(&mesh.nodes, n);
                 let mut elem_min_det = f64::INFINITY;
                 let mut elem_vol = 0.0;
                 for (gp, w) in tet_gauss_4() {
@@ -1402,7 +1464,7 @@ pub fn audit_mesh_quality(mesh: &VolumeMesh) -> MeshQuality {
                 sum_scaled_jac += sj;
             }
             Element::Hex8(n) => {
-                let p: [Vec3; 8] = std::array::from_fn(|i| mesh.nodes[n[i]]);
+                let p = hex8_pts(&mesh.nodes, n);
                 let mut elem_min_det = f64::INFINITY;
                 let mut elem_min_sj = 1.0_f64;
                 let mut elem_vol = 0.0;
@@ -1497,7 +1559,7 @@ pub fn element_geometric_stiffness(
 
     match *elem {
         Element::Tet4(n) => {
-            let p = [nodes[n[0]], nodes[n[1]], nodes[n[2]], nodes[n[3]]];
+            let p = tet4_pts(nodes, n);
             let dn_ref = [
                 [-1.0, -1.0, -1.0],
                 [1.0, 0.0, 0.0],
@@ -1516,7 +1578,7 @@ pub fn element_geometric_stiffness(
             Ok(kg)
         }
         Element::Tet10(n) => {
-            let p: [Vec3; 10] = std::array::from_fn(|i| nodes[n[i]]);
+            let p = tet10_pts(nodes, n);
             let mut kg = vec![0.0; 30 * 30];
             for (gp, w) in tet_gauss_4() {
                 let (_, dn) = tet10_shape(gp[0], gp[1], gp[2]);
@@ -1532,7 +1594,7 @@ pub fn element_geometric_stiffness(
             Ok(kg)
         }
         Element::Hex8(n) => {
-            let p: [Vec3; 8] = std::array::from_fn(|i| nodes[n[i]]);
+            let p = hex8_pts(nodes, n);
             let mut kg = vec![0.0; 24 * 24];
             for &xi in &GAUSS_2_PTS {
                 for &eta in &GAUSS_2_PTS {
@@ -1624,12 +1686,7 @@ pub fn compute_zz_error_estimator(
 
         match *elem {
             Element::Tet4(n) => {
-                let p = [
-                    mesh.nodes[n[0]],
-                    mesh.nodes[n[1]],
-                    mesh.nodes[n[2]],
-                    mesh.nodes[n[3]],
-                ];
+                let p = tet4_pts(&mesh.nodes, n);
                 let dn_ref = [
                     [-1.0, -1.0, -1.0],
                     [1.0, 0.0, 0.0],
@@ -1642,9 +1699,7 @@ pub fn compute_zz_error_estimator(
                         grads[i] = j_inv.mul_vec(dn_ref[i]);
                     }
                     let eps = eval_strain(&grads, &n, u);
-                    let dt = nodal_delta_t
-                        .map(|t| 0.25 * (t[n[0]] + t[n[1]] + t[n[2]] + t[n[3]]))
-                        .unwrap_or(0.0);
+                    let dt = nodal_delta_t.map(|t| tet4_avg(t, n)).unwrap_or(0.0);
                     let sh = stress_from_strain(d_e, eps, mat_e.thermal_expansion * dt)
                         .voigt
                         .map(|v| v * scale);
@@ -1666,7 +1721,7 @@ pub fn compute_zz_error_estimator(
                 }
             }
             Element::Tet10(n) => {
-                let p: [Vec3; 10] = std::array::from_fn(|i| mesh.nodes[n[i]]);
+                let p = tet10_pts(&mesh.nodes, n);
                 for (gp, w) in tet_gauss_4() {
                     let (sf, dn) = tet10_shape(gp[0], gp[1], gp[2]);
                     if let Some((j_inv, det)) = jacobian_from_dn(&p, &dn).inverse() {
@@ -1699,57 +1754,16 @@ pub fn compute_zz_error_estimator(
                 }
             }
             Element::Hex8(n) => {
-                let p: [Vec3; 8] = std::array::from_fn(|i| mesh.nodes[n[i]]);
+                let p = hex8_pts(&mesh.nodes, n);
                 let (_, dn0) = hex8_shape(0.0, 0.0, 0.0);
                 let Some((j0_inv, det0)) = jacobian_from_dn(&p, &dn0).inverse() else {
                     continue;
                 };
-                let mut a_dofs = [0.0; 9];
-                if incompatible_modes {
-                    let mut k_full = vec![0.0; 33 * 33];
-                    for &xi in &GAUSS_2_PTS {
-                        for &eta in &GAUSS_2_PTS {
-                            for &zeta in &GAUSS_2_PTS {
-                                let (_, dn) = hex8_shape(xi, eta, zeta);
-                                if let Some((j_inv, det)) = jacobian_from_dn(&p, &dn).inverse() {
-                                    let mut grads = [[0.0; 3]; 11];
-                                    for i in 0..8 {
-                                        grads[i] = j_inv.mul_vec(dn[i]);
-                                    }
-                                    let sc = det0 / det;
-                                    let dm = [
-                                        [-2.0 * xi, 0.0, 0.0],
-                                        [0.0, -2.0 * eta, 0.0],
-                                        [0.0, 0.0, -2.0 * zeta],
-                                    ];
-                                    for b in 0..3 {
-                                        let g = j0_inv.mul_vec(dm[b]);
-                                        grads[8 + b] = [g[0] * sc, g[1] * sc, g[2] * sc];
-                                    }
-                                    accumulate_btdb(&mut k_full, 11, &grads, d_e, det);
-                                }
-                            }
-                        }
-                    }
-                    let mut k_aa = vec![0.0; 9 * 9];
-                    let mut rhs = [0.0; 9];
-                    for i in 0..9 {
-                        for j in 0..9 {
-                            k_aa[i * 9 + j] = k_full[(24 + i) * 33 + (24 + j)];
-                        }
-                        let mut sum = 0.0;
-                        for c in 0..8 {
-                            let base = 3 * c;
-                            sum += k_full[(24 + i) * 33 + base] * u[3 * n[c]]
-                                + k_full[(24 + i) * 33 + base + 1] * u[3 * n[c] + 1]
-                                + k_full[(24 + i) * 33 + base + 2] * u[3 * n[c] + 2];
-                        }
-                        rhs[i] = -sum;
-                    }
-                    if let Some(sol) = dense_cholesky_solve(9, &k_aa, &rhs) {
-                        a_dofs.copy_from_slice(&sol);
-                    }
-                }
+                let a_dofs = if incompatible_modes {
+                    recover_hex8_bubble_dofs(&p, &n, d_e, u, &j0_inv, det0)
+                } else {
+                    [0.0; 9]
+                };
 
                 for &[si, ei_s, zi] in &HEX8_CORNERS {
                     let xi = si * GAUSS_2_PTS[1];
@@ -1760,32 +1774,12 @@ pub fn compute_zz_error_estimator(
                         .inverse()
                         .unwrap_or((j0_inv, det0));
                     let mut grads = [[0.0; 3]; 8];
-                    for i in 0..8 {
-                        grads[i] = j_inv.mul_vec(dn[i]);
+                    for (g, &dni) in grads.iter_mut().zip(dn.iter()) {
+                        *g = j_inv.mul_vec(dni);
                     }
                     let mut eps = eval_strain(&grads, &n, u);
                     if incompatible_modes {
-                        let sc = det0 / det;
-                        let dm = [
-                            [-2.0 * xi, 0.0, 0.0],
-                            [0.0, -2.0 * eta, 0.0],
-                            [0.0, 0.0, -2.0 * zeta],
-                        ];
-                        for b in 0..3 {
-                            let g = j0_inv.mul_vec(dm[b]);
-                            let gx = g[0] * sc;
-                            let gy = g[1] * sc;
-                            let gz = g[2] * sc;
-                            let ax = a_dofs[3 * b];
-                            let ay = a_dofs[3 * b + 1];
-                            let az = a_dofs[3 * b + 2];
-                            eps[0] += gx * ax;
-                            eps[1] += gy * ay;
-                            eps[2] += gz * az;
-                            eps[3] += gy * ax + gx * ay;
-                            eps[4] += gz * ay + gy * az;
-                            eps[5] += gz * ax + gx * az;
-                        }
+                        add_hex8_bubble_strain(&mut eps, &a_dofs, &j0_inv, det0 / det, xi, eta, zeta);
                     }
                     let dt = nodal_delta_t
                         .map(|t| (0..8).map(|i| sf[i] * t[n[i]]).sum())

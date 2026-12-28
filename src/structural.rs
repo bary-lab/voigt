@@ -436,21 +436,21 @@ pub fn assemble_structural_stiffness(
                 let enodes = mesh.elements[ei].nodes();
                 for (a, &na) in enodes.iter().enumerate() {
                     let nbrs_a = &node_nbrs[na];
-                    let rows = [row_ptr[3 * na], row_ptr[3 * na + 1], row_ptr[3 * na + 2]];
                     for (b, &nb) in enodes.iter().enumerate() {
                         let Ok(pos) = nbrs_a.binary_search(&nb) else {
                             continue;
                         };
-                        let c_off = 3 * pos;
-                        for (ri, &base_row) in rows.iter().enumerate() {
-                            let r_ke = (3 * a + ri) * dim + 3 * b;
-                            for (dst, &src) in values[base_row + c_off..base_row + c_off + 3]
-                                .iter_mut()
-                                .zip(&ke[r_ke..r_ke + 3])
-                            {
-                                *dst += src * scale;
-                            }
-                        }
+                        crate::sparse::scatter_3x3_scaled(
+                            &mut values,
+                            &row_ptr,
+                            na,
+                            3 * pos,
+                            &ke,
+                            a,
+                            b,
+                            dim,
+                            scale,
+                        );
                     }
                 }
             }
@@ -717,10 +717,7 @@ pub fn assemble_structural_rhs(
                         true,
                     )?;
                     for (local_i, &ni) in elem.nodes().iter().enumerate() {
-                        let m_i = diag_mass[3 * local_i];
-                        rhs[3 * ni] += m_i * g.x;
-                        rhs[3 * ni + 1] += m_i * g.y;
-                        rhs[3 * ni + 2] += m_i * g.z;
+                        add_vec3_rhs(&mut rhs, ni, *g * diag_mass[3 * local_i]);
                     }
                 }
             }
@@ -740,10 +737,8 @@ pub fn assemble_structural_rhs(
                         *axis,
                         *origin,
                     )?;
-                    for (local_i, &ni) in elem.nodes().iter().enumerate() {
-                        rhs[3 * ni] += f_c[3 * local_i];
-                        rhs[3 * ni + 1] += f_c[3 * local_i + 1];
-                        rhs[3 * ni + 2] += f_c[3 * local_i + 2];
+                    for (&ni, fc_blk) in elem.nodes().iter().zip(f_c.chunks_exact(3)) {
+                        add_slice3_rhs(&mut rhs, ni, fc_blk, 1.0);
                     }
                 }
             }
@@ -763,10 +758,8 @@ pub fn assemble_structural_rhs(
                     let scale = scale_per_elem.map(|s| s[ei]).unwrap_or(1.0);
                     let mat_e = mesh.material_for_element(ei, mat);
                     let f_th = element_thermal_load(elem, &mesh.nodes, mat_e, &dt)?;
-                    for (local_i, &ni) in elem.nodes().iter().enumerate() {
-                        rhs[3 * ni] += f_th[3 * local_i] * scale;
-                        rhs[3 * ni + 1] += f_th[3 * local_i + 1] * scale;
-                        rhs[3 * ni + 2] += f_th[3 * local_i + 2] * scale;
+                    for (&ni, ft_blk) in elem.nodes().iter().zip(f_th.chunks_exact(3)) {
+                        add_slice3_rhs(&mut rhs, ni, ft_blk, scale);
                     }
                 }
                 nodal_dt = Some(dt);
@@ -786,13 +779,8 @@ pub fn assemble_structural_rhs(
                     let scale = scale_per_elem.map(|s| s[ei]).unwrap_or(1.0);
                     let f_p =
                         element_pore_pressure_load(elem, &mesh.nodes, *biot_alpha, nodal_pressure_pa)?;
-                    for (local_i, &ni) in elem.nodes().iter().enumerate() {
-                        for (dst, &src) in rhs[3 * ni..3 * ni + 3]
-                            .iter_mut()
-                            .zip(&f_p[3 * local_i..3 * local_i + 3])
-                        {
-                            *dst += src * scale;
-                        }
+                    for (&ni, fp_blk) in elem.nodes().iter().zip(f_p.chunks_exact(3)) {
+                        add_slice3_rhs(&mut rhs, ni, fp_blk, scale);
                     }
                 }
             }
@@ -800,6 +788,21 @@ pub fn assemble_structural_rhs(
     }
 
     Ok((rhs, nodal_dt))
+}
+
+#[inline(never)]
+fn add_slice3_rhs(rhs: &mut [f64], ni: usize, src: &[f64], scale: f64) {
+    for (dst, &sv) in rhs[3 * ni..3 * ni + 3].iter_mut().zip(src.iter()) {
+        *dst += sv * scale;
+    }
+}
+
+#[inline(never)]
+fn add_vec3_rhs(rhs: &mut [f64], ni: usize, v: Vec3) {
+    let dst = &mut rhs[3 * ni..3 * ni + 3];
+    dst[0] += v.x;
+    dst[1] += v.y;
+    dst[2] += v.z;
 }
 
 fn apply_face_traction(
@@ -847,9 +850,7 @@ fn distribute_single_face_traction(
                 // corners = 0, mid-edges = Area/3
                 let w = 1.0 / 3.0;
                 for &m in &mid_nodes {
-                    rhs[3 * m] += total_f.x * w;
-                    rhs[3 * m + 1] += total_f.y * w;
-                    rhs[3 * m + 2] += total_f.z * w;
+                    add_vec3_rhs(rhs, m, total_f * w);
                 }
                 return;
             }
@@ -858,9 +859,7 @@ fn distribute_single_face_traction(
     let k = face.nodes.len() as f64;
     let f_node = total_f * (1.0 / k);
     for &ni in &face.nodes {
-        rhs[3 * ni] += f_node.x;
-        rhs[3 * ni + 1] += f_node.y;
-        rhs[3 * ni + 2] += f_node.z;
+        add_vec3_rhs(rhs, ni, f_node);
     }
 }
 
@@ -877,14 +876,9 @@ fn apply_hydrostatic_face(
     let dir = -face.normal;
     let eval_p = |x: Vec3| -> f64 { rho_g * (surface_level - x.dot(up_hat)).max(0.0) };
 
-    if face.nodes.len() == 4 {
-        let n = [face.nodes[0], face.nodes[1], face.nodes[2], face.nodes[3]];
-        let p = [
-            mesh.nodes[n[0]],
-            mesh.nodes[n[1]],
-            mesh.nodes[n[2]],
-            mesh.nodes[n[3]],
-        ];
+    if let &[n0, n1, n2, n3] = face.nodes.as_slice() {
+        let n = [n0, n1, n2, n3];
+        let p: [Vec3; 4] = std::array::from_fn(|i| mesh.nodes[n[i]]);
         const QUAD_CORNERS: [[f64; 2]; 4] = [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]];
         for &xi in &GAUSS_2_PTS {
             for &eta in &GAUSS_2_PTS {
@@ -907,59 +901,23 @@ fn apply_hydrostatic_face(
                     continue;
                 }
                 let t_da = dir * (press * da);
-                for (a, &ni) in n.iter().enumerate() {
-                    let w = sf[a];
-                    rhs[3 * ni] += t_da.x * w;
-                    rhs[3 * ni + 1] += t_da.y * w;
-                    rhs[3 * ni + 2] += t_da.z * w;
+                for (&ni, &w) in n.iter().zip(sf.iter()) {
+                    add_vec3_rhs(rhs, ni, t_da * w);
                 }
             }
         }
         return;
     }
 
-    if face.nodes.len() == 3 {
-        let c0 = face.nodes[0];
-        let c1 = face.nodes[1];
-        let c2 = face.nodes[2];
+    if let &[c0, c1, c2] = face.nodes.as_slice() {
         let p0 = mesh.nodes[c0];
         let p1 = mesh.nodes[c1];
         let p2 = mesh.nodes[c2];
         let area = face.area;
 
         if let Element::Tet10(en) = mesh.elements[face.element_idx] {
-            let edges = [
-                (0usize, 1usize, 4usize),
-                (1, 2, 5),
-                (2, 0, 6),
-                (0, 3, 7),
-                (1, 3, 8),
-                (2, 3, 9),
-            ];
-            let find_mid = |u: usize, v: usize| -> Option<usize> {
-                for (ea, eb, ms) in edges {
-                    let na = en[ea];
-                    let nb = en[eb];
-                    if (na == u && nb == v) || (na == v && nb == u) {
-                        return Some(en[ms]);
-                    }
-                }
-                None
-            };
-            if let (Some(m01), Some(m12), Some(m20)) = (
-                find_mid(c0, c1),
-                find_mid(c1, c2),
-                find_mid(c2, c0),
-            ) {
-                let n6 = [c0, c1, c2, m01, m12, m20];
-                let p6 = [
-                    p0,
-                    p1,
-                    p2,
-                    mesh.nodes[m01],
-                    mesh.nodes[m12],
-                    mesh.nodes[m20],
-                ];
+            if let Some(n6) = crate::element::tet10_face_nodes(en, [c0, c1, c2]) {
+                let p6: [Vec3; 6] = std::array::from_fn(|i| mesh.nodes[n6[i]]);
                 const TRI_4: [([f64; 3], f64); 4] = [
                     ([1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0], -27.0 / 48.0),
                     ([0.6, 0.2, 0.2], 25.0 / 48.0),
@@ -985,9 +943,7 @@ fn apply_hydrostatic_face(
                     }
                     let t_wt = dir * (press * area * w);
                     for (&ni, &s) in n6.iter().zip(sf6.iter()) {
-                        rhs[3 * ni] += t_wt.x * s;
-                        rhs[3 * ni + 1] += t_wt.y * s;
-                        rhs[3 * ni + 2] += t_wt.z * s;
+                        add_vec3_rhs(rhs, ni, t_wt * s);
                     }
                 }
                 return;
@@ -1022,6 +978,23 @@ pub(crate) enum PreparedLinearSolver {
     PcgIc0(Ic0Preconditioner),
     PcgBlockJacobi(BlockJacobi3Preconditioner, &'static str),
     PcgAmg(AmgPreconditioner, usize),
+}
+
+#[inline(never)]
+fn direct_rel_residual(k: &CsrMatrix, u: &[f64], rhs: &[f64]) -> f64 {
+    let res_vec = k.mul_vec(u);
+    let mut r_sq = 0.0;
+    let mut b_sq = 0.0;
+    for (&b, &ku) in rhs.iter().zip(res_vec.iter()) {
+        let diff = b - ku;
+        r_sq += diff * diff;
+        b_sq += b * b;
+    }
+    if b_sq > 1e-30 {
+        (r_sq / b_sq).sqrt()
+    } else {
+        0.0
+    }
 }
 
 impl PreparedLinearSolver {
@@ -1081,25 +1054,11 @@ impl PreparedLinearSolver {
         pcg_tol: f64,
         pcg_max_iters: usize,
     ) -> Result<(usize, f64, String)> {
-        let n_dof = k.nrows;
         let name = self.name();
         match self {
             Self::DirectLdlt(factor) => {
                 *u = factor.solve(rhs);
-                let res_vec = k.mul_vec(u);
-                let mut r_sq = 0.0;
-                let mut b_sq = 0.0;
-                for i in 0..n_dof {
-                    let diff = rhs[i] - res_vec[i];
-                    r_sq += diff * diff;
-                    b_sq += rhs[i] * rhs[i];
-                }
-                let rel = if b_sq > 1e-30 {
-                    (r_sq / b_sq).sqrt()
-                } else {
-                    0.0
-                };
-                Ok((1, rel, name))
+                Ok((1, direct_rel_residual(k, u, rhs), name))
             }
             Self::PcgIc0(ic0) => {
                 let cfg = PcgConfig {
@@ -1190,20 +1149,7 @@ pub(crate) fn solve_linear_system(
         LinearSolverChoice::DirectLdlt => {
             let factor = SkylineLdlt::factorize(k)?;
             *u = factor.solve(rhs);
-            let res_vec = k.mul_vec(u);
-            let mut r_sq = 0.0;
-            let mut b_sq = 0.0;
-            for i in 0..n_dof {
-                let diff = rhs[i] - res_vec[i];
-                r_sq += diff * diff;
-                b_sq += rhs[i] * rhs[i];
-            }
-            let rel = if b_sq > 1e-30 {
-                (r_sq / b_sq).sqrt()
-            } else {
-                0.0
-            };
-            (1, rel, "Direct RCM Skyline LDLT".to_string())
+            (1, direct_rel_residual(k, u, rhs), "Direct RCM Skyline LDLT".to_string())
         }
         LinearSolverChoice::PcgIc0 => {
             let cfg = PcgConfig {
@@ -1395,14 +1341,9 @@ pub fn assemble_foundation_stiffness(
                 }
             };
 
-            if face.nodes.len() == 4 {
-                let fnodes = [face.nodes[0], face.nodes[1], face.nodes[2], face.nodes[3]];
-                let pts = [
-                    mesh.nodes[fnodes[0]],
-                    mesh.nodes[fnodes[1]],
-                    mesh.nodes[fnodes[2]],
-                    mesh.nodes[fnodes[3]],
-                ];
+            if let &[n0, n1, n2, n3] = face.nodes.as_slice() {
+                let fnodes = [n0, n1, n2, n3];
+                let pts: [Vec3; 4] = std::array::from_fn(|i| mesh.nodes[fnodes[i]]);
                 for &ni in &fnodes {
                     mark_node(ni, &mut stabilized_mask, &mut is_found_node);
                 }
@@ -1443,37 +1384,11 @@ pub fn assemble_foundation_stiffness(
                         }
                     }
                 }
-            } else if face.nodes.len() == 3 {
-                let c0 = face.nodes[0];
-                let c1 = face.nodes[1];
-                let c2 = face.nodes[2];
+            } else if let &[c0, c1, c2] = face.nodes.as_slice() {
                 let area = face.area;
 
                 if let Element::Tet10(en) = mesh.elements[face.element_idx] {
-                    let edges = [
-                        (0usize, 1usize, 4usize),
-                        (1, 2, 5),
-                        (2, 0, 6),
-                        (0, 3, 7),
-                        (1, 3, 8),
-                        (2, 3, 9),
-                    ];
-                    let find_mid = |u: usize, v: usize| -> Option<usize> {
-                        for (ea, eb, ms) in edges {
-                            let na = en[ea];
-                            let nb = en[eb];
-                            if (na == u && nb == v) || (na == v && nb == u) {
-                                return Some(en[ms]);
-                            }
-                        }
-                        None
-                    };
-                    if let (Some(m01), Some(m12), Some(m20)) = (
-                        find_mid(c0, c1),
-                        find_mid(c1, c2),
-                        find_mid(c2, c0),
-                    ) {
-                        let n6 = [c0, c1, c2, m01, m12, m20];
+                    if let Some(n6) = crate::element::tet10_face_nodes(en, [c0, c1, c2]) {
                         for &ni in &n6 {
                             mark_node(ni, &mut stabilized_mask, &mut is_found_node);
                         }
@@ -1708,7 +1623,7 @@ pub fn solve_static(mesh: &VolumeMesh, problem: &StaticProblem) -> Result<Static
             let tol_n = 1e-13 * u_max;
             let mut changed = 0usize;
             for (cn, act) in contact_nodes.iter().zip(active_contact.iter_mut()) {
-                let ui = Vec3::new(u[3 * cn.node], u[3 * cn.node + 1], u[3 * cn.node + 2]);
+                let ui = crate::element::dof_vec3(&u, cn.node);
                 let u_n = ui.dot(cn.normal);
                 let next_act = if *act { u_n >= -tol_n } else { u_n > tol_n };
                 if next_act != *act {
@@ -2040,6 +1955,103 @@ pub fn solve_static_loadcases(
     })
 }
 
+/// Shared nodal displacement, reaction force/moment, compliance & per-anchor 6-DOF reaction post-processor
+/// reused across linear static, J2 plasticity, Norton creep, and Total Lagrangian / hyperelastic solvers.
+pub(crate) struct DispReactionSummary {
+    pub displacements: Vec<Vec3>,
+    pub max_disp: f64,
+    pub max_disp_node: usize,
+    pub applied_sum: Vec3,
+    pub applied_moment_sum: Vec3,
+    pub reaction_sum: Vec3,
+    pub reaction_moment_sum: Vec3,
+    pub compliance: f64,
+    pub anchor_reactions: Vec<AnchorReaction>,
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_displacements_and_reactions(
+    nodes: &[Vec3],
+    u: &[f64],
+    f_ext: &[f64],
+    f_int: &[f64],
+    fixed_map: &[Option<f64>],
+    extra_reaction_nodes: &[bool],
+    reaction_groups: &[ReactionGroup],
+) -> DispReactionSummary {
+    let n_nodes = nodes.len();
+    let mut displacements = Vec::with_capacity(n_nodes);
+    let mut max_disp = 0.0_f64;
+    let mut max_disp_node = 0usize;
+    let mut applied_sum = Vec3::ZERO;
+    let mut applied_moment_sum = Vec3::ZERO;
+    let mut reaction_sum = Vec3::ZERO;
+    let mut reaction_moment_sum = Vec3::ZERO;
+    let mut nodal_reactions = vec![Vec3::ZERO; n_nodes];
+    let mut is_reaction_node = vec![false; n_nodes];
+    let mut compliance = 0.0;
+
+    for (i, (((((uc, fe), fi), fm), (&pos, &ex_r)), (ir, nr))) in u
+        .chunks_exact(3)
+        .zip(f_ext.chunks_exact(3))
+        .zip(f_int.chunks_exact(3))
+        .zip(fixed_map.chunks_exact(3))
+        .zip(nodes.iter().zip(extra_reaction_nodes.iter()))
+        .zip(is_reaction_node.iter_mut().zip(nodal_reactions.iter_mut()))
+        .enumerate()
+    {
+        let &[ux, uy, uz] = uc else { continue };
+        let d = Vec3::new(ux, uy, uz);
+        let mag = d.norm();
+        if mag > max_disp {
+            max_disp = mag;
+            max_disp_node = i;
+        }
+        displacements.push(d);
+
+        let &[fx, fy, fz] = fe else { continue };
+        let fi_ext = Vec3::new(fx, fy, fz);
+        applied_sum += fi_ext;
+        applied_moment_sum += pos.cross(fi_ext);
+        let mut r_arr = [0.0; 3];
+        let mut any_rx = false;
+        for axis in 0..3 {
+            compliance += uc[axis] * fe[axis];
+            if fm[axis].is_some() || ex_r {
+                r_arr[axis] = fi[axis] - fe[axis];
+                any_rx = true;
+            }
+        }
+        if any_rx {
+            let r_node = Vec3::new(r_arr[0], r_arr[1], r_arr[2]);
+            *ir = true;
+            *nr = r_node;
+            reaction_sum += r_node;
+            reaction_moment_sum += pos.cross(r_node);
+        }
+    }
+
+    let anchor_reactions = compute_anchor_reactions(
+        nodes,
+        &nodal_reactions,
+        &is_reaction_node,
+        extra_reaction_nodes,
+        reaction_groups,
+    );
+    DispReactionSummary {
+        displacements,
+        max_disp,
+        max_disp_node,
+        applied_sum,
+        applied_moment_sum,
+        reaction_sum,
+        reaction_moment_sum,
+        compliance,
+        anchor_reactions,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn postprocess_static_solution(
     mesh: &VolumeMesh,
@@ -2061,58 +2073,23 @@ fn postprocess_static_solution(
     solver_name: String,
 ) -> Result<StaticResult> {
     let n_nodes = mesh.num_nodes();
-
-    let mut displacements = Vec::with_capacity(n_nodes);
-    let mut max_disp = 0.0;
-    let mut max_disp_node = 0usize;
-    for i in 0..n_nodes {
-        let d = Vec3::new(u[3 * i], u[3 * i + 1], u[3 * i + 2]);
-        let mag = d.norm();
-        if mag > max_disp {
-            max_disp = mag;
-            max_disp_node = i;
-        }
-        displacements.push(d);
-    }
-
     let ku = k_orig.mul_vec(&u);
-    let mut applied_sum = Vec3::ZERO;
-    let mut applied_moment_sum = Vec3::ZERO;
-    let mut reaction_sum = Vec3::ZERO;
-    let mut reaction_moment_sum = Vec3::ZERO;
-    let mut nodal_reactions = vec![Vec3::ZERO; n_nodes];
-    let mut is_reaction_node = vec![false; n_nodes];
-    let mut compliance = 0.0;
-    for i in 0..n_nodes {
-        let fi_ext = Vec3::new(f_orig[3 * i], f_orig[3 * i + 1], f_orig[3 * i + 2]);
-        applied_sum += fi_ext;
-        applied_moment_sum += mesh.nodes[i].cross(fi_ext);
-        let mut r_node = Vec3::ZERO;
-        let mut any_rx = false;
-        for axis in 0..3 {
-            let dof = 3 * i + axis;
-            compliance += u[dof] * f_orig[dof];
-            if fixed_map[dof].is_some() || is_active_contact_node[i] {
-                let r = ku[dof] - f_orig[dof];
-                any_rx = true;
-                match axis {
-                    0 => r_node.x = r,
-                    1 => r_node.y = r,
-                    _ => r_node.z = r,
-                }
-            }
-        }
-        if any_rx {
-            is_reaction_node[i] = true;
-            nodal_reactions[i] = r_node;
-            reaction_sum += r_node;
-            reaction_moment_sum += mesh.nodes[i].cross(r_node);
-        }
-    }
-    let anchor_reactions = compute_anchor_reactions(
+    let DispReactionSummary {
+        displacements,
+        max_disp,
+        max_disp_node,
+        applied_sum,
+        applied_moment_sum,
+        reaction_sum,
+        reaction_moment_sum,
+        compliance,
+        anchor_reactions,
+    } = compute_displacements_and_reactions(
         &mesh.nodes,
-        &nodal_reactions,
-        &is_reaction_node,
+        &u,
+        f_orig,
+        &ku,
+        fixed_map,
         is_active_contact_node,
         &problem.reaction_groups,
     );
@@ -2670,9 +2647,8 @@ pub fn sample_displacement_at_point(
         let en = global_mesh.elements[ei].nodes();
         let mut u = Vec3::ZERO;
         for (&ni, &wt) in en.iter().take(cnt).zip(w.iter()) {
-            let base = 3 * ni;
-            if base + 2 < global_u.len() {
-                u += Vec3::new(global_u[base], global_u[base + 1], global_u[base + 2]) * wt;
+            if 3 * ni + 2 < global_u.len() {
+                u += crate::element::dof_vec3(global_u, ni) * wt;
             }
         }
         return u;
@@ -2685,9 +2661,8 @@ pub fn sample_displacement_at_point(
         .min_by(|(_, a), (_, b)| (**a - x).norm_sq().total_cmp(&(**b - x).norm_sq()))
         .map(|(i, _)| i)
         .unwrap_or(0);
-    let base = 3 * nearest;
-    if base + 2 < global_u.len() {
-        Vec3::new(global_u[base], global_u[base + 1], global_u[base + 2])
+    if 3 * nearest + 2 < global_u.len() {
+        crate::element::dof_vec3(global_u, nearest)
     } else {
         Vec3::ZERO
     }
@@ -3334,11 +3309,15 @@ pub fn solve_port_stiffness(
     // Largest compliance eigenvalue (index 2, ascending) -> minimum stiffness direction!
     let max_c_t = evals_t[2].abs().max(1e-30);
     let min_trans_stiffness_n_per_mm = 1.0 / (max_c_t * 1e3);
-    let min_trans_stiffness_dir = [evecs_t[2], evecs_t[5], evecs_t[8]];
+    let min_trans_stiffness_dir = match evecs_t.as_slice() {
+        &[_, _, e2, _, _, e5, _, _, e8] => [e2, e5, e8],
+        _ => [0.0, 0.0, 1.0],
+    };
 
     let unit_displacements: [Vec<Vec3>; 6] = std::array::from_fn(|j| {
-        (0..n_nodes)
-            .map(|ni| Vec3::new(u_cols[j][3 * ni], u_cols[j][3 * ni + 1], u_cols[j][3 * ni + 2]))
+        u_cols[j]
+            .chunks_exact(3)
+            .map(|c| Vec3::new(c[0], c[1], c[2]))
             .collect()
     });
 

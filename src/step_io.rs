@@ -786,14 +786,13 @@ fn tessellate_cylindrical_face(
         }
         for k in 0..CIRCLE_SEGMENTS {
             let kn = (k + 1) % CIRCLE_SEGMENTS;
+            let (b0, b1, t0, t1) = (bot[k], bot[kn], top[k], top[kn]);
             if same_sense {
-                // Outer cylindrical surface (+r outward)
-                out_tris.push([bot[k], bot[kn], top[kn]]);
-                out_tris.push([bot[k], top[kn], top[k]]);
+                out_tris.push([b0, b1, t1]);
+                out_tris.push([b0, t1, t0]);
             } else {
-                // Internal cylindrical bore (-r pointing into hole = outward from solid)
-                out_tris.push([bot[k], top[kn], bot[kn]]);
-                out_tris.push([bot[k], top[k], top[kn]]);
+                out_tris.push([b0, t1, b1]);
+                out_tris.push([b0, t0, t1]);
             }
         }
 
@@ -865,7 +864,7 @@ fn tessellate_cylindrical_face(
     Ok(None)
 }
 
-#[inline]
+#[inline(never)]
 fn push_oriented_tri(out_tris: &mut Vec<[Vec3; 3]>, a: Vec3, b: Vec3, c: Vec3, target_n: Vec3) {
     let n = (b - a).cross(c - a);
     if n.norm() <= 1e-18 {
@@ -876,6 +875,19 @@ fn push_oriented_tri(out_tris: &mut Vec<[Vec3; 3]>, a: Vec3, b: Vec3, c: Vec3, t
     } else {
         out_tris.push([a, c, b]);
     }
+}
+
+#[inline(never)]
+fn push_oriented_quad(
+    out_tris: &mut Vec<[Vec3; 3]>,
+    a: Vec3,
+    b: Vec3,
+    c: Vec3,
+    d: Vec3,
+    target_n: Vec3,
+) {
+    push_oriented_tri(out_tris, a, b, c, target_n);
+    push_oriented_tri(out_tris, a, c, d, target_n);
 }
 
 /// Tessellate ISO 10303-21 `CONICAL_SURFACE(name, #AXIS2_PLACEMENT_3D, radius, semi_angle)`
@@ -974,8 +986,7 @@ fn tessellate_conical_face(
             } else if r_top <= eps_r && r_bot > eps_r {
                 push_oriented_tri(out_tris, bot[k], bot[kn], top_apex, target_n);
             } else if r_bot > eps_r && r_top > eps_r {
-                push_oriented_tri(out_tris, bot[k], bot[kn], top[kn], target_n);
-                push_oriented_tri(out_tris, bot[k], top[kn], top[k], target_n);
+                push_oriented_quad(out_tris, bot[k], bot[kn], top[kn], top[k], target_n);
             }
         }
     } else {
@@ -1133,41 +1144,26 @@ fn tessellate_spherical_face(
             }
         }
 
-        for i in 0..n_lat {
-            let p_bot = is_pole[i];
-            let p_top = is_pole[i + 1];
+        let push_sph = |out: &mut Vec<[Vec3; 3]>, a: Vec3, b: Vec3, c: Vec3| {
+            let n_out = ((a + b + c) * (1.0 / 3.0) - ax.origin).normalized();
+            push_oriented_tri(out, a, b, c, if same_sense { n_out } else { -n_out });
+        };
+        for (rw, pw) in rings.windows(2).zip(is_pole.windows(2)) {
+            let (p_bot, p_top) = (pw[0], pw[1]);
             if p_bot && p_top {
                 continue;
             }
+            let (r_bot, r_top) = (&rw[0], &rw[1]);
             for k in 0..n_lon {
                 let kn = (k + 1) % n_lon;
                 if p_bot {
-                    let a = rings[i][0];
-                    let b = rings[i + 1][k];
-                    let c = rings[i + 1][kn];
-                    let cent = (a + b + c) * (1.0 / 3.0);
-                    let n_out = (cent - ax.origin).normalized();
-                    let target_n = if same_sense { n_out } else { -n_out };
-                    push_oriented_tri(out_tris, a, b, c, target_n);
+                    push_sph(out_tris, r_bot[0], r_top[k], r_top[kn]);
                 } else if p_top {
-                    let a = rings[i][k];
-                    let b = rings[i][kn];
-                    let c = rings[i + 1][0];
-                    let cent = (a + b + c) * (1.0 / 3.0);
-                    let n_out = (cent - ax.origin).normalized();
-                    let target_n = if same_sense { n_out } else { -n_out };
-                    push_oriented_tri(out_tris, a, b, c, target_n);
+                    push_sph(out_tris, r_bot[k], r_bot[kn], r_top[0]);
                 } else {
-                    let a = rings[i][k];
-                    let b = rings[i][kn];
-                    let c = rings[i + 1][kn];
-                    let d = rings[i + 1][k];
-                    let cent1 = (a + b + c) * (1.0 / 3.0);
-                    let n1 = (cent1 - ax.origin).normalized();
-                    push_oriented_tri(out_tris, a, b, c, if same_sense { n1 } else { -n1 });
-                    let cent2 = (a + c + d) * (1.0 / 3.0);
-                    let n2 = (cent2 - ax.origin).normalized();
-                    push_oriented_tri(out_tris, a, c, d, if same_sense { n2 } else { -n2 });
+                    let (b0, b1, t0, t1) = (r_bot[k], r_bot[kn], r_top[k], r_top[kn]);
+                    push_sph(out_tris, b0, b1, t1);
+                    push_sph(out_tris, b0, t1, t0);
                 }
             }
         }
@@ -1274,8 +1270,7 @@ fn tessellate_toroidal_face(
                 let b = grid[iun][iv];
                 let c = grid[iun][ivn];
                 let d = grid[iu][ivn];
-                push_oriented_tri(out_tris, a, b, c, target_n);
-                push_oriented_tri(out_tris, a, c, d, target_n);
+                push_oriented_quad(out_tris, a, b, c, d, target_n);
             }
         }
         return Ok(());
@@ -1347,8 +1342,7 @@ fn tessellate_toroidal_face(
                 let b = grid[iun][iv];
                 let c = grid[iun][iv + 1];
                 let d = grid[iu][iv + 1];
-                push_oriented_tri(out_tris, a, b, c, target_n);
-                push_oriented_tri(out_tris, a, c, d, target_n);
+                push_oriented_quad(out_tris, a, b, c, d, target_n);
             }
         }
         return Ok(());
@@ -1612,8 +1606,8 @@ fn ear_clip_triangulate(poly: &[([f64; 2], Vec3)]) -> Vec<[Vec3; 3]> {
             idx.remove(best_i);
         }
     }
-    if idx.len() == 3 {
-        tris.push([poly[idx[0]].1, poly[idx[1]].1, poly[idx[2]].1]);
+    if let &[i0, i1, i2] = idx.as_slice() {
+        tris.push([poly[i0].1, poly[i1].1, poly[i2].1]);
     }
     tris
 }

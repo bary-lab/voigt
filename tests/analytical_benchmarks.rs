@@ -7334,3 +7334,319 @@ fn golden_rotordynamics_campbell_critical_speed() {
     assert!(!resp.contains("\"isError\":true"));
     assert!(resp.contains("campbell") && resp.contains("CRITICAL_SPEED_PROXIMITY"));
 }
+
+#[test]
+fn golden_3d_fickian_diffusion_and_intercalation_stress() {
+    use voigt::dsl::{SimulationOutcome, execute_spec, parse_dsl};
+    use voigt::mcp::handle_mcp_message;
+    use voigt::structural::NodeConstraint;
+    use voigt::thermal::{DiffusionBC, DiffusionStressProblem, solve_diffusion_stress};
+    use voigt::wasm_api::{eval_dsl_json, export_html_viewer, solve_dsl_json};
+
+    let al = lookup_material("Al6061_T6").unwrap();
+    let e_mod = al.youngs_modulus;
+    let nu = al.poissons_ratio;
+
+    // -------------------------------------------------------------------------
+    // Part 1: Steady-State Fick's First Law (HEX8 & TET10)
+    //   Q_c = D * A * (c_left - c_right) / L
+    // -------------------------------------------------------------------------
+    let (lx, ly, lz) = (0.10, 0.04, 0.04);
+    let d_steady = 2.5e-9;
+    let (c_left, c_right) = (1.0, 0.2);
+    let q_exact = d_steady * (ly * lz) * (c_left - c_right) / lx;
+    let grad_exact = (c_left - c_right) / lx;
+
+    for (label, mesh) in [
+        ("HEX8", VolumeMesh::structured_hex8_box(Vec3::ZERO, Vec3::new(lx, ly, lz), 5, 2, 2)),
+        ("TET10", VolumeMesh::structured_tet10_box(Vec3::ZERO, Vec3::new(lx, ly, lz), 4, 2, 2)),
+    ] {
+        let mut prob = DiffusionStressProblem::new(al.clone(), d_steady, 1.0e-3);
+        prob.bcs.push(DiffusionBC::FixedConcentration {
+            nodes: mesh.select_nodes(|_, p| p.x < 1e-6),
+            value: c_left,
+        });
+        prob.bcs.push(DiffusionBC::FixedConcentration {
+            nodes: mesh.select_nodes(|_, p| (p.x - lx).abs() < 1e-6),
+            value: c_right,
+        });
+        let res = solve_diffusion_stress(&mesh, &prob).unwrap();
+        let flux_err = (res.total_flux - q_exact).abs() / q_exact;
+        let avg_err = (res.avg_conc - 0.5 * (c_left + c_right)).abs() / (0.5 * (c_left + c_right));
+        let grad_err = (res.max_grad - grad_exact).abs() / grad_exact;
+        println!(
+            "[Fick Steady {label}] Q_c={:.6e} (exact {:.6e}, err={:.5}%) | c_avg={:.6} (err={:.5}%) | grad={:.4} (err={:.5}%)",
+            res.total_flux,
+            q_exact,
+            flux_err * 100.0,
+            res.avg_conc,
+            avg_err * 100.0,
+            res.max_grad,
+            grad_err * 100.0
+        );
+        assert!(flux_err < 1e-4, "Steady Fick flux err {:.5}%", flux_err * 100.0);
+        assert!(avg_err < 1e-4, "Steady Fick avg_conc err {:.5}%", avg_err * 100.0);
+        assert!(grad_err < 1e-4, "Steady Fick grad err {:.5}%", grad_err * 100.0);
+    }
+
+    // -------------------------------------------------------------------------
+    // Part 2A: Galvanostatic Constant-Flux Charging — Mass Conservation + Clamped Biaxial DIS
+    //   Exact average concentration: c_bar(t) = c_0 + J * t / L
+    //   Exact laterally-clamped biaxial stress: sigma_yy = sigma_zz = -E * beta_c * (c - c_ref) / (1 - nu)
+    // -------------------------------------------------------------------------
+    let l_plate = 0.020; // 20 mm thick slab along x
+    let w_plate = 0.010;
+    let slab: VolumeMesh = VolumeMesh::structured_hex8_box(Vec3::ZERO, Vec3::new(l_plate, w_plate, w_plate), 20, 2, 2);
+    let d_coeff = 1.0e-6; // D [m^2/s]
+    let beta_c = 2.0e-3; // chemical swelling coefficient
+    let j_flux = 1.0e-4; // constant inward flux on right face x = L
+    let duration = 100.0; // s
+    let n_steps = 40usize;
+
+    let mut prob_clamped = DiffusionStressProblem::new(al.clone(), d_coeff, beta_c);
+    prob_clamped.duration_s = Some(duration);
+    prob_clamped.num_steps = n_steps;
+    prob_clamped.bcs.push(DiffusionBC::SpeciesFlux {
+        face_indices: slab.select_faces(|f| (f.centroid.x - l_plate).abs() < 1e-6 && f.normal.x > 0.5),
+        flux: j_flux,
+    });
+    // Laterally constrained current collector: u_x=0 at x=0, u_y=0 at y=0,W, u_z=0 at z=0,W
+    for n in slab.select_nodes(|_, p| p.x < 1e-6) {
+        prob_clamped.structural.constraints.push(NodeConstraint::roller_x(n));
+    }
+    for n in slab.select_nodes(|_, p| p.y < 1e-6 || (p.y - w_plate).abs() < 1e-6) {
+        prob_clamped.structural.constraints.push(NodeConstraint::roller_y(n));
+    }
+    for n in slab.select_nodes(|_, p| p.z < 1e-6 || (p.z - w_plate).abs() < 1e-6) {
+        prob_clamped.structural.constraints.push(NodeConstraint::roller_z(n));
+    }
+
+    let res_clamped = solve_diffusion_stress(&slab, &prob_clamped).unwrap();
+    // Verify exact mass conservation c_bar(t) = c_0 + J*t/L across 4 checkpoints!
+    for &step_idx in &[9usize, 19, 29, 39] {
+        let rec = &res_clamped.time_history[step_idx];
+        let c_bar_exact = j_flux * rec.time_s / l_plate;
+        let mass_err = (rec.avg_conc - c_bar_exact).abs() / c_bar_exact;
+        assert!(
+            mass_err < 1e-5,
+            "Step {} mass conservation err {:.6}%",
+            rec.step,
+            mass_err * 100.0
+        );
+    }
+    println!(
+        "[Fick Galvanostatic Mass Conservation] t={:.0}s: c_bar={:.6} (exact {:.6}, err={:.5}%)",
+        duration,
+        res_clamped.avg_conc,
+        j_flux * duration / l_plate,
+        (res_clamped.avg_conc - j_flux * duration / l_plate).abs() / (j_flux * duration / l_plate) * 100.0
+    );
+
+    // Exact Fourier series analytical concentration c(x, t) for 1D insulated at x=0, flux J at x=L:
+    //   c(x,t) = (J*L/D) * [ D*t/L^2 + (3*(x/L)^2 - 1)/6 - (2/pi^2) sum_{n=1..} ((-1)^n / n^2) exp(-n^2 pi^2 D t / L^2) cos(n pi x / L) ]
+    let exact_c_1d = |x: f64, t: f64| -> f64 {
+        let tau = d_coeff * t / (l_plate * l_plate);
+        let xi = x / l_plate;
+        let mut s = 0.0;
+        for n in 1..=60 {
+            let nf = n as f64;
+            let sign = if n % 2 == 0 { 1.0 } else { -1.0 };
+            s += (sign / (nf * nf))
+                * (-nf * nf * std::f64::consts::PI * std::f64::consts::PI * tau).exp()
+                * (nf * std::f64::consts::PI * xi).cos();
+        }
+        (j_flux * l_plate / d_coeff) * (tau + (3.0 * xi * xi - 1.0) / 6.0 - 2.0 * s / (std::f64::consts::PI * std::f64::consts::PI))
+    };
+    let c_surf_exact = exact_c_1d(l_plate, duration);
+    let right_nodes = slab.select_nodes(|_, p| (p.x - l_plate).abs() < 1e-6);
+    let c_surf_fea: f64 =
+        right_nodes.iter().map(|&n| res_clamped.concentrations[n]).sum::<f64>() / right_nodes.len() as f64;
+    let err_c_surf = (c_surf_fea - c_surf_exact).abs() / c_surf_exact;
+
+    // Evaluate superconvergent centroid stress in the surface element layer (x_c = L - dx/2):
+    // In HEX8 linear displacement elements, strain and thermal/chemical strain are identically matched at the element centroid!
+    let dx = l_plate / 20.0;
+    let x_c = l_plate - 0.5 * dx;
+    let c_ec_exact = exact_c_1d(x_c, duration);
+    let sig_ec_exact = -e_mod * beta_c * c_ec_exact / (1.0 - nu);
+    let mut sig_ec_sum = 0.0;
+    let mut ec_cnt = 0usize;
+    for (ei, elem) in slab.elements.iter().enumerate() {
+        let en = elem.nodes();
+        let cx: f64 = en.iter().map(|&n| slab.nodes[n].x).sum::<f64>() / en.len() as f64;
+        if (cx - x_c).abs() < 1e-6 {
+            sig_ec_sum += res_clamped.final_static.element_stresses[ei].voigt[1];
+            ec_cnt += 1;
+        }
+    }
+    let sig_yy_fea = sig_ec_sum / ec_cnt as f64;
+    let err_sig_surf = (sig_yy_fea - sig_ec_exact).abs() / sig_ec_exact.abs();
+    println!(
+        "[Fick Clamped Electrode DIS] c(L,100s)={:.6} (Fourier {:.6}, err={:.4}%) | sigma_yy(x_c)={:.3} MPa (exact {:.3} MPa, err={:.4}%)",
+        c_surf_fea,
+        c_surf_exact,
+        err_c_surf * 100.0,
+        sig_yy_fea * 1e-6,
+        sig_ec_exact * 1e-6,
+        err_sig_surf * 100.0
+    );
+    assert!(err_c_surf < 0.002, "Surface concentration Fourier err {:.4}%", err_c_surf * 100.0);
+    assert!(err_sig_surf < 0.002, "Clamped DIS stress err {:.4}%", err_sig_surf * 100.0);
+
+    // -------------------------------------------------------------------------
+    // Part 2B: Symmetric Free-Plate Lithiation Stress (Prussin 1961 / Battery Electrode Plate)
+    //   Exact infinite-plate periodic RVE (1:1 aspect-ratio HEX8, symmetric flux J on x=0 & x=L):
+    //   Free uniform in-plane expansion eps_yy = eps_zz = beta_c * c_bar(t) with zero net in-plane
+    //   force (verified via reaction R_y ~ 0!).
+    //   Exact Prussin in-plane stress:
+    //     sigma_yy(x,t) = sigma_zz(x,t) = E*beta_c/(1-nu) * (c_bar(t) - c(x,t))
+    //   -> Surface in compression (sigma < 0), core in tension (sigma > 0)!
+    // -------------------------------------------------------------------------
+    let l_thin = 0.012;
+    let w_rve = 0.006;
+    let t_free = 25.0;
+    let c_bar_free = 2.0 * j_flux * t_free / l_thin;
+    let u_free_expand = beta_c * c_bar_free * w_rve;
+    let free_plate = VolumeMesh::structured_hex8_box(Vec3::ZERO, Vec3::new(l_thin, w_rve, w_rve), 12, 2, 2);
+    let mut prob_free = DiffusionStressProblem::new(al.clone(), d_coeff, beta_c);
+    prob_free.duration_s = Some(t_free);
+    prob_free.num_steps = 16;
+    let both_faces = free_plate.select_faces(|f| {
+        (f.centroid.x < 1e-6 && f.normal.x < -0.5)
+            || ((f.centroid.x - l_thin).abs() < 1e-6 && f.normal.x > 0.5)
+    });
+    prob_free.bcs.push(DiffusionBC::SpeciesFlux {
+        face_indices: both_faces,
+        flux: j_flux,
+    });
+    // Infinite-plate symmetry & free uniform expansion at t_free:
+    for n in free_plate.select_nodes(|_, p| (p.x - 0.5 * l_thin).abs() < 1e-6) {
+        prob_free.structural.constraints.push(NodeConstraint::roller_x(n));
+    }
+    for n in free_plate.select_nodes(|_, p| p.y < 1e-6) {
+        prob_free.structural.constraints.push(NodeConstraint::roller_y(n));
+    }
+    for n in free_plate.select_nodes(|_, p| (p.y - w_rve).abs() < 1e-6) {
+        prob_free.structural.constraints.push(NodeConstraint::prescribed(
+            n,
+            [false, true, false],
+            [0.0, u_free_expand, 0.0],
+        ));
+    }
+    for n in free_plate.select_nodes(|_, p| p.z < 1e-6) {
+        prob_free.structural.constraints.push(NodeConstraint::roller_z(n));
+    }
+    for n in free_plate.select_nodes(|_, p| (p.z - w_rve).abs() < 1e-6) {
+        prob_free.structural.constraints.push(NodeConstraint::prescribed(
+            n,
+            [false, false, true],
+            [0.0, 0.0, u_free_expand],
+        ));
+    }
+    prob_free.structural.reaction_groups.push(voigt::structural::ReactionGroup {
+        name: "y_top".into(),
+        nodes: free_plate.select_nodes(|_, p| (p.y - w_rve).abs() < 1e-6),
+    });
+    let res_free = solve_diffusion_stress(&free_plate, &prob_free).unwrap();
+    // Verify net in-plane reaction force is zero (true traction-free plate expansion!)
+    let ry_net = res_free.final_static.anchor_reactions[0].wrench_6dof()[1].abs();
+    assert!(ry_net < 1e-3, "Expected zero net in-plane force on free plate, got R_y={ry_net:.4e} N");
+
+    // Inspect superconvergent element centroids for core (x ~ L/2) & surface (x ~ L - dx/2)
+    let dx_f = l_thin / 12.0;
+    let mut best_core = (f64::INFINITY, 0usize);
+    let mut best_surf = (f64::INFINITY, 0usize);
+    let target_core = Vec3::new(0.5 * l_thin - 0.5 * dx_f, 0.5 * w_rve, 0.5 * w_rve);
+    let target_surf = Vec3::new(l_thin - 0.5 * dx_f, 0.5 * w_rve, 0.5 * w_rve);
+    for (ei, elem) in free_plate.elements.iter().enumerate() {
+        let en = elem.nodes();
+        let mut c_pos = Vec3::ZERO;
+        for &n in en {
+            c_pos += free_plate.nodes[n];
+        }
+        c_pos = c_pos * (1.0 / en.len() as f64);
+        let dc = (c_pos - target_core).norm();
+        if dc < best_core.0 {
+            best_core = (dc, ei);
+        }
+        let ds = (c_pos - target_surf).norm();
+        if ds < best_surf.0 {
+            best_surf = (ds, ei);
+        }
+    }
+    let elem_c_avg = |ei: usize| -> f64 {
+        let en = free_plate.elements[ei].nodes();
+        en.iter().map(|&n| res_free.concentrations[n]).sum::<f64>() / en.len() as f64
+    };
+    let sig_core_exact = e_mod * beta_c / (1.0 - nu) * (res_free.avg_conc - elem_c_avg(best_core.1));
+    let sig_surf_free_exact =
+        e_mod * beta_c / (1.0 - nu) * (res_free.avg_conc - elem_c_avg(best_surf.1));
+    let sig_core_fea = res_free.final_static.element_stresses[best_core.1].voigt[1];
+    let sig_surf_free_fea = res_free.final_static.element_stresses[best_surf.1].voigt[1];
+    let err_core = (sig_core_fea - sig_core_exact).abs() / sig_core_exact.abs();
+    let err_surf_free = (sig_surf_free_fea - sig_surf_free_exact).abs() / sig_surf_free_exact.abs();
+    println!(
+        "[Fick Free Plate Prussin DIS] R_y={:.2e} N | Core tension={:.3} MPa (exact {:.3} MPa, err={:.4}%) | Surf comp={:.3} MPa (exact {:.3} MPa, err={:.4}%)",
+        ry_net,
+        sig_core_fea * 1e-6,
+        sig_core_exact * 1e-6,
+        err_core * 100.0,
+        sig_surf_free_fea * 1e-6,
+        sig_surf_free_exact * 1e-6,
+        err_surf_free * 100.0
+    );
+    assert!(sig_core_fea > 0.0 && sig_surf_free_fea < 0.0);
+    assert!(err_core < 0.001, "Free plate core tensile DIS err {:.4}%", err_core * 100.0);
+    assert!(
+        err_surf_free < 0.001,
+        "Free plate surface compressive DIS err {:.4}%",
+        err_surf_free * 100.0
+    );
+
+    // -------------------------------------------------------------------------
+    // Part 3: Full-Stack .vgt DSL + DIFFUSION_STRESS_RISK + WASM API + HTML5 + MCP
+    // -------------------------------------------------------------------------
+    let dsl = r#"model "li_ion_electrode_dis" {
+  geometry: box(20mm, 10mm, 10mm)
+  mesh: hex8(size=5mm)
+  material: Al6061_T6
+  fix(face="left", axes="x")
+  fix(face="bottom", axes="y")
+  fix(face="top", axes="y")
+  fix(face="back", axes="z")
+  fix(face="front", axes="z")
+  species_flux(face="right", flux=2.0e-4)
+  solve: diffusion(diffusivity=1.0e-6, swelling=4.0e-3, duration=100s, steps=16, initial=0, ref=0)
+}"#;
+    let exec = execute_spec(parse_dsl(dsl).unwrap(), None).unwrap();
+    match &exec.outcome {
+        SimulationOutcome::DiffusionStress(ds) => {
+            assert!(ds.is_transient);
+            assert!((ds.avg_conc - 1.0).abs() < 1e-4, "Expected avg_conc=1.0, got {}", ds.avg_conc);
+            assert!(ds.peak_von_mises_pa > 300e6);
+        }
+        _ => panic!("Expected SimulationOutcome::DiffusionStress"),
+    }
+
+    let s_json = solve_dsl_json(dsl);
+    assert!(s_json.contains("\"ok\":true") && s_json.contains("\"diffusion_stress\""));
+    assert!(s_json.contains("\"peak_von_mises_mpa\"") && s_json.contains("\"time_history\""));
+
+    let e_json = eval_dsl_json(dsl);
+    assert!(e_json.contains("\"ok\":true") && e_json.contains("DIFFUSION_STRESS_RISK"));
+
+    let html = export_html_viewer(dsl).unwrap();
+    assert!(html.contains("Fickian Diffusion"));
+    assert!(!html.contains("https://") && !html.contains("http://"));
+
+    let escaped = dsl
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n");
+    let req = format!(
+        r#"{{"jsonrpc":"2.0","id":270,"method":"tools/call","params":{{"name":"voigt_eval","arguments":{{"dsl":"{escaped}"}}}}}}"#
+    );
+    let resp = handle_mcp_message(&req).unwrap().to_json_string();
+    assert!(!resp.contains("\"isError\":true"));
+    assert!(resp.contains("diffusion_stress") && resp.contains("DIFFUSION_STRESS_RISK"));
+}

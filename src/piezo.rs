@@ -276,7 +276,7 @@ fn elem_quadrature_grads(
 ) -> Result<ElemQuadGrads> {
     match *elem {
         Element::Tet4(n) => {
-            let p = [nodes[n[0]], nodes[n[1]], nodes[n[2]], nodes[n[3]]];
+            let p = crate::element::tet4_pts(nodes, n);
             let dn = [
                 [-1.0, -1.0, -1.0],
                 [1.0, 0.0, 0.0],
@@ -294,7 +294,7 @@ fn elem_quadrature_grads(
             Ok((vec![(vol, grads)], vol))
         }
         Element::Tet10(n) => {
-            let p: [Vec3; 10] = std::array::from_fn(|i| nodes[n[i]]);
+            let p = crate::element::tet10_pts(nodes, n);
             let mut gps = Vec::with_capacity(4);
             let mut vol = 0.0;
             for (gp, w) in tet_gauss_4() {
@@ -312,7 +312,7 @@ fn elem_quadrature_grads(
             Ok((gps, vol))
         }
         Element::Hex8(n) => {
-            let p: [Vec3; 8] = std::array::from_fn(|i| nodes[n[i]]);
+            let p = crate::element::hex8_pts(nodes, n);
             let mut gps = Vec::with_capacity(8);
             let mut vol = 0.0;
             for &xi in &GAUSS_2_PTS {
@@ -748,15 +748,14 @@ pub fn solve_piezoelectric(mesh: &VolumeMesh, problem: &PiezoProblem) -> Result<
         for (_, grads) in &gps {
             let mut eps = [0.0; 6];
             let mut grad_phi = [0.0; 3];
-            for (a, &ni) in en.iter().enumerate() {
-                let g = grads[a];
-                let (ux, uy, uz) = (u[3 * ni], u[3 * ni + 1], u[3 * ni + 2]);
-                eps[0] += g[0] * ux;
-                eps[1] += g[1] * uy;
-                eps[2] += g[2] * uz;
-                eps[3] += g[1] * ux + g[0] * uy;
-                eps[4] += g[2] * uy + g[1] * uz;
-                eps[5] += g[2] * ux + g[0] * uz;
+            for (&ni, g) in en.iter().zip(grads.iter()) {
+                let v = crate::element::dof_vec3(&u, ni);
+                eps[0] += g[0] * v.x;
+                eps[1] += g[1] * v.y;
+                eps[2] += g[2] * v.z;
+                eps[3] += g[1] * v.x + g[0] * v.y;
+                eps[4] += g[2] * v.y + g[1] * v.z;
+                eps[5] += g[2] * v.x + g[0] * v.z;
                 let ph = voltages_v[ni];
                 grad_phi[0] += g[0] * ph;
                 grad_phi[1] += g[1] * ph;
@@ -833,12 +832,9 @@ pub fn solve_piezoelectric(mesh: &VolumeMesh, problem: &PiezoProblem) -> Result<
         let mut m_sum = Vec3::ZERO;
         let mut c_sum = Vec3::ZERO;
         for &ni in &g.nodes {
-            let b = 3 * ni;
-            let rf = Vec3::new(
-                kuu_u[b] + kup_phi[b] - f_ext[b],
-                kuu_u[b + 1] + kup_phi[b + 1] - f_ext[b + 1],
-                kuu_u[b + 2] + kup_phi[b + 2] - f_ext[b + 2],
-            );
+            let rf = crate::element::dof_vec3(&kuu_u, ni)
+                + crate::element::dof_vec3(&kup_phi, ni)
+                - crate::element::dof_vec3(&f_ext, ni);
             f_sum += rf;
             m_sum += mesh.nodes[ni].cross(rf);
             c_sum += mesh.nodes[ni];
