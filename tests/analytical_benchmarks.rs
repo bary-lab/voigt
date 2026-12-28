@@ -4489,3 +4489,243 @@ fn golden_electro_thermal_joule_heating() {
     assert!(!resp.contains("\"isError\":true"));
     assert!(resp.contains("electro_thermal") && resp.contains("JOULE_OVERHEAT"));
 }
+
+/// Golden Benchmark 34 (v3.6.14): 3D Large-Strain Compressible Neo-Hookean Hyperelasticity
+/// (50% Uniaxial Stretch + 30% Uniaxial Compression + Quadratic NR Convergence + DSL/WASM/MCP).
+///
+/// Strain energy density: W(F) = (mu/2)*(I1 - 3 - 2*ln J) + (lambda/2)*(ln J)^2.
+/// Under uniaxial stretch lambda_1 with traction-free lateral faces (sigma_22 = sigma_33 = 0):
+/// - Lateral stretch lambda_2 solves exact nonlinear equation:
+///   mu * (lambda_2^2 - 1) + lambda * ln(lambda_1 * lambda_2^2) = 0
+/// - Volume ratio J = lambda_1 * lambda_2^2
+/// - Exact Cauchy axial stress: sigma_11 = (1/J) * (mu * (lambda_1^2 - 1) + lambda * ln(J))
+/// - Exact 1st Piola-Kirchhoff (nominal) stress: P_11 = sigma_11 * lambda_2^2
+///
+/// Verified to < 0.01% error on 3D HEX8 elastomer block for both 50% tension and 30% compression!
+#[test]
+fn golden_neo_hookean_large_strain_stretch() {
+    use voigt::dsl::{SimulationOutcome, execute_spec, parse_dsl};
+    use voigt::mcp::handle_mcp_message;
+    use voigt::nonlinear::{
+        ConstitutiveModel, NonlinearStaticConfig, NonlinearStaticProblem, solve_nonlinear_static,
+    };
+    use voigt::wasm_api::{eval_dsl_json, export_html_viewer, solve_dsl_json};
+
+    let sil = lookup_material("Silicone_60A").unwrap();
+    assert!(sil.is_hyperelastic_elastomer());
+    let (lam, mu) = sil.lame_constants();
+    let (l, w, h) = (0.10_f64, 0.04_f64, 0.04_f64);
+    let area0 = w * h;
+    let mesh = VolumeMesh::structured_hex8_box(Vec3::ZERO, Vec3::new(l, w, h), 3, 2, 2);
+
+    // Exact Newton solver for traction-free lateral stretch lambda_2(lambda_1)
+    let solve_exact_uniaxial = |lam1: f64| -> (f64, f64, f64, f64) {
+        let mut x = lam1.powf(-0.45); // x = lam2^2 initial guess
+        for _ in 0..40 {
+            let j = lam1 * x;
+            let f = mu * (x - 1.0) + lam * j.ln();
+            let df = mu + lam / x;
+            x -= f / df;
+        }
+        let lam2 = x.sqrt();
+        let j = lam1 * x;
+        let sigma11 = (mu * (lam1 * lam1 - 1.0) + lam * j.ln()) / j;
+        let p11 = sigma11 * x;
+        (lam2, j, sigma11, p11)
+    };
+
+    // 1. 50% Large-Strain Uniaxial Stretch (lambda_1 = 1.50) in a SINGLE load step to verify quadratic NR!
+    let lam1_tens = 1.50_f64;
+    let u_tens = (lam1_tens - 1.0) * l;
+    let mut prob_t = NonlinearStaticProblem::new(
+        sil.clone(),
+        NonlinearStaticConfig {
+            num_steps: 1,
+            nr_tol: 1e-9,
+            constitutive: ConstitutiveModel::NeoHookean {
+                mu_override: None,
+                lambda_override: None,
+            },
+            ..NonlinearStaticConfig::default()
+        },
+    );
+    let mut right_nodes = Vec::new();
+    for (ni, p) in mesh.nodes.iter().enumerate() {
+        if p.x.abs() < 1e-9 {
+            prob_t.constraints.push(NodeConstraint::roller_x(ni));
+        }
+        if (p.x - l).abs() < 1e-9 {
+            prob_t.constraints.push(NodeConstraint::prescribed(
+                ni,
+                [true, false, false],
+                [u_tens, 0.0, 0.0],
+            ));
+            right_nodes.push(ni);
+        }
+        if p.y.abs() < 1e-9 {
+            prob_t.constraints.push(NodeConstraint::roller_y(ni));
+        }
+        if p.z.abs() < 1e-9 {
+            prob_t.constraints.push(NodeConstraint::roller_z(ni));
+        }
+    }
+    prob_t.reaction_groups.push(voigt::structural::ReactionGroup {
+        name: "right".into(),
+        nodes: right_nodes,
+    });
+
+    let res_t = solve_nonlinear_static(&mesh, &prob_t).unwrap();
+    assert!(res_t.is_hyperelastic);
+    let (lam2_ex, j_ex, sig11_ex, p11_ex) = solve_exact_uniaxial(lam1_tens);
+
+    // Measure FEA lateral stretch from y = W face nodes
+    let mut uy_top_sum = 0.0;
+    let mut uy_cnt = 0usize;
+    for (ni, p) in mesh.nodes.iter().enumerate() {
+        if (p.y - w).abs() < 1e-9 {
+            uy_top_sum += res_t.static_result.displacements[ni].y;
+            uy_cnt += 1;
+        }
+    }
+    let lam2_fem = 1.0 + (uy_top_sum / uy_cnt as f64) / w;
+    let sig11_fem = res_t
+        .static_result
+        .element_stresses
+        .iter()
+        .map(|s| s.voigt[0])
+        .sum::<f64>()
+        / res_t.static_result.element_stresses.len() as f64;
+    let rx_right = res_t.static_result.anchor_reactions[0].force_n.x;
+    let p11_fem = rx_right / area0;
+
+    let err_lam2 = (lam2_fem - lam2_ex).abs() / lam2_ex;
+    let err_j = (res_t.min_det_f - j_ex).abs() / j_ex;
+    let err_sig = (sig11_fem - sig11_ex).abs() / sig11_ex;
+    let err_p11 = (p11_fem - p11_ex).abs() / p11_ex;
+
+    println!(
+        "[Neo-Hookean +50% Stretch] lam2={lam2_fem:.6} (ex {lam2_ex:.6}, err={:.5}%) | J={:.6} (ex {j_ex:.6}, err={:.5}%) | sig11={:.4} MPa (ex {:.4}, err={:.5}%) | P11={:.4} MPa (ex {:.4}, err={:.5}%) | NR iters={}",
+        err_lam2 * 100.0,
+        res_t.min_det_f,
+        err_j * 100.0,
+        sig11_fem * 1e-6,
+        sig11_ex * 1e-6,
+        err_sig * 100.0,
+        p11_fem * 1e-6,
+        p11_ex * 1e-6,
+        err_p11 * 100.0,
+        res_t.total_nr_iterations
+    );
+
+    assert!(err_lam2 < 1e-4, "Lateral stretch error {:.5}% >= 0.01%", err_lam2 * 100.0);
+    assert!(err_j < 1e-4, "Jacobian J error {:.5}% >= 0.01%", err_j * 100.0);
+    assert!(err_sig < 1e-4, "Cauchy sigma_11 error {:.5}% >= 0.01%", err_sig * 100.0);
+    assert!(err_p11 < 1e-4, "1st PK P_11 error {:.5}% >= 0.01%", err_p11 * 100.0);
+    assert!(
+        (res_t.max_principal_stretch - lam1_tens).abs() < 1e-5,
+        "max_principal_stretch mismatch: {}",
+        res_t.max_principal_stretch
+    );
+    assert!(
+        res_t.total_nr_iterations <= 8,
+        "Expected rapid quadratic NR convergence (<= 8 iters), got {}",
+        res_t.total_nr_iterations
+    );
+
+    // 2. 30% Large-Strain Compression (lambda_1 = 0.70) — verify positive J & exact compressive Cauchy stress!
+    let lam1_comp = 0.70_f64;
+    let u_comp = (lam1_comp - 1.0) * l;
+    let mut prob_c = NonlinearStaticProblem::new(
+        sil.clone(),
+        NonlinearStaticConfig {
+            num_steps: 4,
+            nr_tol: 1e-8,
+            constitutive: ConstitutiveModel::NeoHookean {
+                mu_override: None,
+                lambda_override: None,
+            },
+            ..NonlinearStaticConfig::default()
+        },
+    );
+    for (ni, p) in mesh.nodes.iter().enumerate() {
+        if p.x.abs() < 1e-9 {
+            prob_c.constraints.push(NodeConstraint::roller_x(ni));
+        }
+        if (p.x - l).abs() < 1e-9 {
+            prob_c.constraints.push(NodeConstraint::prescribed(
+                ni,
+                [true, false, false],
+                [u_comp, 0.0, 0.0],
+            ));
+        }
+        if p.y.abs() < 1e-9 {
+            prob_c.constraints.push(NodeConstraint::roller_y(ni));
+        }
+        if p.z.abs() < 1e-9 {
+            prob_c.constraints.push(NodeConstraint::roller_z(ni));
+        }
+    }
+    let res_c = solve_nonlinear_static(&mesh, &prob_c).unwrap();
+    let (_, j_ex_c, sig11_ex_c, _) = solve_exact_uniaxial(lam1_comp);
+    let sig11_fem_c = res_c
+        .static_result
+        .element_stresses
+        .iter()
+        .map(|s| s.voigt[0])
+        .sum::<f64>()
+        / res_c.static_result.element_stresses.len() as f64;
+    let err_sig_c = (sig11_fem_c - sig11_ex_c).abs() / sig11_ex_c.abs();
+    let err_j_c = (res_c.min_det_f - j_ex_c).abs() / j_ex_c;
+    println!(
+        "[Neo-Hookean -30% Comp] J={:.6} (ex {j_ex_c:.6}, err={:.5}%) | sig11={:.4} MPa (ex {:.4}, err={:.5}%)",
+        res_c.min_det_f,
+        err_j_c * 100.0,
+        sig11_fem_c * 1e-6,
+        sig11_ex_c * 1e-6,
+        err_sig_c * 100.0
+    );
+    assert!(res_c.min_det_f > 0.5 && err_j_c < 1e-4);
+    assert!(err_sig_c < 1e-4);
+
+    // 3. End-to-End `.vgt` DSL (`Silicone_60A` + `solve: hyperelastic`) + WASM API + HTML5 + MCP!
+    let dsl_hy = r#"model "silicone_isolator_stretch" {
+  geometry: box(100mm, 40mm, 40mm)
+  mesh: hex8(size=20mm)
+  material: Silicone_60A
+  fix(face="left")
+  disp(face="right", value=[40mm, free, free])
+  solve: hyperelastic(steps=5)
+}"#;
+    let exec = execute_spec(parse_dsl(dsl_hy).unwrap(), None).unwrap();
+    match &exec.outcome {
+        SimulationOutcome::NonlinearStatic(nl) => {
+            assert!(nl.is_hyperelastic);
+            assert!(nl.max_principal_stretch > 1.35);
+            assert!(nl.min_det_f > 0.8);
+        }
+        _ => panic!("Expected SimulationOutcome::NonlinearStatic (hyperelastic)"),
+    }
+
+    let s_json = solve_dsl_json(dsl_hy);
+    assert!(s_json.contains("\"ok\":true") && s_json.contains("\"neo_hookean_hyperelastic\""));
+    assert!(s_json.contains("\"hyperelastic\"") && s_json.contains("\"max_stretch\""));
+    assert!(s_json.contains("\"min_jacobian\"") && s_json.contains("\"max_cauchy_vm_mpa\""));
+
+    let e_json = eval_dsl_json(dsl_hy);
+    assert!(e_json.contains("\"ok\":true") && e_json.contains("\"hyperelastic\""));
+
+    let html = export_html_viewer(dsl_hy).unwrap();
+    assert!(html.contains("Neo-Hookean Hyperelastic") && html.contains("Stretch / J_min"));
+    assert!(!html.contains("https://") && !html.contains("http://"));
+
+    let escaped = dsl_hy
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n");
+    let req = format!(
+        r#"{{"jsonrpc":"2.0","id":140,"method":"tools/call","params":{{"name":"voigt_eval","arguments":{{"dsl":"{escaped}"}}}}}}"#
+    );
+    let resp = handle_mcp_message(&req).unwrap().to_json_string();
+    assert!(!resp.contains("\"isError\":true"));
+    assert!(resp.contains("neo_hookean_hyperelastic") && resp.contains("max_stretch"));
+}

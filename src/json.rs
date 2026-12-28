@@ -14,6 +14,43 @@ pub enum JsonValue {
     Object(BTreeMap<String, JsonValue>),
 }
 
+/// Outlined JSON object field helpers — avoid duplicating `String::from` + `BTreeMap::insert`
+/// drop glue across hundreds of report/audit serialization call sites (cuts ~30-50 KB in `release-lite`).
+#[inline(never)]
+pub fn j_num(m: &mut BTreeMap<String, JsonValue>, k: &str, v: f64) {
+    m.insert(k.to_string(), JsonValue::Number(v));
+}
+
+#[inline(never)]
+pub fn j_r2(m: &mut BTreeMap<String, JsonValue>, k: &str, v: f64) {
+    m.insert(k.to_string(), JsonValue::Number((v * 1e2).round() / 1e2));
+}
+
+#[inline(never)]
+pub fn j_r4(m: &mut BTreeMap<String, JsonValue>, k: &str, v: f64) {
+    m.insert(k.to_string(), JsonValue::Number((v * 1e4).round() / 1e4));
+}
+
+#[inline(never)]
+pub fn j_r6(m: &mut BTreeMap<String, JsonValue>, k: &str, v: f64) {
+    m.insert(k.to_string(), JsonValue::Number((v * 1e6).round() / 1e6));
+}
+
+#[inline(never)]
+pub fn j_str(m: &mut BTreeMap<String, JsonValue>, k: &str, v: &str) {
+    m.insert(k.to_string(), JsonValue::String(v.to_string()));
+}
+
+#[inline(never)]
+pub fn j_bool(m: &mut BTreeMap<String, JsonValue>, k: &str, v: bool) {
+    m.insert(k.to_string(), JsonValue::Bool(v));
+}
+
+#[inline(never)]
+pub fn j_val(m: &mut BTreeMap<String, JsonValue>, k: &str, v: JsonValue) {
+    m.insert(k.to_string(), v);
+}
+
 impl JsonValue {
     pub fn obj() -> BTreeMap<String, JsonValue> {
         BTreeMap::new()

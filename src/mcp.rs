@@ -7,19 +7,9 @@ use crate::dsl::{SimulationOutcome, SolveSpec, execute_spec, parse_dsl};
 use crate::element::audit_mesh_quality;
 use crate::error::{Result, VoigtError};
 use crate::export::{
-    attach_adaptive_history_json, attach_fatigue_json, attach_fracture_json, attach_laminate_json,
-    attach_scl_json, attach_submodel_json, creep_result_to_json, electro_thermal_result_to_json,
-    harmonic_result_to_json, loadcase_envelope_result_to_json, modal_result_to_json,
-    nonlinear_static_result_to_json, plastic_result_to_json, prestressed_modal_result_to_json,
-    random_vib_result_to_json, response_spectrum_result_to_json, static_result_to_json,
-    thermal_result_to_json, topopt_result_to_json, transient_dynamic_result_to_json,
-    vtu_fields_from_creep, vtu_fields_from_dynamic, vtu_fields_from_electro_thermal,
-    vtu_fields_from_envelope, vtu_fields_from_harmonic, vtu_fields_from_modal,
-    vtu_fields_from_plastic, vtu_fields_from_random_vib, vtu_fields_from_spectrum,
-    vtu_fields_from_static, vtu_fields_from_thermal, write_html_for_executed, write_vtu,
+    executed_simulation_to_json, write_html_for_executed, write_vtu_for_executed,
 };
 use crate::geometry::{TriMesh, builtin_part};
-use crate::harmonic::evaluate_fatigue;
 use crate::json::{JsonValue, parse_json};
 use crate::material::builtin_materials;
 use crate::math::Vec3;
@@ -427,97 +417,7 @@ fn tool_solve(args: &JsonValue) -> Result<JsonValue> {
     let exec = execute_spec(spec, None)?;
 
     if let Some(vtu_path) = args.get("out_vtu").and_then(|v| v.as_str()) {
-        match &exec.outcome {
-            SimulationOutcome::Static(r) => {
-                write_vtu(Path::new(vtu_path), &exec.mesh, &vtu_fields_from_static(r))?;
-            }
-            SimulationOutcome::LoadcaseEnvelope(env) => {
-                write_vtu(
-                    Path::new(vtu_path),
-                    &exec.mesh,
-                    &vtu_fields_from_envelope(env),
-                )?;
-            }
-            SimulationOutcome::NonlinearStatic(nl) => {
-                write_vtu(
-                    Path::new(vtu_path),
-                    &exec.mesh,
-                    &vtu_fields_from_static(&nl.static_result),
-                )?;
-            }
-            SimulationOutcome::Plastic(pl) => {
-                write_vtu(Path::new(vtu_path), &exec.mesh, &vtu_fields_from_plastic(pl))?;
-            }
-            SimulationOutcome::Creep(cr) => {
-                write_vtu(Path::new(vtu_path), &exec.mesh, &vtu_fields_from_creep(cr))?;
-            }
-            SimulationOutcome::Thermal(th) => {
-                write_vtu(
-                    Path::new(vtu_path),
-                    &exec.mesh,
-                    &vtu_fields_from_thermal(th, None),
-                )?;
-            }
-            SimulationOutcome::ThermoElastic(th, st) => {
-                write_vtu(
-                    Path::new(vtu_path),
-                    &exec.mesh,
-                    &vtu_fields_from_thermal(th, Some(st)),
-                )?;
-            }
-            SimulationOutcome::ElectroThermal(et) => {
-                write_vtu(
-                    Path::new(vtu_path),
-                    &exec.mesh,
-                    &vtu_fields_from_electro_thermal(et),
-                )?;
-            }
-            SimulationOutcome::Modal(md) => {
-                write_vtu(Path::new(vtu_path), &exec.mesh, &vtu_fields_from_modal(md))?;
-            }
-            SimulationOutcome::PrestressedModal(pm) => {
-                write_vtu(
-                    Path::new(vtu_path),
-                    &exec.mesh,
-                    &vtu_fields_from_modal(&pm.prestressed_modal),
-                )?;
-            }
-            SimulationOutcome::Harmonic(hm) => {
-                write_vtu(
-                    Path::new(vtu_path),
-                    &exec.mesh,
-                    &vtu_fields_from_harmonic(hm),
-                )?;
-            }
-            SimulationOutcome::TransientDynamic(td) => {
-                write_vtu(
-                    Path::new(vtu_path),
-                    &exec.mesh,
-                    &vtu_fields_from_dynamic(td),
-                )?;
-            }
-            SimulationOutcome::RandomVibration(rv) => {
-                write_vtu(
-                    Path::new(vtu_path),
-                    &exec.mesh,
-                    &vtu_fields_from_random_vib(rv),
-                )?;
-            }
-            SimulationOutcome::ResponseSpectrum(rs) => {
-                write_vtu(
-                    Path::new(vtu_path),
-                    &exec.mesh,
-                    &vtu_fields_from_spectrum(rs),
-                )?;
-            }
-            SimulationOutcome::TopOpt(tp) => {
-                write_vtu(
-                    Path::new(vtu_path),
-                    &tp.optimized_mesh,
-                    &vtu_fields_from_static(&tp.optimized_static),
-                )?;
-            }
-        }
+        write_vtu_for_executed(Path::new(vtu_path), &exec)?;
     }
 
     if let Some(html_path) = args.get("out_html").and_then(|v| v.as_str()) {
@@ -532,77 +432,7 @@ fn tool_solve(args: &JsonValue) -> Result<JsonValue> {
         tri.write_binary_stl(Path::new(stl_path))?;
     }
 
-    let mut report = match &exec.outcome {
-        SimulationOutcome::Static(r) => {
-            static_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, r)
-        }
-        SimulationOutcome::LoadcaseEnvelope(env) => {
-            loadcase_envelope_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, env)
-        }
-        SimulationOutcome::NonlinearStatic(nl) => {
-            nonlinear_static_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, nl)
-        }
-        SimulationOutcome::Plastic(pl) => {
-            plastic_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, pl)
-        }
-        SimulationOutcome::Creep(cr) => {
-            creep_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, cr)
-        }
-        SimulationOutcome::Thermal(th) => {
-            thermal_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, th, None)
-        }
-        SimulationOutcome::ThermoElastic(th, st) => {
-            thermal_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, th, Some(st))
-        }
-        SimulationOutcome::ElectroThermal(et) => {
-            electro_thermal_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, et)
-        }
-        SimulationOutcome::Modal(md) => {
-            modal_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, md)
-        }
-        SimulationOutcome::PrestressedModal(pm) => {
-            prestressed_modal_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, pm)
-        }
-        SimulationOutcome::Harmonic(hm) => {
-            harmonic_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, hm)
-        }
-        SimulationOutcome::TransientDynamic(td) => {
-            transient_dynamic_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, td)
-        }
-        SimulationOutcome::RandomVibration(rv) => {
-            random_vib_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, rv)
-        }
-        SimulationOutcome::ResponseSpectrum(rs) => {
-            response_spectrum_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, rs)
-        }
-        SimulationOutcome::TopOpt(tp) => {
-            topopt_result_to_json(&exec.spec.name, &exec.material, tp)
-        }
-    };
-    attach_adaptive_history_json(&mut report, &exec.adaptive_history);
-    attach_scl_json(&mut report, &exec.scl_results);
-    attach_submodel_json(&mut report, exec.submodel_result.as_deref());
-    attach_laminate_json(&mut report, exec.laminate_audit.as_ref());
-    attach_fracture_json(&mut report, exec.fracture_audit.as_ref());
-    if let Some(f_spec) = exec.spec.fatigue {
-        let peak_vm = match &exec.outcome {
-            SimulationOutcome::Static(r) => Some(r.max_von_mises),
-            SimulationOutcome::NonlinearStatic(nl) => Some(nl.static_result.max_von_mises),
-            SimulationOutcome::Plastic(pl) => Some(pl.static_result.max_von_mises),
-            SimulationOutcome::Creep(cr) => Some(cr.static_result.max_von_mises),
-            SimulationOutcome::ThermoElastic(_, st) => Some(st.max_von_mises),
-            SimulationOutcome::ElectroThermal(et) => {
-                et.static_result.as_ref().map(|st| st.max_von_mises)
-            }
-            SimulationOutcome::TopOpt(tp) => Some(tp.optimized_static.max_von_mises),
-            _ => None,
-        };
-        if let Some(vm) = peak_vm {
-            let fres = evaluate_fatigue(&exec.material, vm, f_spec);
-            attach_fatigue_json(&mut report, Some(&fres));
-        }
-    }
-    Ok(report)
+    Ok(executed_simulation_to_json(&exec))
 }
 
 fn tool_render(args: &JsonValue) -> Result<JsonValue> {

@@ -14,6 +14,19 @@ use crate::structural::{
     compute_anchor_reactions, solve_linear_system,
 };
 
+/// Finite-strain hyperelastic / nonlinear constitutive model for Total Lagrangian FEA.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ConstitutiveModel {
+    /// Saint Venant-Kirchhoff (SVK): `S = C : E` (isotropic or 3D orthotropic, ideal for large rotations & moderate strains).
+    SaintVenantKirchhoff,
+    /// Compressible Neo-Hookean hyperelasticity:
+    /// `W(F) = (mu/2)*(I1 - 3 - 2*ln J) + (lambda/2)*(ln J)^2`.
+    NeoHookean {
+        mu_override: Option<f64>,
+        lambda_override: Option<f64>,
+    },
+}
+
 /// Configuration for 3D Total Lagrangian Geometrically Nonlinear Large-Deformation Static Solver.
 #[derive(Debug, Clone)]
 pub struct NonlinearStaticConfig {
@@ -23,6 +36,8 @@ pub struct NonlinearStaticConfig {
     pub max_nr_iters: usize,
     /// Relative force residual tolerance ||F_ext - F_int|| / ||F_ext|| (default: 1e-6).
     pub nr_tol: f64,
+    /// Constitutive law (SVK or compressible Neo-Hookean hyperelasticity).
+    pub constitutive: ConstitutiveModel,
     /// Sparse linear tangent solver backend.
     pub solver: LinearSolverChoice,
     pub pcg_tol: f64,
@@ -35,6 +50,7 @@ impl Default for NonlinearStaticConfig {
             num_steps: 10,
             max_nr_iters: 25,
             nr_tol: 1e-6,
+            constitutive: ConstitutiveModel::SaintVenantKirchhoff,
             solver: LinearSolverChoice::Auto,
             pcg_tol: 1e-8,
             pcg_max_iters: 12_000,
@@ -85,13 +101,19 @@ pub struct NonlinearStepRecord {
     pub relative_residual: f64,
 }
 
-/// Complete results of a 3D Total Lagrangian Geometrically Nonlinear Static FEA solve.
+/// Complete results of a 3D Total Lagrangian Geometrically Nonlinear / Hyperelastic Static FEA solve.
 #[derive(Debug, Clone)]
 pub struct NonlinearStaticResult {
     /// Final converged true Cauchy stress / finite displacement summary.
     pub static_result: StaticResult,
+    /// True if solved with compressible Neo-Hookean hyperelastic constitutive law.
+    pub is_hyperelastic: bool,
     /// Maximum norm of Green-Lagrange strain across all Gauss points.
     pub max_green_strain: f64,
+    /// Maximum principal stretch ratio lambda_max across all Gauss points.
+    pub max_principal_stretch: f64,
+    /// Maximum true logarithmic (Hencky) strain `max |ln(lambda_i)|` across all Gauss points.
+    pub max_log_strain: f64,
     /// Minimum deformation gradient Jacobian det(F) across all Gauss points (must remain > 0).
     pub min_det_f: f64,
     /// Per-step load-deflection convergence history.
@@ -226,19 +248,32 @@ fn precompute_tl_kinematics(mesh: &VolumeMesh) -> Result<(Vec<TlElemKinematics>,
 struct TlGaussEval {
     f: [[f64; 3]; 3],
     det_f: f64,
+    max_stretch: f64,
+    max_log_strain: f64,
     e_voigt: [f64; 6],
     s_voigt: [f64; 6],
+    c_tangent: [[f64; 6]; 6],
     cauchy_voigt: [f64; 6],
 }
 
+/// Per-material constitutive entry for Total Lagrangian assembly.
+#[derive(Debug, Clone)]
+enum TlMatEntry {
+    Svk(Box<[[f64; 6]; 6]>),
+    NeoHookean { lambda: f64, mu: f64 },
+}
+
 /// Evaluate Total Lagrangian constitutive response at a single Gauss point:
-/// F = I + grad_0(u), E = 0.5*(F^T F - I), S = C : E (SVK), sigma = (1/J) F S F^T.
+/// - SVK: `S = C : E`, constant material tangent `C`
+/// - Compressible Neo-Hookean: `W = (mu/2)*(I1 - 3 - 2*ln J) + (lambda/2)*(ln J)^2`,
+///   `S = mu*(I - C^-1) + lambda*(ln J)*C^-1`,
+///   `C_IJKL = lambda*C^-1_IJ*C^-1_KL + (mu - lambda*ln J)*(C^-1_IK*C^-1_JL + C^-1_IL*C^-1_JK)`.
 #[inline]
 fn eval_tl_gauss_point(
     grads0: &[[f64; 3]],
     elem_nodes: &[usize],
     u: &[f64],
-    d: &[[f64; 6]; 6],
+    mat_entry: &TlMatEntry,
 ) -> TlGaussEval {
     let mut f = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
     for (&ni, g) in elem_nodes.iter().zip(grads0.iter()) {
@@ -268,15 +303,62 @@ fn eval_tl_gauss_point(
     let c20 = f[0][2] * f[0][0] + f[1][2] * f[1][0] + f[2][2] * f[2][0];
     let e_voigt = [0.5 * (c00 - 1.0), 0.5 * (c11 - 1.0), 0.5 * (c22 - 1.0), c01, c12, c20];
 
-    // Saint Venant-Kirchhoff 2nd Piola-Kirchhoff stress S = D * E (supports isotropic & 3D orthotropic D!)
-    let mut s_voigt = [0.0; 6];
-    for (dst, d_row) in s_voigt.iter_mut().zip(d.iter()) {
-        let mut sum = 0.0;
-        for (&dij, &ej) in d_row.iter().zip(e_voigt.iter()) {
-            sum += dij * ej;
+    let [c_ev1, _, c_ev3] = StressTensor::from_voigt([c00, c11, c22, c01, c12, c20]).principal_stresses();
+    let lam_max = c_ev1.max(1e-12).sqrt();
+    let lam_min = c_ev3.max(1e-12).sqrt();
+    let max_log_strain = lam_max.ln().abs().max(lam_min.ln().abs());
+
+    let (s_voigt, c_tangent) = match mat_entry {
+        TlMatEntry::Svk(d_box) => {
+            let d = **d_box;
+            let mut s = [0.0; 6];
+            for (dst, d_row) in s.iter_mut().zip(d.iter()) {
+                let mut sum = 0.0;
+                for (&dij, &ej) in d_row.iter().zip(e_voigt.iter()) {
+                    sum += dij * ej;
+                }
+                *dst = sum;
+            }
+            (s, d)
         }
-        *dst = sum;
-    }
+        &TlMatEntry::NeoHookean { lambda, mu } => {
+            if det_f <= 1e-12 {
+                ([0.0; 6], [[0.0; 6]; 6])
+            } else {
+                let c_mat = Mat3([[c00, c01, c20], [c01, c11, c12], [c20, c12, c22]]);
+                let ci = c_mat
+                    .inverse()
+                    .map(|(inv, _)| inv.0)
+                    .unwrap_or([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
+                let ln_j = det_f.ln();
+                let coeff = lambda * ln_j - mu;
+                let s = [
+                    mu + coeff * ci[0][0],
+                    mu + coeff * ci[1][1],
+                    mu + coeff * ci[2][2],
+                    coeff * ci[0][1],
+                    coeff * ci[1][2],
+                    coeff * ci[2][0],
+                ];
+                // Exact consistent algorithmic material tangent C_IJKL in Voigt order [00,11,22,01,12,20]
+                const PAIRS: [(usize, usize); 6] = [(0, 0), (1, 1), (2, 2), (0, 1), (1, 2), (2, 0)];
+                let mu_eff = mu - lambda * ln_j;
+                let mut ct = [[0.0; 6]; 6];
+                for p in 0..6 {
+                    let (i, j) = PAIRS[p];
+                    let ci_ij = ci[i][j];
+                    for q in p..6 {
+                        let (k, l) = PAIRS[q];
+                        let val = lambda * ci_ij * ci[k][l]
+                            + mu_eff * (ci[i][k] * ci[j][l] + ci[i][l] * ci[j][k]);
+                        ct[p][q] = val;
+                        ct[q][p] = val;
+                    }
+                }
+                (s, ct)
+            }
+        }
+    };
 
     // Push forward to true Cauchy stress: sigma = (1/J) * F * S * F^T
     let s_mat = [
@@ -306,8 +388,11 @@ fn eval_tl_gauss_point(
     TlGaussEval {
         f,
         det_f,
+        max_stretch: lam_max,
+        max_log_strain,
         e_voigt,
         s_voigt,
+        c_tangent,
         cauchy_voigt,
     }
 }
@@ -408,6 +493,8 @@ struct TlAssembly {
     f_int: Vec<f64>,
     gp_cauchy: Vec<[f64; 6]>,
     max_green_strain: f64,
+    max_principal_stretch: f64,
+    max_log_strain: f64,
     min_det_f: f64,
 }
 
@@ -419,28 +506,32 @@ fn assemble_tl_system(
     row_ptr: &[usize],
     col_idx: &[usize],
     u: &[f64],
-    d_table: &[[[f64; 6]; 6]],
+    mat_table: &[TlMatEntry],
     total_gp: usize,
 ) -> TlAssembly {
     let n_dof = 3 * mesh.num_nodes();
     let n_elem = mesh.num_elements();
-    let multi = mesh.is_multi_material() && d_table.len() > 1;
+    let multi = mesh.is_multi_material() && mat_table.len() > 1;
 
     type ChunkOut = (
         Vec<(usize, Vec<f64>, Vec<f64>, Vec<(usize, [f64; 6])>)>,
+        f64,
+        f64,
         f64,
         f64,
     );
     let chunks: Vec<ChunkOut> = parallel_range_map(n_elem, 32, |lo, hi| {
         let mut out = Vec::with_capacity(hi - lo);
         let mut local_max_e = 0.0_f64;
+        let mut local_max_stretch = 1.0_f64;
+        let mut local_max_log = 0.0_f64;
         let mut local_min_j = f64::INFINITY;
         for (ei, ek) in kin.iter().enumerate().take(hi).skip(lo) {
             let en = mesh.elements[ei].nodes();
-            let d_mat = if multi {
-                &d_table[mesh.material_index_for_element(ei)]
+            let mat_entry = if multi {
+                &mat_table[mesh.material_index_for_element(ei)]
             } else {
-                &d_table[0]
+                &mat_table[0]
             };
             let m = ek.n_nodes;
             let dim = 3 * m;
@@ -449,8 +540,10 @@ fn assemble_tl_system(
             let mut gp_out = Vec::with_capacity(ek.n_gp);
 
             for g in 0..ek.n_gp {
-                let ev = eval_tl_gauss_point(&ek.grads0[g], en, u, d_mat);
+                let ev = eval_tl_gauss_point(&ek.grads0[g], en, u, mat_entry);
                 local_min_j = local_min_j.min(ev.det_f);
+                local_max_stretch = local_max_stretch.max(ev.max_stretch);
+                local_max_log = local_max_log.max(ev.max_log_strain);
                 let e_v = ev.e_voigt;
                 let e_norm = (e_v[0] * e_v[0]
                     + e_v[1] * e_v[1]
@@ -464,7 +557,7 @@ fn assemble_tl_system(
                     m,
                     &ek.grads0[g],
                     &ev.f,
-                    d_mat,
+                    &ev.c_tangent,
                     &ev.s_voigt,
                     ek.weights0[g],
                 );
@@ -472,17 +565,21 @@ fn assemble_tl_system(
             }
             out.push((ei, ke, fe, gp_out));
         }
-        (out, local_max_e, local_min_j)
+        (out, local_max_e, local_max_stretch, local_max_log, local_min_j)
     });
 
     let mut values = vec![0.0; col_idx.len()];
     let mut f_int = vec![0.0; n_dof];
     let mut gp_cauchy = vec![[0.0; 6]; total_gp];
     let mut max_green_strain = 0.0_f64;
+    let mut max_principal_stretch = 1.0_f64;
+    let mut max_log_strain = 0.0_f64;
     let mut min_det_f = f64::INFINITY;
 
-    for (ch, me, mj) in chunks {
+    for (ch, me, ms, ml, mj) in chunks {
         max_green_strain = max_green_strain.max(me);
+        max_principal_stretch = max_principal_stretch.max(ms);
+        max_log_strain = max_log_strain.max(ml);
         min_det_f = min_det_f.min(mj);
         for (ei, ke, fe, gp_out) in ch {
             let en = mesh.elements[ei].nodes();
@@ -532,6 +629,8 @@ fn assemble_tl_system(
         f_int,
         gp_cauchy,
         max_green_strain,
+        max_principal_stretch,
+        max_log_strain,
         min_det_f,
     }
 }
@@ -558,13 +657,28 @@ pub fn solve_nonlinear_static(
     let (kin, total_gp, total_volume) = precompute_tl_kinematics(mesh)?;
     let (node_nbrs, row_ptr, col_idx) = build_nodal_csr_pattern(mesh);
     let (f_ext, _nodal_dt) = assemble_structural_rhs(mesh, &problem.material, &problem.loads, None)?;
-    let d_table: Vec<[[f64; 6]; 6]> = if mesh.is_multi_material() {
-        mesh.materials
-            .iter()
-            .map(Material::elasticity_matrix_voigt)
-            .collect()
+    let is_hyperelastic = matches!(problem.config.constitutive, ConstitutiveModel::NeoHookean { .. });
+    let make_entry = |m: &Material| -> TlMatEntry {
+        match problem.config.constitutive {
+            ConstitutiveModel::SaintVenantKirchhoff => {
+                TlMatEntry::Svk(Box::new(m.elasticity_matrix_voigt()))
+            }
+            ConstitutiveModel::NeoHookean {
+                mu_override,
+                lambda_override,
+            } => {
+                let (lam_def, mu_def) = m.lame_constants();
+                TlMatEntry::NeoHookean {
+                    lambda: lambda_override.unwrap_or(lam_def),
+                    mu: mu_override.unwrap_or(mu_def),
+                }
+            }
+        }
+    };
+    let d_table: Vec<TlMatEntry> = if mesh.is_multi_material() {
+        mesh.materials.iter().map(make_entry).collect()
     } else {
-        vec![problem.material.elasticity_matrix_voigt()]
+        vec![make_entry(&problem.material)]
     };
 
     let mut fixed_map = vec![None::<f64>; n_dof];
@@ -615,6 +729,8 @@ pub fn solve_nonlinear_static(
     let mut final_gp_cauchy = vec![[0.0; 6]; total_gp];
     let mut final_f_int = vec![0.0; n_dof];
     let mut final_max_e = 0.0_f64;
+    let mut final_max_stretch = 1.0_f64;
+    let mut final_max_log = 0.0_f64;
     let mut final_min_j = 1.0_f64;
 
     let mut target_idx = 0usize;
@@ -760,6 +876,8 @@ pub fn solve_nonlinear_static(
         final_gp_cauchy = asm.gp_cauchy;
         final_f_int = asm.f_int;
         final_max_e = asm.max_green_strain;
+        final_max_stretch = asm.max_principal_stretch;
+        final_max_log = asm.max_log_strain;
         final_min_j = asm.min_det_f;
         current_lambda = lam;
         step_counter += 1;
@@ -1063,7 +1181,10 @@ pub fn solve_nonlinear_static(
 
     Ok(NonlinearStaticResult {
         static_result,
+        is_hyperelastic,
         max_green_strain: final_max_e,
+        max_principal_stretch: final_max_stretch,
+        max_log_strain: final_max_log,
         min_det_f: final_min_j,
         load_steps,
         total_nr_iterations,
@@ -1079,7 +1200,7 @@ mod tests {
     #[test]
     fn test_tl_tangent_exact_finite_diff_and_rotation_invariance() {
         let mat = lookup_material("CFRP").unwrap().with_fiber_angle_deg(30.0);
-        let d = [mat.elasticity_matrix_voigt()];
+        let d = [TlMatEntry::Svk(Box::new(mat.elasticity_matrix_voigt()))];
         let mesh = VolumeMesh::structured_hex8_box(Vec3::ZERO, Vec3::new(0.2, 0.1, 0.15), 1, 1, 1);
         let (kin, total_gp, _) = precompute_tl_kinematics(&mesh).unwrap();
         let (nbrs, row_ptr, col_idx) = build_nodal_csr_pattern(&mesh);
@@ -1127,6 +1248,30 @@ mod tests {
                 assert!(
                     err < 1e-6,
                     "TL tangent K_T[{row},{col}] mismatch: an={an:.6e}, fd={fd:.6e}"
+                );
+            }
+        }
+
+        // 3. Compressible Neo-Hookean exact material + geometric tangent K_T vs central finite differences!
+        let sil = lookup_material("Silicone_60A").unwrap();
+        let (lam, mu) = sil.lame_constants();
+        let nh = [TlMatEntry::NeoHookean { lambda: lam, mu }];
+        let asm_nh = assemble_tl_system(&mesh, &kin, &nbrs, &row_ptr, &col_idx, &u_def, &nh, total_gp);
+        let k_scale_nh = asm_nh.kt.diagonal().into_iter().fold(0.0_f64, f64::max).max(1.0);
+        for col in 0..u_def.len() {
+            let mut up = u_def.clone();
+            let mut um = u_def.clone();
+            up[col] += h_fd;
+            um[col] -= h_fd;
+            let ap = assemble_tl_system(&mesh, &kin, &nbrs, &row_ptr, &col_idx, &up, &nh, total_gp);
+            let am = assemble_tl_system(&mesh, &kin, &nbrs, &row_ptr, &col_idx, &um, &nh, total_gp);
+            for row in 0..u_def.len() {
+                let fd = (ap.f_int[row] - am.f_int[row]) / (2.0 * h_fd);
+                let an = asm_nh.kt.get(row, col);
+                let err = (an - fd).abs() / k_scale_nh;
+                assert!(
+                    err < 1e-6,
+                    "Neo-Hookean tangent K_T[{row},{col}] mismatch: an={an:.6e}, fd={fd:.6e}"
                 );
             }
         }

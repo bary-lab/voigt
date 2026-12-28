@@ -4,15 +4,16 @@ use crate::dsl::{AdaptiveStep, DslStatement, ExecutedSimulation, SimulationOutco
 use crate::dynamics::TransientDynamicResult;
 use crate::export::{
     creep_summary_json, electro_thermal_summary_json, fracture_result_to_json,
-    laminate_audit_to_json, response_spectrum_summary_json,
+    hyperelastic_summary_json, laminate_audit_to_json, response_spectrum_summary_json,
 };
 use crate::geometry::NamedHole;
 use crate::harmonic::{FatigueResult, FractureResult, HarmonicResult, evaluate_fatigue};
-use crate::json::JsonValue;
+use crate::json::{JsonValue, j_bool, j_num, j_r2, j_r4, j_str, j_val};
 use crate::material::{LaminateAudit, Material, builtin_materials};
 use crate::math::Vec3;
 use crate::mesh::VolumeMesh;
 use crate::modal::{ModalResult, PrestressedModalResult};
+use crate::nonlinear::NonlinearStaticResult;
 use crate::plastic::{CreepResult, PlasticResult};
 use crate::random_vib::{RandomVibResult, ResponseSpectrumResult};
 use crate::structural::{
@@ -113,6 +114,7 @@ pub struct EngineeringAudit {
     pub fracture_audit: Option<FractureResult>,
     pub creep_audit: Option<Box<CreepResult>>,
     pub electro_thermal: Option<Box<ElectroThermalResult>>,
+    pub hyperelastic: Option<Box<NonlinearStaticResult>>,
     pub modal_mass_ratios_xyz: Option<[f64; 3]>,
     pub response_spectrum: Option<Box<ResponseSpectrumResult>>,
     pub hotspots: Vec<HotspotInfo>,
@@ -123,78 +125,63 @@ pub struct EngineeringAudit {
 impl EngineeringAudit {
     pub fn to_json(&self) -> JsonValue {
         let mut m = BTreeMap::new();
-        m.insert("schema".into(), JsonValue::String("voigt.audit.v1".into()));
-        m.insert("model".into(), JsonValue::String(self.model_name.clone()));
-        m.insert("analysis".into(), JsonValue::String(self.analysis.clone()));
-        m.insert(
-            "verdict".into(),
-            JsonValue::String(self.verdict.as_str().into()),
-        );
-        m.insert("score".into(), JsonValue::Number(self.score_0_100 as f64));
-        m.insert(
-            "target_safety_factor".into(),
-            JsonValue::Number(self.target_safety_factor),
-        );
+        j_str(&mut m, "schema", "voigt.audit.v1");
+        j_str(&mut m, "model", &self.model_name);
+        j_str(&mut m, "analysis", &self.analysis);
+        j_val(&mut m, "verdict", JsonValue::String(self.verdict.as_str().into()));
+        j_num(&mut m, "score", self.score_0_100 as f64);
+        j_num(&mut m, "target_safety_factor", self.target_safety_factor);
         if let Some(v) = self.min_safety_factor {
-            m.insert("min_safety_factor".into(), JsonValue::Number(r4(v)));
+            j_r4(&mut m, "min_safety_factor", v);
         }
         if let Some(v) = self.yield_ratio {
-            m.insert("yield_ratio".into(), JsonValue::Number(r4(v)));
+            j_r4(&mut m, "yield_ratio", v);
         }
         if let Some(v) = self.max_von_mises_mpa {
-            m.insert("max_von_mises_mpa".into(), JsonValue::Number(r4(v)));
+            j_r4(&mut m, "max_von_mises_mpa", v);
         }
         if let Some(v) = self.max_displacement_mm {
-            m.insert("max_displacement_mm".into(), JsonValue::Number(r4(v)));
+            j_r4(&mut m, "max_displacement_mm", v);
         }
         if let Some(v) = self.stress_concentration_est {
-            m.insert("stress_concentration_kt_est".into(), JsonValue::Number(r4(v)));
+            j_r4(&mut m, "stress_concentration_kt_est", v);
         }
         if let Some(v) = self.zz_error_pct {
-            m.insert("zz_error_pct".into(), JsonValue::Number(r4(v)));
+            j_r4(&mut m, "zz_error_pct", v);
         }
         if let Some(v) = self.max_tsai_wu_index {
-            m.insert("max_tsai_wu_index".into(), JsonValue::Number(r4(v)));
+            j_r4(&mut m, "max_tsai_wu_index", v);
         }
         if let Some(v) = self.max_eq_plastic_strain {
-            m.insert("max_eq_plastic_strain".into(), JsonValue::Number(r4(v)));
+            j_r4(&mut m, "max_eq_plastic_strain", v);
         }
         if let Some(v) = self.plastic_zone_pct {
-            m.insert("plastic_zone_pct".into(), JsonValue::Number(r2(v)));
+            j_r2(&mut m, "plastic_zone_pct", v);
         }
         if let Some(v) = self.max_green_strain {
-            m.insert("max_green_strain".into(), JsonValue::Number(r4(v)));
+            j_r4(&mut m, "max_green_strain", v);
         }
         if let Some(v) = self.harmonic_peak_freq_hz {
-            m.insert("harmonic_peak_freq_hz".into(), JsonValue::Number(r2(v)));
+            j_r2(&mut m, "harmonic_peak_freq_hz", v);
         }
         if let Some(v) = self.harmonic_peak_q {
-            m.insert("harmonic_peak_amplification_q".into(), JsonValue::Number(r2(v)));
+            j_r2(&mut m, "harmonic_peak_amplification_q", v);
         }
         if let Some(v) = self.dynamic_amplification_factor {
-            m.insert("daf".into(), JsonValue::Number(r4(v)));
+            j_r4(&mut m, "daf", v);
         }
         if let Some(ref f) = self.fatigue {
             let mut fm = BTreeMap::new();
-            fm.insert("target_cycles".into(), JsonValue::Number(f.target_cycles));
-            fm.insert("stress_ratio_r".into(), JsonValue::Number(r4(f.stress_ratio_r)));
-            fm.insert(
-                "endurance_limit_mpa".into(),
-                JsonValue::Number(r2(f.endurance_limit_mpa)),
-            );
-            fm.insert(
-                "alternating_stress_mpa".into(),
-                JsonValue::Number(r2(f.alternating_stress_mpa)),
-            );
-            fm.insert(
-                "mean_stress_mpa".into(),
-                JsonValue::Number(r2(f.mean_stress_mpa)),
-            );
-            fm.insert("goodman_fos".into(), JsonValue::Number(r4(f.goodman_fos)));
-            fm.insert("soderberg_fos".into(), JsonValue::Number(r4(f.soderberg_fos)));
-            fm.insert("predicted_cycles".into(), JsonValue::Number(f.predicted_cycles.round()));
-            fm.insert("infinite_life".into(), JsonValue::Bool(f.infinite_life));
-            m.insert("fatigue".into(), JsonValue::Object(fm));
+            j_num(&mut fm, "target_cycles", f.target_cycles);
+            j_r4(&mut fm, "stress_ratio_r", f.stress_ratio_r);
+            j_r2(&mut fm, "endurance_limit_mpa", f.endurance_limit_mpa);
+            j_r2(&mut fm, "alternating_stress_mpa", f.alternating_stress_mpa);
+            j_r2(&mut fm, "mean_stress_mpa", f.mean_stress_mpa);
+            j_r4(&mut fm, "goodman_fos", f.goodman_fos);
+            j_r4(&mut fm, "soderberg_fos", f.soderberg_fos);
+            j_num(&mut fm, "predicted_cycles", f.predicted_cycles.round());
+            j_bool(&mut fm, "infinite_life", f.infinite_life);
+            j_val(&mut m, "fatigue", JsonValue::Object(fm));
         }
         if !self.adaptive_history.is_empty() {
             let arr: Vec<JsonValue> = self
@@ -202,28 +189,25 @@ impl EngineeringAudit {
                 .iter()
                 .map(|s| {
                     let mut sm = BTreeMap::new();
-                    sm.insert("iteration".into(), JsonValue::Number(s.iteration as f64));
-                    sm.insert("cell_size_mm".into(), JsonValue::Number(r2(s.cell_size_mm)));
-                    sm.insert("elements".into(), JsonValue::Number(s.elements as f64));
-                    sm.insert("dofs".into(), JsonValue::Number(s.dofs as f64));
-                    sm.insert(
-                        "max_von_mises_mpa".into(),
-                        JsonValue::Number(r2(s.max_von_mises_mpa)),
-                    );
-                    sm.insert("zz_error_pct".into(), JsonValue::Number(r2(s.zz_error_pct)));
+                    j_num(&mut sm, "iteration", s.iteration as f64);
+                    j_r2(&mut sm, "cell_size_mm", s.cell_size_mm);
+                    j_num(&mut sm, "elements", s.elements as f64);
+                    j_num(&mut sm, "dofs", s.dofs as f64);
+                    j_r2(&mut sm, "max_von_mises_mpa", s.max_von_mises_mpa);
+                    j_r2(&mut sm, "zz_error_pct", s.zz_error_pct);
                     JsonValue::Object(sm)
                 })
                 .collect();
-            m.insert("adaptive_history".into(), JsonValue::Array(arr));
+            j_val(&mut m, "adaptive_history", JsonValue::Array(arr));
         }
         if let Some(v) = self.max_temp_c {
-            m.insert("max_temp_c".into(), JsonValue::Number(r4(v)));
+            j_r4(&mut m, "max_temp_c", v);
         }
         if let Some(v) = self.thermal_margin_c {
-            m.insert("thermal_margin_c".into(), JsonValue::Number(r4(v)));
+            j_r4(&mut m, "thermal_margin_c", v);
         }
         if let Some(v) = self.first_natural_freq_hz {
-            m.insert("first_natural_freq_hz".into(), JsonValue::Number(r4(v)));
+            j_r4(&mut m, "first_natural_freq_hz", v);
         }
         if !self.reactions.is_empty() {
             let rx_arr: Vec<JsonValue> = self
@@ -231,32 +215,23 @@ impl EngineeringAudit {
                 .iter()
                 .map(|r| {
                     let mut rm = BTreeMap::new();
-                    rm.insert("anchor".into(), JsonValue::String(r.anchor.clone()));
-                    rm.insert("nodes".into(), JsonValue::Number(r.node_count as f64));
+                    j_str(&mut rm, "anchor", &r.anchor);
+                    j_num(&mut rm, "nodes", r.node_count as f64);
                     let w = r.wrench_6dof();
-                    rm.insert(
-                        "wrench_6dof".into(),
-                        JsonValue::Array(w.iter().map(|&v| JsonValue::Number(r4(v))).collect()),
-                    );
+                    j_val(&mut rm, "wrench_6dof", JsonValue::Array(w.iter().map(|&v| JsonValue::Number(r4(v))).collect()));
                     JsonValue::Object(rm)
                 })
                 .collect();
-            m.insert("reactions".into(), JsonValue::Array(rx_arr));
+            j_val(&mut m, "reactions", JsonValue::Array(rx_arr));
         }
         if let Some(v) = self.equilibrium_force_residual_n {
-            m.insert(
-                "equilibrium_force_residual_n".into(),
-                JsonValue::Number(r4(v)),
-            );
+            j_r4(&mut m, "equilibrium_force_residual_n", v);
         }
         if let Some(v) = self.equilibrium_moment_residual_nm {
-            m.insert(
-                "equilibrium_moment_residual_nm".into(),
-                JsonValue::Number(r4(v)),
-            );
+            j_r4(&mut m, "equilibrium_moment_residual_nm", v);
         }
         if let Some(ref gov) = self.governing_loadcase {
-            m.insert("governing_loadcase".into(), JsonValue::String(gov.clone()));
+            j_str(&mut m, "governing_loadcase", gov);
         }
         if !self.stress_linearization.is_empty() {
             let scls: Vec<JsonValue> = self
@@ -264,19 +239,16 @@ impl EngineeringAudit {
                 .iter()
                 .map(|s| {
                     let mut sm = BTreeMap::new();
-                    sm.insert("name".into(), JsonValue::String(s.name.clone()));
-                    sm.insert("membrane_pm_mpa".into(), JsonValue::Number(r4(s.membrane_vm_mpa)));
-                    sm.insert("bending_pb_mpa".into(), JsonValue::Number(r4(s.bending_vm_mpa)));
-                    sm.insert(
-                        "pm_plus_pb_max_mpa".into(),
-                        JsonValue::Number(r4(s.membrane_plus_bending_max_mpa)),
-                    );
-                    sm.insert("peak_f_mpa".into(), JsonValue::Number(r4(s.peak_vm_mpa)));
-                    sm.insert("asme_passes".into(), JsonValue::Bool(s.asme_passes));
+                    j_str(&mut sm, "name", &s.name);
+                    j_r4(&mut sm, "membrane_pm_mpa", s.membrane_vm_mpa);
+                    j_r4(&mut sm, "bending_pb_mpa", s.bending_vm_mpa);
+                    j_r4(&mut sm, "pm_plus_pb_max_mpa", s.membrane_plus_bending_max_mpa);
+                    j_r4(&mut sm, "peak_f_mpa", s.peak_vm_mpa);
+                    j_bool(&mut sm, "asme_passes", s.asme_passes);
                     JsonValue::Object(sm)
                 })
                 .collect();
-            m.insert("stress_linearization".into(), JsonValue::Array(scls));
+            j_val(&mut m, "stress_linearization", JsonValue::Array(scls));
         }
         if !self.bolt_joints.is_empty() {
             let bjs: Vec<JsonValue> = self
@@ -284,57 +256,42 @@ impl EngineeringAudit {
                 .iter()
                 .map(|b| {
                     let mut bm = BTreeMap::new();
-                    bm.insert("hole".into(), JsonValue::String(b.hole_name.clone()));
-                    bm.insert("diameter_mm".into(), JsonValue::Number(r2(b.diameter_mm)));
-                    bm.insert("thickness_mm".into(), JsonValue::Number(r2(b.thickness_mm)));
-                    bm.insert(
-                        "edge_distance_mm".into(),
-                        JsonValue::Number(r2(b.min_edge_distance_mm)),
-                    );
-                    bm.insert(
-                        "edge_ratio_e_over_d".into(),
-                        JsonValue::Number(r2(b.edge_ratio_e_over_d)),
-                    );
-                    bm.insert("radial_load_n".into(), JsonValue::Number(r2(b.radial_load_n)));
-                    bm.insert(
-                        "bearing_stress_mpa".into(),
-                        JsonValue::Number(r4(b.bearing_stress_mpa)),
-                    );
-                    bm.insert("bearing_fos".into(), JsonValue::Number(r4(b.bearing_fos)));
-                    bm.insert(
-                        "tearout_shear_stress_mpa".into(),
-                        JsonValue::Number(r4(b.tearout_shear_stress_mpa)),
-                    );
-                    bm.insert("tearout_fos".into(), JsonValue::Number(r4(b.tearout_fos)));
-                    bm.insert("passes".into(), JsonValue::Bool(b.passes));
+                    j_str(&mut bm, "hole", &b.hole_name);
+                    j_r2(&mut bm, "diameter_mm", b.diameter_mm);
+                    j_r2(&mut bm, "thickness_mm", b.thickness_mm);
+                    j_r2(&mut bm, "edge_distance_mm", b.min_edge_distance_mm);
+                    j_r2(&mut bm, "edge_ratio_e_over_d", b.edge_ratio_e_over_d);
+                    j_r2(&mut bm, "radial_load_n", b.radial_load_n);
+                    j_r4(&mut bm, "bearing_stress_mpa", b.bearing_stress_mpa);
+                    j_r4(&mut bm, "bearing_fos", b.bearing_fos);
+                    j_r4(&mut bm, "tearout_shear_stress_mpa", b.tearout_shear_stress_mpa);
+                    j_r4(&mut bm, "tearout_fos", b.tearout_fos);
+                    j_bool(&mut bm, "passes", b.passes);
                     JsonValue::Object(bm)
                 })
                 .collect();
-            m.insert("bolt_joints".into(), JsonValue::Array(bjs));
+            j_val(&mut m, "bolt_joints", JsonValue::Array(bjs));
         }
         if let Some(ref la) = self.laminate_audit {
-            m.insert("laminate_audit".into(), laminate_audit_to_json(la));
+            j_val(&mut m, "laminate_audit", laminate_audit_to_json(la));
         }
         if let Some(ref fr) = self.fracture_audit {
-            m.insert("fracture_audit".into(), fracture_result_to_json(fr));
+            j_val(&mut m, "fracture_audit", fracture_result_to_json(fr));
         }
         if let Some(ref cr) = self.creep_audit {
-            m.insert("creep_audit".into(), creep_summary_json(cr));
+            j_val(&mut m, "creep_audit", creep_summary_json(cr));
         }
         if let Some(ref et) = self.electro_thermal {
-            m.insert("electro_thermal".into(), electro_thermal_summary_json(et));
+            j_val(&mut m, "electro_thermal", electro_thermal_summary_json(et));
+        }
+        if let Some(ref hy) = self.hyperelastic {
+            j_val(&mut m, "hyperelastic", hyperelastic_summary_json(hy));
         }
         if let Some(mr) = self.modal_mass_ratios_xyz {
-            m.insert(
-                "cumulative_modal_mass_ratios_xyz".into(),
-                JsonValue::Array(mr.iter().map(|&v| JsonValue::Number(r4(v))).collect()),
-            );
+            j_val(&mut m, "cumulative_modal_mass_ratios_xyz", JsonValue::Array(mr.iter().map(|&v| JsonValue::Number(r4(v))).collect()));
         }
         if let Some(ref rs) = self.response_spectrum {
-            m.insert(
-                "response_spectrum".into(),
-                response_spectrum_summary_json(rs),
-            );
+            j_val(&mut m, "response_spectrum", response_spectrum_summary_json(rs));
         }
 
         let hs: Vec<JsonValue> = self
@@ -342,57 +299,48 @@ impl EngineeringAudit {
             .iter()
             .map(|h| {
                 let mut hm = BTreeMap::new();
-                hm.insert("rank".into(), JsonValue::Number(h.rank as f64));
-                hm.insert("value".into(), JsonValue::Number(r4(h.value)));
-                hm.insert("unit".into(), JsonValue::String(h.unit.clone()));
-                hm.insert(
-                    "position_mm".into(),
-                    JsonValue::Array(
+                j_num(&mut hm, "rank", h.rank as f64);
+                j_r4(&mut hm, "value", h.value);
+                j_str(&mut hm, "unit", &h.unit);
+                j_val(&mut hm, "position_mm", JsonValue::Array(
                         h.position_mm
                             .iter()
                             .map(|&c| JsonValue::Number(r2(c)))
                             .collect(),
-                    ),
-                );
+                    ));
                 JsonValue::Object(hm)
             })
             .collect();
-        m.insert("hotspots".into(), JsonValue::Array(hs));
+        j_val(&mut m, "hotspots", JsonValue::Array(hs));
 
         let recs: Vec<JsonValue> = self
             .recommendations
             .iter()
             .map(|r| {
                 let mut rm = BTreeMap::new();
-                rm.insert("category".into(), JsonValue::String(r.category.clone()));
-                rm.insert("priority".into(), JsonValue::String(r.priority.clone()));
-                rm.insert("summary".into(), JsonValue::String(r.summary.clone()));
-                rm.insert(
-                    "quantitative_detail".into(),
-                    JsonValue::String(r.quantitative_detail.clone()),
-                );
+                j_str(&mut rm, "category", &r.category);
+                j_str(&mut rm, "priority", &r.priority);
+                j_str(&mut rm, "summary", &r.summary);
+                j_str(&mut rm, "quantitative_detail", &r.quantitative_detail);
                 JsonValue::Object(rm)
             })
             .collect();
-        m.insert("recommendations".into(), JsonValue::Array(recs));
+        j_val(&mut m, "recommendations", JsonValue::Array(recs));
 
         let alts: Vec<JsonValue> = self
             .material_alternatives
             .iter()
             .map(|a| {
                 let mut am = BTreeMap::new();
-                am.insert("material".into(), JsonValue::String(a.material_id.clone()));
-                am.insert("name".into(), JsonValue::String(a.name.clone()));
-                am.insert("predicted_fos".into(), JsonValue::Number(r2(a.predicted_fos)));
-                am.insert(
-                    "mass_delta_pct".into(),
-                    JsonValue::Number(r2(a.mass_delta_pct)),
-                );
-                am.insert("cost_ratio".into(), JsonValue::Number(r2(a.cost_ratio)));
+                j_str(&mut am, "material", &a.material_id);
+                j_str(&mut am, "name", &a.name);
+                j_r2(&mut am, "predicted_fos", a.predicted_fos);
+                j_r2(&mut am, "mass_delta_pct", a.mass_delta_pct);
+                j_r2(&mut am, "cost_ratio", a.cost_ratio);
                 JsonValue::Object(am)
             })
             .collect();
-        m.insert("material_alternatives".into(), JsonValue::Array(alts));
+        j_val(&mut m, "material_alternatives", JsonValue::Array(alts));
 
         JsonValue::Object(m)
     }
@@ -427,8 +375,16 @@ pub fn audit_executed_simulation(exec: &ExecutedSimulation) -> EngineeringAudit 
                 &nl.static_result,
                 target,
             );
-            a.analysis = "total_lagrangian_nonlinear_static".into();
+            a.analysis = if nl.is_hyperelastic {
+                "neo_hookean_hyperelastic"
+            } else {
+                "total_lagrangian_nonlinear_static"
+            }
+            .into();
             a.max_green_strain = Some(nl.max_green_strain);
+            if nl.is_hyperelastic {
+                a.hyperelastic = Some(Box::new(nl.as_ref().clone()));
+            }
             a
         }
         SimulationOutcome::Plastic(pl) => {
@@ -1023,6 +979,7 @@ pub fn audit_static(
         fracture_audit: None,
         creep_audit: None,
         electro_thermal: None,
+        hyperelastic: None,
         modal_mass_ratios_xyz: None,
         response_spectrum: None,
         hotspots,
@@ -1363,6 +1320,7 @@ pub fn audit_thermal(
         fracture_audit: None,
         creep_audit: None,
         electro_thermal: None,
+        hyperelastic: None,
         modal_mass_ratios_xyz: None,
         response_spectrum: None,
         hotspots,
@@ -1500,6 +1458,7 @@ pub fn audit_modal(
         fracture_audit: None,
         creep_audit: None,
         electro_thermal: None,
+        hyperelastic: None,
         modal_mass_ratios_xyz: Some(modal.cumulative_mass_ratios),
         response_spectrum: None,
         hotspots: Vec::new(),
@@ -1575,6 +1534,7 @@ pub fn audit_harmonic(model_name: &str, hm: &HarmonicResult) -> EngineeringAudit
         fracture_audit: None,
         creep_audit: None,
         electro_thermal: None,
+        hyperelastic: None,
         modal_mass_ratios_xyz: None,
         response_spectrum: None,
         hotspots: Vec::new(),
@@ -1658,6 +1618,7 @@ pub fn audit_transient_dynamic(
         fracture_audit: None,
         creep_audit: None,
         electro_thermal: None,
+        hyperelastic: None,
         modal_mass_ratios_xyz: None,
         response_spectrum: None,
         hotspots: vec![HotspotInfo {
@@ -1758,6 +1719,7 @@ pub fn audit_random_vibration(
         fracture_audit: None,
         creep_audit: None,
         electro_thermal: None,
+        hyperelastic: None,
         modal_mass_ratios_xyz: None,
         response_spectrum: None,
         hotspots: vec![HotspotInfo {
@@ -1928,6 +1890,7 @@ pub fn audit_response_spectrum(
         fracture_audit: None,
         creep_audit: None,
         electro_thermal: None,
+        hyperelastic: None,
         modal_mass_ratios_xyz: Some(rs.modal_result.cumulative_mass_ratios),
         response_spectrum: Some(Box::new(rs.clone())),
         hotspots: vec![HotspotInfo {
@@ -2440,84 +2403,75 @@ pub fn diff_simulations(old_exec: &ExecutedSimulation, new_exec: &ExecutedSimula
 impl DesignDiff {
     pub fn to_json(&self) -> JsonValue {
         let mut m = BTreeMap::new();
-        m.insert("schema".into(), JsonValue::String("voigt.diff.v1".into()));
-        m.insert("status".into(), JsonValue::String(self.status.as_str().into()));
-        m.insert("model_old".into(), JsonValue::String(self.model_old.clone()));
-        m.insert("model_new".into(), JsonValue::String(self.model_new.clone()));
-        m.insert("analysis_old".into(), JsonValue::String(self.analysis_old.clone()));
-        m.insert("analysis_new".into(), JsonValue::String(self.analysis_new.clone()));
-        m.insert(
-            "verdict_old".into(),
-            JsonValue::String(self.verdict_old.as_str().into()),
-        );
-        m.insert(
-            "verdict_new".into(),
-            JsonValue::String(self.verdict_new.as_str().into()),
-        );
-        m.insert("material_old".into(), JsonValue::String(self.material_old.clone()));
-        m.insert("material_new".into(), JsonValue::String(self.material_new.clone()));
-        m.insert("material_changed".into(), JsonValue::Bool(self.material_changed));
-        m.insert("elements_old".into(), JsonValue::Number(self.elements_old as f64));
-        m.insert("elements_new".into(), JsonValue::Number(self.elements_new as f64));
-        m.insert("nodes_old".into(), JsonValue::Number(self.nodes_old as f64));
-        m.insert("nodes_new".into(), JsonValue::Number(self.nodes_new as f64));
-        m.insert("mesh_changed".into(), JsonValue::Bool(self.mesh_changed));
-        m.insert("mass_old_kg".into(), JsonValue::Number(r4(self.mass_old_kg)));
-        m.insert("mass_new_kg".into(), JsonValue::Number(r4(self.mass_new_kg)));
-        m.insert("mass_delta_kg".into(), JsonValue::Number(r4(self.mass_delta_kg)));
-        m.insert("mass_delta_pct".into(), JsonValue::Number(r2(self.mass_delta_pct)));
+        j_str(&mut m, "schema", "voigt.diff.v1");
+        j_val(&mut m, "status", JsonValue::String(self.status.as_str().into()));
+        j_str(&mut m, "model_old", &self.model_old);
+        j_str(&mut m, "model_new", &self.model_new);
+        j_str(&mut m, "analysis_old", &self.analysis_old);
+        j_str(&mut m, "analysis_new", &self.analysis_new);
+        j_val(&mut m, "verdict_old", JsonValue::String(self.verdict_old.as_str().into()));
+        j_val(&mut m, "verdict_new", JsonValue::String(self.verdict_new.as_str().into()));
+        j_str(&mut m, "material_old", &self.material_old);
+        j_str(&mut m, "material_new", &self.material_new);
+        j_bool(&mut m, "material_changed", self.material_changed);
+        j_num(&mut m, "elements_old", self.elements_old as f64);
+        j_num(&mut m, "elements_new", self.elements_new as f64);
+        j_num(&mut m, "nodes_old", self.nodes_old as f64);
+        j_num(&mut m, "nodes_new", self.nodes_new as f64);
+        j_bool(&mut m, "mesh_changed", self.mesh_changed);
+        j_r4(&mut m, "mass_old_kg", self.mass_old_kg);
+        j_r4(&mut m, "mass_new_kg", self.mass_new_kg);
+        j_r4(&mut m, "mass_delta_kg", self.mass_delta_kg);
+        j_r2(&mut m, "mass_delta_pct", self.mass_delta_pct);
         if let (Some(o), Some(n), Some(d)) = (
             self.max_vm_old_mpa,
             self.max_vm_new_mpa,
             self.max_vm_delta_mpa,
         ) {
-            m.insert("max_vm_old_mpa".into(), JsonValue::Number(r4(o)));
-            m.insert("max_vm_new_mpa".into(), JsonValue::Number(r4(n)));
-            m.insert("max_vm_delta_mpa".into(), JsonValue::Number(r4(d)));
+            j_r4(&mut m, "max_vm_old_mpa", o);
+            j_r4(&mut m, "max_vm_new_mpa", n);
+            j_r4(&mut m, "max_vm_delta_mpa", d);
         }
         if let (Some(o), Some(n), Some(d)) =
             (self.min_fos_old, self.min_fos_new, self.min_fos_delta)
         {
-            m.insert("min_fos_old".into(), JsonValue::Number(r4(o)));
-            m.insert("min_fos_new".into(), JsonValue::Number(r4(n)));
-            m.insert("min_fos_delta".into(), JsonValue::Number(r4(d)));
+            j_r4(&mut m, "min_fos_old", o);
+            j_r4(&mut m, "min_fos_new", n);
+            j_r4(&mut m, "min_fos_delta", d);
         }
         if let (Some(o), Some(n), Some(d)) = (
             self.max_disp_old_mm,
             self.max_disp_new_mm,
             self.max_disp_delta_mm,
         ) {
-            m.insert("max_disp_old_mm".into(), JsonValue::Number(r4(o)));
-            m.insert("max_disp_new_mm".into(), JsonValue::Number(r4(n)));
-            m.insert("max_disp_delta_mm".into(), JsonValue::Number(r4(d)));
+            j_r4(&mut m, "max_disp_old_mm", o);
+            j_r4(&mut m, "max_disp_new_mm", n);
+            j_r4(&mut m, "max_disp_delta_mm", d);
         }
         if let (Some(o), Some(n), Some(d)) = (
             self.zz_error_old_pct,
             self.zz_error_new_pct,
             self.zz_error_delta_pct,
         ) {
-            m.insert("zz_error_old_pct".into(), JsonValue::Number(r4(o)));
-            m.insert("zz_error_new_pct".into(), JsonValue::Number(r4(n)));
-            m.insert("zz_error_delta_pct".into(), JsonValue::Number(r4(d)));
+            j_r4(&mut m, "zz_error_old_pct", o);
+            j_r4(&mut m, "zz_error_new_pct", n);
+            j_r4(&mut m, "zz_error_delta_pct", d);
         }
         if let (Some(o), Some(n), Some(d)) = (
             self.first_freq_old_hz,
             self.first_freq_new_hz,
             self.first_freq_delta_hz,
         ) {
-            m.insert("first_freq_old_hz".into(), JsonValue::Number(r4(o)));
-            m.insert("first_freq_new_hz".into(), JsonValue::Number(r4(n)));
-            m.insert("first_freq_delta_hz".into(), JsonValue::Number(r4(d)));
+            j_r4(&mut m, "first_freq_old_hz", o);
+            j_r4(&mut m, "first_freq_new_hz", n);
+            j_r4(&mut m, "first_freq_delta_hz", d);
         }
-        m.insert(
-            "reasons".into(),
-            JsonValue::Array(
+        j_val(&mut m, "reasons", JsonValue::Array(
                 self.reasons
                     .iter()
                     .map(|s| JsonValue::String(s.clone()))
                     .collect(),
-            ),
-        );
+            ));
         JsonValue::Object(m)
     }
 }

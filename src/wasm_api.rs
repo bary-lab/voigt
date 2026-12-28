@@ -7,18 +7,9 @@
 use std::collections::BTreeMap;
 
 use crate::audit::{audit_executed_simulation, diff_simulations};
-use crate::dsl::{ExecutedSimulation, SimulationOutcome, execute_spec, inspect_dsl, parse_dsl};
+use crate::dsl::{execute_spec, inspect_dsl, parse_dsl};
 use crate::error::Result;
-use crate::export::{
-    attach_adaptive_history_json, attach_fatigue_json, attach_fracture_json, attach_laminate_json,
-    attach_scl_json, attach_submodel_json, creep_result_to_json, electro_thermal_result_to_json,
-    format_html_for_executed,
-    harmonic_result_to_json, loadcase_envelope_result_to_json, modal_result_to_json,
-    nonlinear_static_result_to_json, plastic_result_to_json, prestressed_modal_result_to_json,
-    random_vib_result_to_json, response_spectrum_result_to_json, static_result_to_json,
-    thermal_result_to_json, topopt_result_to_json, transient_dynamic_result_to_json,
-};
-use crate::harmonic::evaluate_fatigue;
+use crate::export::{executed_simulation_to_json, format_html_for_executed};
 use crate::json::JsonValue;
 use crate::material::builtin_materials;
 
@@ -36,80 +27,6 @@ fn err_envelope(msg: &str) -> String {
     JsonValue::Object(m).to_json_string()
 }
 
-fn executed_to_report_json(exec: &ExecutedSimulation) -> JsonValue {
-    let mut report = match &exec.outcome {
-        SimulationOutcome::Static(r) => {
-            static_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, r)
-        }
-        SimulationOutcome::LoadcaseEnvelope(env) => {
-            loadcase_envelope_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, env)
-        }
-        SimulationOutcome::NonlinearStatic(nl) => {
-            nonlinear_static_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, nl)
-        }
-        SimulationOutcome::Plastic(pl) => {
-            plastic_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, pl)
-        }
-        SimulationOutcome::Creep(cr) => {
-            creep_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, cr)
-        }
-        SimulationOutcome::Thermal(th) => {
-            thermal_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, th, None)
-        }
-        SimulationOutcome::ThermoElastic(th, st) => {
-            thermal_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, th, Some(st))
-        }
-        SimulationOutcome::ElectroThermal(et) => {
-            electro_thermal_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, et)
-        }
-        SimulationOutcome::Modal(md) => {
-            modal_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, md)
-        }
-        SimulationOutcome::PrestressedModal(pm) => {
-            prestressed_modal_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, pm)
-        }
-        SimulationOutcome::Harmonic(hm) => {
-            harmonic_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, hm)
-        }
-        SimulationOutcome::TransientDynamic(td) => {
-            transient_dynamic_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, td)
-        }
-        SimulationOutcome::RandomVibration(rv) => {
-            random_vib_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, rv)
-        }
-        SimulationOutcome::ResponseSpectrum(rs) => {
-            response_spectrum_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, rs)
-        }
-        SimulationOutcome::TopOpt(tp) => {
-            topopt_result_to_json(&exec.spec.name, &exec.material, tp)
-        }
-    };
-    attach_adaptive_history_json(&mut report, &exec.adaptive_history);
-    attach_scl_json(&mut report, &exec.scl_results);
-    attach_submodel_json(&mut report, exec.submodel_result.as_deref());
-    attach_laminate_json(&mut report, exec.laminate_audit.as_ref());
-    attach_fracture_json(&mut report, exec.fracture_audit.as_ref());
-    if let Some(f_spec) = exec.spec.fatigue {
-        let peak_vm = match &exec.outcome {
-            SimulationOutcome::Static(r) => Some(r.max_von_mises),
-            SimulationOutcome::LoadcaseEnvelope(env) => Some(env.envelope_max_von_mises),
-            SimulationOutcome::NonlinearStatic(nl) => Some(nl.static_result.max_von_mises),
-            SimulationOutcome::Plastic(pl) => Some(pl.static_result.max_von_mises),
-            SimulationOutcome::ThermoElastic(_, st) => Some(st.max_von_mises),
-            SimulationOutcome::ElectroThermal(et) => {
-                et.static_result.as_ref().map(|st| st.max_von_mises)
-            }
-            SimulationOutcome::TopOpt(tp) => Some(tp.optimized_static.max_von_mises),
-            _ => None,
-        };
-        if let Some(vm) = peak_vm {
-            let fres = evaluate_fatigue(&exec.material, vm, f_spec);
-            attach_fatigue_json(&mut report, Some(&fres));
-        }
-    }
-    report
-}
-
 /// Inspect a `.vgt` DSL script in memory (instant pre-solve diagnostics without meshing/solving),
 /// returning `{"ok":true,"inspect":...}` or `{"ok":false,"error":"..."}`.
 pub fn inspect_dsl_json(dsl: &str) -> String {
@@ -123,7 +40,7 @@ pub fn inspect_dsl_json(dsl: &str) -> String {
 /// `{"ok":false,"error":"..."}` without panicking or accessing the filesystem.
 pub fn solve_dsl_json(dsl: &str) -> String {
     match parse_dsl(dsl).and_then(|spec| execute_spec(spec, None)) {
-        Ok(exec) => ok_envelope("report", executed_to_report_json(&exec)),
+        Ok(exec) => ok_envelope("report", executed_simulation_to_json(&exec)),
         Err(e) => err_envelope(&e.to_string()),
     }
 }

@@ -8,7 +8,7 @@ use crate::dynamics::TransientDynamicResult;
 use crate::element::audit_mesh_quality;
 use crate::error::Result;
 use crate::harmonic::{FatigueResult, FractureResult, HarmonicResult, evaluate_fatigue};
-use crate::json::JsonValue;
+use crate::json::{JsonValue, j_bool, j_num, j_r4, j_r6, j_str, j_val};
 use crate::material::{LaminateAudit, Material};
 use crate::math::Vec3;
 use crate::mesh::{Element, VolumeMesh};
@@ -357,92 +357,47 @@ pub fn static_result_to_json(
 ) -> JsonValue {
     let q = audit_mesh_quality(mesh);
     let mut m = BTreeMap::new();
-    m.insert("schema".into(), JsonValue::String("voigt.report.v1".into()));
-    m.insert("analysis".into(), JsonValue::String("linear_static".into()));
-    m.insert("model".into(), JsonValue::String(model_name.into()));
-    m.insert("material".into(), JsonValue::String(mat.id.clone()));
-    m.insert("nodes".into(), JsonValue::Number(q.num_nodes as f64));
-    m.insert("elements".into(), JsonValue::Number(q.num_elements as f64));
-    m.insert("dofs".into(), JsonValue::Number(q.structural_dofs as f64));
-    m.insert(
-        "min_scaled_jacobian".into(),
-        JsonValue::Number(round4(q.min_scaled_jacobian)),
-    );
-    m.insert(
-        "mass_kg".into(),
-        JsonValue::Number(round6(res.total_mass_kg)),
-    );
-    m.insert(
-        "max_von_mises_mpa".into(),
-        JsonValue::Number(round4(res.max_von_mises * 1e-6)),
-    );
-    m.insert(
-        "yield_strength_mpa".into(),
-        JsonValue::Number(round4(mat.yield_strength * 1e-6)),
-    );
-    m.insert(
-        "yield_ratio".into(),
-        JsonValue::Number(round4(res.yield_ratio)),
-    );
-    m.insert(
-        "min_safety_factor".into(),
-        JsonValue::Number(round4(res.min_safety_factor)),
-    );
-    m.insert(
-        "max_displacement_mm".into(),
-        JsonValue::Number(round6(res.max_displacement * 1e3)),
-    );
-    m.insert(
-        "max_principal_mpa".into(),
-        JsonValue::Number(round4(res.max_principal_stress * 1e-6)),
-    );
-    m.insert(
-        "min_principal_mpa".into(),
-        JsonValue::Number(round4(res.min_principal_stress * 1e-6)),
-    );
-    m.insert(
-        "hotspot_mm".into(),
-        JsonValue::Array(vec![
+    j_str(&mut m, "schema", "voigt.report.v1");
+    j_str(&mut m, "analysis", "linear_static");
+    j_val(&mut m, "model", JsonValue::String(model_name.into()));
+    j_str(&mut m, "material", &mat.id);
+    j_num(&mut m, "nodes", q.num_nodes as f64);
+    j_num(&mut m, "elements", q.num_elements as f64);
+    j_num(&mut m, "dofs", q.structural_dofs as f64);
+    j_r4(&mut m, "min_scaled_jacobian", q.min_scaled_jacobian);
+    j_r6(&mut m, "mass_kg", res.total_mass_kg);
+    j_r4(&mut m, "max_von_mises_mpa", res.max_von_mises * 1e-6);
+    j_r4(&mut m, "yield_strength_mpa", mat.yield_strength * 1e-6);
+    j_r4(&mut m, "yield_ratio", res.yield_ratio);
+    j_r4(&mut m, "min_safety_factor", res.min_safety_factor);
+    j_r6(&mut m, "max_displacement_mm", res.max_displacement * 1e3);
+    j_r4(&mut m, "max_principal_mpa", res.max_principal_stress * 1e-6);
+    j_r4(&mut m, "min_principal_mpa", res.min_principal_stress * 1e-6);
+    j_val(&mut m, "hotspot_mm", JsonValue::Array(vec![
             JsonValue::Number(round4(res.max_von_mises_pos.x * 1e3)),
             JsonValue::Number(round4(res.max_von_mises_pos.y * 1e3)),
             JsonValue::Number(round4(res.max_von_mises_pos.z * 1e3)),
-        ]),
-    );
-    m.insert(
-        "zz_error_pct".into(),
-        JsonValue::Number(round4(res.zz_error_pct)),
-    );
+        ]));
+    j_r4(&mut m, "zz_error_pct", res.zz_error_pct);
     if mat.is_orthotropic() {
-        m.insert("orthotropic".into(), JsonValue::Bool(true));
-        m.insert(
-            "orientation_deg".into(),
-            JsonValue::Array(
+        j_bool(&mut m, "orthotropic", true);
+        j_val(&mut m, "orientation_deg", JsonValue::Array(
                 mat.orientation_deg
                     .iter()
                     .map(|&a| JsonValue::Number(round4(a)))
                     .collect(),
-            ),
-        );
+            ));
     }
     if let Some(fi) = res.max_tsai_wu_index {
-        m.insert("max_tsai_wu_index".into(), JsonValue::Number(round4(fi)));
+        j_r4(&mut m, "max_tsai_wu_index", fi);
     }
     if let Some(sr) = res.min_tsai_wu_fos {
-        m.insert("min_tsai_wu_fos".into(), JsonValue::Number(round4(sr)));
+        j_r4(&mut m, "min_tsai_wu_fos", sr);
     }
     if res.contact_iterations > 0 {
-        m.insert(
-            "contact_active_nodes".into(),
-            JsonValue::Number(res.contact_active_nodes as f64),
-        );
-        m.insert(
-            "contact_detached_nodes".into(),
-            JsonValue::Number(res.contact_detached_nodes as f64),
-        );
-        m.insert(
-            "contact_iterations".into(),
-            JsonValue::Number(res.contact_iterations as f64),
-        );
+        j_num(&mut m, "contact_active_nodes", res.contact_active_nodes as f64);
+        j_num(&mut m, "contact_detached_nodes", res.contact_detached_nodes as f64);
+        j_num(&mut m, "contact_iterations", res.contact_iterations as f64);
     }
     if !res.anchor_reactions.is_empty() {
         let rx_arr: Vec<JsonValue> = res
@@ -450,90 +405,54 @@ pub fn static_result_to_json(
             .iter()
             .map(|r| {
                 let mut rm = BTreeMap::new();
-                rm.insert("anchor".into(), JsonValue::String(r.anchor.clone()));
-                rm.insert("nodes".into(), JsonValue::Number(r.node_count as f64));
-                rm.insert(
-                    "force_n".into(),
-                    JsonValue::Array(vec![
+                j_str(&mut rm, "anchor", &r.anchor);
+                j_num(&mut rm, "nodes", r.node_count as f64);
+                j_val(&mut rm, "force_n", JsonValue::Array(vec![
                         JsonValue::Number(round4(r.force_n.x)),
                         JsonValue::Number(round4(r.force_n.y)),
                         JsonValue::Number(round4(r.force_n.z)),
-                    ]),
-                );
-                rm.insert(
-                    "moment_nm".into(),
-                    JsonValue::Array(vec![
+                    ]));
+                j_val(&mut rm, "moment_nm", JsonValue::Array(vec![
                         JsonValue::Number(round4(r.moment_nm.x)),
                         JsonValue::Number(round4(r.moment_nm.y)),
                         JsonValue::Number(round4(r.moment_nm.z)),
-                    ]),
-                );
+                    ]));
                 let w = r.wrench_6dof();
-                rm.insert(
-                    "wrench_6dof".into(),
-                    JsonValue::Array(w.iter().map(|&v| JsonValue::Number(round4(v))).collect()),
-                );
+                j_val(&mut rm, "wrench_6dof", JsonValue::Array(w.iter().map(|&v| JsonValue::Number(round4(v))).collect()));
                 JsonValue::Object(rm)
             })
             .collect();
-        m.insert("reactions".into(), JsonValue::Array(rx_arr));
+        j_val(&mut m, "reactions", JsonValue::Array(rx_arr));
 
         let mut eq = BTreeMap::new();
-        eq.insert(
-            "applied_force_n".into(),
-            JsonValue::Array(vec![
+        j_val(&mut eq, "applied_force_n", JsonValue::Array(vec![
                 JsonValue::Number(round4(res.applied_force_sum.x)),
                 JsonValue::Number(round4(res.applied_force_sum.y)),
                 JsonValue::Number(round4(res.applied_force_sum.z)),
-            ]),
-        );
-        eq.insert(
-            "reaction_force_n".into(),
-            JsonValue::Array(vec![
+            ]));
+        j_val(&mut eq, "reaction_force_n", JsonValue::Array(vec![
                 JsonValue::Number(round4(res.reaction_force_sum.x)),
                 JsonValue::Number(round4(res.reaction_force_sum.y)),
                 JsonValue::Number(round4(res.reaction_force_sum.z)),
-            ]),
-        );
-        eq.insert(
-            "force_residual_n".into(),
-            JsonValue::Number(round6((res.applied_force_sum + res.reaction_force_sum).norm())),
-        );
-        eq.insert(
-            "applied_moment_nm".into(),
-            JsonValue::Array(vec![
+            ]));
+        j_r6(&mut eq, "force_residual_n", (res.applied_force_sum + res.reaction_force_sum).norm());
+        j_val(&mut eq, "applied_moment_nm", JsonValue::Array(vec![
                 JsonValue::Number(round4(res.applied_moment_sum.x)),
                 JsonValue::Number(round4(res.applied_moment_sum.y)),
                 JsonValue::Number(round4(res.applied_moment_sum.z)),
-            ]),
-        );
-        eq.insert(
-            "reaction_moment_nm".into(),
-            JsonValue::Array(vec![
+            ]));
+        j_val(&mut eq, "reaction_moment_nm", JsonValue::Array(vec![
                 JsonValue::Number(round4(res.reaction_moment_sum.x)),
                 JsonValue::Number(round4(res.reaction_moment_sum.y)),
                 JsonValue::Number(round4(res.reaction_moment_sum.z)),
-            ]),
-        );
-        eq.insert(
-            "moment_residual_nm".into(),
-            JsonValue::Number(round6((res.applied_moment_sum + res.reaction_moment_sum).norm())),
-        );
-        m.insert("equilibrium".into(), JsonValue::Object(eq));
+            ]));
+        j_r6(&mut eq, "moment_residual_nm", (res.applied_moment_sum + res.reaction_moment_sum).norm());
+        j_val(&mut m, "equilibrium", JsonValue::Object(eq));
     }
-    m.insert("solver".into(), JsonValue::String(res.solver_name.clone()));
-    m.insert(
-        "iterations".into(),
-        JsonValue::Number(res.iterations as f64),
-    );
-    m.insert(
-        "assembly_time_ms".into(),
-        JsonValue::Number(round4(res.assembly_time_ms)),
-    );
-    m.insert(
-        "solve_time_ms".into(),
-        JsonValue::Number(round4(res.solve_time_ms)),
-    );
+    j_str(&mut m, "solver", &res.solver_name);
+    j_num(&mut m, "iterations", res.iterations as f64);
+    j_r4(&mut m, "assembly_time_ms", res.assembly_time_ms);
+    j_r4(&mut m, "solve_time_ms", res.solve_time_ms);
     JsonValue::Object(m)
 }
 
@@ -545,55 +464,25 @@ pub fn loadcase_envelope_result_to_json(
     env: &LoadcaseEnvelopeResult,
 ) -> JsonValue {
     let mut m = BTreeMap::new();
-    m.insert("schema".into(), JsonValue::String("voigt.report.v1".into()));
-    m.insert(
-        "analysis".into(),
-        JsonValue::String("static_loadcase_envelope".into()),
-    );
-    m.insert("model".into(), JsonValue::String(model_name.into()));
-    m.insert("material".into(), JsonValue::String(mat.id.clone()));
-    m.insert("nodes".into(), JsonValue::Number(mesh.num_nodes() as f64));
-    m.insert(
-        "elements".into(),
-        JsonValue::Number(mesh.num_elements() as f64),
-    );
-    m.insert(
-        "num_loadcases".into(),
-        JsonValue::Number(env.cases.len() as f64),
-    );
-    m.insert(
-        "governing_loadcase".into(),
-        JsonValue::String(env.governing_loadcase.clone()),
-    );
-    m.insert(
-        "envelope_max_vm_mpa".into(),
-        JsonValue::Number(round4(env.envelope_max_von_mises * 1e-6)),
-    );
-    m.insert(
-        "envelope_min_fos".into(),
-        JsonValue::Number(round4(env.envelope_min_safety_factor)),
-    );
-    m.insert(
-        "envelope_max_displacement_mm".into(),
-        JsonValue::Number(round6(env.envelope_max_displacement * 1e3)),
-    );
-    m.insert(
-        "hotspot_mm".into(),
-        JsonValue::Array(vec![
+    j_str(&mut m, "schema", "voigt.report.v1");
+    j_str(&mut m, "analysis", "static_loadcase_envelope");
+    j_val(&mut m, "model", JsonValue::String(model_name.into()));
+    j_str(&mut m, "material", &mat.id);
+    j_num(&mut m, "nodes", mesh.num_nodes() as f64);
+    j_num(&mut m, "elements", mesh.num_elements() as f64);
+    j_num(&mut m, "num_loadcases", env.cases.len() as f64);
+    j_str(&mut m, "governing_loadcase", &env.governing_loadcase);
+    j_r4(&mut m, "envelope_max_vm_mpa", env.envelope_max_von_mises * 1e-6);
+    j_r4(&mut m, "envelope_min_fos", env.envelope_min_safety_factor);
+    j_r6(&mut m, "envelope_max_displacement_mm", env.envelope_max_displacement * 1e3);
+    j_val(&mut m, "hotspot_mm", JsonValue::Array(vec![
             JsonValue::Number(round4(env.envelope_max_von_mises_pos.x * 1e3)),
             JsonValue::Number(round4(env.envelope_max_von_mises_pos.y * 1e3)),
             JsonValue::Number(round4(env.envelope_max_von_mises_pos.z * 1e3)),
-        ]),
-    );
-    m.insert("solver".into(), JsonValue::String(env.solver_name.clone()));
-    m.insert(
-        "shared_setup_time_ms".into(),
-        JsonValue::Number(round4(env.shared_setup_time_ms)),
-    );
-    m.insert(
-        "total_time_ms".into(),
-        JsonValue::Number(round4(env.total_time_ms)),
-    );
+        ]));
+    j_str(&mut m, "solver", &env.solver_name);
+    j_r4(&mut m, "shared_setup_time_ms", env.shared_setup_time_ms);
+    j_r4(&mut m, "total_time_ms", env.total_time_ms);
 
     let cases_arr: Vec<JsonValue> = env
         .cases
@@ -603,11 +492,11 @@ pub fn loadcase_envelope_result_to_json(
                 JsonValue::Object(map) => map,
                 _ => BTreeMap::new(),
             };
-            cm.insert("loadcase".into(), JsonValue::String(entry.name.clone()));
+            j_str(&mut cm, "loadcase", &entry.name);
             JsonValue::Object(cm)
         })
         .collect();
-    m.insert("loadcases".into(), JsonValue::Array(cases_arr));
+    j_val(&mut m, "loadcases", JsonValue::Array(cases_arr));
     JsonValue::Object(m)
 }
 
@@ -623,153 +512,66 @@ pub fn plastic_result_to_json(
         JsonValue::Object(map) => map,
         _ => BTreeMap::new(),
     };
-    m.insert(
-        "analysis".into(),
-        JsonValue::String("j2_elasto_plastic".into()),
-    );
-    m.insert(
-        "max_eq_plastic_strain".into(),
-        JsonValue::Number(round6(res.max_eq_plastic_strain)),
-    );
-    m.insert(
-        "plastic_zone_pct".into(),
-        JsonValue::Number(round4(res.plastic_zone_fraction * 100.0)),
-    );
-    m.insert(
-        "hardening_modulus_mpa".into(),
-        JsonValue::Number(round4(res.hardening_modulus_pa * 1e-6)),
-    );
-    m.insert(
-        "tangent_modulus_ratio".into(),
-        JsonValue::Number(round4(res.tangent_modulus_ratio)),
-    );
-    m.insert(
-        "total_nr_iterations".into(),
-        JsonValue::Number(res.total_nr_iterations as f64),
-    );
-    m.insert(
-        "total_time_ms".into(),
-        JsonValue::Number(round4(res.total_time_ms)),
-    );
+    j_str(&mut m, "analysis", "j2_elasto_plastic");
+    j_r6(&mut m, "max_eq_plastic_strain", res.max_eq_plastic_strain);
+    j_r4(&mut m, "plastic_zone_pct", res.plastic_zone_fraction * 100.0);
+    j_r4(&mut m, "hardening_modulus_mpa", res.hardening_modulus_pa * 1e-6);
+    j_r4(&mut m, "tangent_modulus_ratio", res.tangent_modulus_ratio);
+    j_num(&mut m, "total_nr_iterations", res.total_nr_iterations as f64);
+    j_r4(&mut m, "total_time_ms", res.total_time_ms);
     let steps_arr: Vec<JsonValue> = res
         .load_steps
         .iter()
         .map(|s| {
             let mut sm = BTreeMap::new();
-            sm.insert("step".into(), JsonValue::Number(s.step as f64));
-            sm.insert(
-                "load_factor".into(),
-                JsonValue::Number(round4(s.load_factor)),
-            );
-            sm.insert(
-                "max_displacement_mm".into(),
-                JsonValue::Number(round6(s.max_displacement * 1e3)),
-            );
-            sm.insert(
-                "max_von_mises_mpa".into(),
-                JsonValue::Number(round4(s.max_von_mises * 1e-6)),
-            );
-            sm.insert(
-                "max_eq_plastic_strain".into(),
-                JsonValue::Number(round6(s.max_eq_plastic_strain)),
-            );
-            sm.insert(
-                "nr_iterations".into(),
-                JsonValue::Number(s.nr_iterations as f64),
-            );
+            j_num(&mut sm, "step", s.step as f64);
+            j_r4(&mut sm, "load_factor", s.load_factor);
+            j_r6(&mut sm, "max_displacement_mm", s.max_displacement * 1e3);
+            j_r4(&mut sm, "max_von_mises_mpa", s.max_von_mises * 1e-6);
+            j_r6(&mut sm, "max_eq_plastic_strain", s.max_eq_plastic_strain);
+            j_num(&mut sm, "nr_iterations", s.nr_iterations as f64);
             JsonValue::Object(sm)
         })
         .collect();
-    m.insert("load_steps".into(), JsonValue::Array(steps_arr));
+    j_val(&mut m, "load_steps", JsonValue::Array(steps_arr));
     JsonValue::Object(m)
 }
 
 /// Compact structured JSON summary of a 3D Norton creep & Larson-Miller rupture audit.
 pub fn creep_summary_json(res: &CreepResult) -> JsonValue {
     let mut m = BTreeMap::new();
-    m.insert("duration_hours".into(), JsonValue::Number(round4(res.duration_hours)));
-    m.insert("service_temp_c".into(), JsonValue::Number(round4(res.service_temp_c)));
-    m.insert("norton_a".into(), JsonValue::Number(res.norton_a));
-    m.insert("norton_n".into(), JsonValue::Number(round4(res.norton_n)));
-    m.insert(
-        "activation_q_kj_mol".into(),
-        JsonValue::Number(round4(res.activation_q_kj_mol)),
-    );
-    m.insert(
-        "initial_max_von_mises_mpa".into(),
-        JsonValue::Number(round4(res.initial_max_von_mises_pa * 1e-6)),
-    );
-    m.insert(
-        "final_max_von_mises_mpa".into(),
-        JsonValue::Number(round4(res.final_max_von_mises_pa * 1e-6)),
-    );
-    m.insert(
-        "stress_relaxation_pct".into(),
-        JsonValue::Number(round4(res.stress_relaxation_pct)),
-    );
-    m.insert(
-        "max_eq_creep_strain".into(),
-        JsonValue::Number(round6(res.max_eq_creep_strain)),
-    );
-    m.insert(
-        "max_eq_creep_strain_pct".into(),
-        JsonValue::Number(round6(res.max_eq_creep_strain * 100.0)),
-    );
-    m.insert(
-        "max_strain_limit_pct".into(),
-        JsonValue::Number(round4(res.max_strain_limit_pct)),
-    );
-    m.insert(
-        "larson_miller_c".into(),
-        JsonValue::Number(round4(res.larson_miller_c)),
-    );
-    m.insert(
-        "larson_miller_param".into(),
-        JsonValue::Number(round4(res.larson_miller_param)),
-    );
-    m.insert(
-        "rupture_time_hours".into(),
-        JsonValue::Number(round4(res.rupture_time_hours)),
-    );
-    m.insert(
-        "rupture_life_fos".into(),
-        JsonValue::Number(round4(res.rupture_life_fos)),
-    );
-    m.insert(
-        "strain_limit_passes".into(),
-        JsonValue::Bool(res.strain_limit_passes),
-    );
-    m.insert(
-        "rupture_passes".into(),
-        JsonValue::Bool(res.rupture_passes),
-    );
-    m.insert(
-        "total_substeps".into(),
-        JsonValue::Number(res.total_substeps as f64),
-    );
+    j_r4(&mut m, "duration_hours", res.duration_hours);
+    j_r4(&mut m, "service_temp_c", res.service_temp_c);
+    j_num(&mut m, "norton_a", res.norton_a);
+    j_r4(&mut m, "norton_n", res.norton_n);
+    j_r4(&mut m, "activation_q_kj_mol", res.activation_q_kj_mol);
+    j_r4(&mut m, "initial_max_von_mises_mpa", res.initial_max_von_mises_pa * 1e-6);
+    j_r4(&mut m, "final_max_von_mises_mpa", res.final_max_von_mises_pa * 1e-6);
+    j_r4(&mut m, "stress_relaxation_pct", res.stress_relaxation_pct);
+    j_r6(&mut m, "max_eq_creep_strain", res.max_eq_creep_strain);
+    j_r6(&mut m, "max_eq_creep_strain_pct", res.max_eq_creep_strain * 100.0);
+    j_r4(&mut m, "max_strain_limit_pct", res.max_strain_limit_pct);
+    j_r4(&mut m, "larson_miller_c", res.larson_miller_c);
+    j_r4(&mut m, "larson_miller_param", res.larson_miller_param);
+    j_r4(&mut m, "rupture_time_hours", res.rupture_time_hours);
+    j_r4(&mut m, "rupture_life_fos", res.rupture_life_fos);
+    j_bool(&mut m, "strain_limit_passes", res.strain_limit_passes);
+    j_bool(&mut m, "rupture_passes", res.rupture_passes);
+    j_num(&mut m, "total_substeps", res.total_substeps as f64);
     let hist: Vec<JsonValue> = res
         .time_history
         .iter()
         .map(|s| {
             let mut sm = BTreeMap::new();
-            sm.insert("step".into(), JsonValue::Number(s.step as f64));
-            sm.insert("time_hours".into(), JsonValue::Number(round4(s.time_hours)));
-            sm.insert(
-                "max_displacement_mm".into(),
-                JsonValue::Number(round6(s.max_displacement_m * 1e3)),
-            );
-            sm.insert(
-                "max_von_mises_mpa".into(),
-                JsonValue::Number(round4(s.max_von_mises_pa * 1e-6)),
-            );
-            sm.insert(
-                "max_eq_creep_strain".into(),
-                JsonValue::Number(round6(s.max_eq_creep_strain)),
-            );
+            j_num(&mut sm, "step", s.step as f64);
+            j_r4(&mut sm, "time_hours", s.time_hours);
+            j_r6(&mut sm, "max_displacement_mm", s.max_displacement_m * 1e3);
+            j_r4(&mut sm, "max_von_mises_mpa", s.max_von_mises_pa * 1e-6);
+            j_r6(&mut sm, "max_eq_creep_strain", s.max_eq_creep_strain);
             JsonValue::Object(sm)
         })
         .collect();
-    m.insert("time_history".into(), JsonValue::Array(hist));
+    j_val(&mut m, "time_history", JsonValue::Array(hist));
     JsonValue::Object(m)
 }
 
@@ -785,16 +587,24 @@ pub fn creep_result_to_json(
         JsonValue::Object(map) => map,
         _ => BTreeMap::new(),
     };
-    m.insert("analysis".into(), JsonValue::String("norton_creep".into()));
-    m.insert("creep_audit".into(), creep_summary_json(res));
-    m.insert(
-        "total_time_ms".into(),
-        JsonValue::Number(round4(res.total_time_ms)),
-    );
+    j_str(&mut m, "analysis", "norton_creep");
+    j_val(&mut m, "creep_audit", creep_summary_json(res));
+    j_r4(&mut m, "total_time_ms", res.total_time_ms);
     JsonValue::Object(m)
 }
 
-/// Serialize a Total Lagrangian geometrically nonlinear large-deformation static result to JSON.
+/// Compact structured JSON summary for compressible Neo-Hookean hyperelasticity.
+pub fn hyperelastic_summary_json(res: &NonlinearStaticResult) -> JsonValue {
+    let mut hm = BTreeMap::new();
+    j_r6(&mut hm, "max_stretch", res.max_principal_stretch);
+    j_r6(&mut hm, "min_jacobian", res.min_det_f);
+    j_r6(&mut hm, "max_log_strain", res.max_log_strain);
+    j_r4(&mut hm, "max_cauchy_vm_mpa", res.static_result.max_von_mises * 1e-6);
+    j_num(&mut hm, "newton_iterations", res.total_nr_iterations as f64);
+    JsonValue::Object(hm)
+}
+
+/// Serialize a Total Lagrangian geometrically nonlinear / Neo-Hookean hyperelastic static result to JSON.
 pub fn nonlinear_static_result_to_json(
     model_name: &str,
     mesh: &VolumeMesh,
@@ -806,51 +616,37 @@ pub fn nonlinear_static_result_to_json(
         JsonValue::Object(map) => map,
         _ => BTreeMap::new(),
     };
-    m.insert(
-        "analysis".into(),
-        JsonValue::String("total_lagrangian_nonlinear_static".into()),
-    );
-    m.insert(
-        "max_green_strain".into(),
-        JsonValue::Number(round6(res.max_green_strain)),
-    );
-    m.insert("min_det_f".into(), JsonValue::Number(round6(res.min_det_f)));
-    m.insert(
-        "total_nr_iterations".into(),
-        JsonValue::Number(res.total_nr_iterations as f64),
-    );
-    m.insert(
-        "total_time_ms".into(),
-        JsonValue::Number(round4(res.total_time_ms)),
-    );
+    j_val(&mut m, "analysis", JsonValue::String(
+            if res.is_hyperelastic {
+                "neo_hookean_hyperelastic"
+            } else {
+                "total_lagrangian_nonlinear_static"
+            }
+            .into(),
+        ));
+    j_r6(&mut m, "max_green_strain", res.max_green_strain);
+    j_r6(&mut m, "min_det_f", res.min_det_f);
+    if res.is_hyperelastic {
+        j_val(&mut m, "hyperelastic", hyperelastic_summary_json(res));
+    }
+    j_num(&mut m, "total_nr_iterations", res.total_nr_iterations as f64);
+    j_r4(&mut m, "total_time_ms", res.total_time_ms);
     let steps_arr: Vec<JsonValue> = res
         .load_steps
         .iter()
         .map(|s| {
             let mut sm = BTreeMap::new();
-            sm.insert("step".into(), JsonValue::Number(s.step as f64));
-            sm.insert("load_factor".into(), JsonValue::Number(round4(s.load_factor)));
-            sm.insert(
-                "max_displacement_mm".into(),
-                JsonValue::Number(round6(s.max_displacement * 1e3)),
-            );
-            sm.insert(
-                "max_von_mises_mpa".into(),
-                JsonValue::Number(round4(s.max_von_mises * 1e-6)),
-            );
-            sm.insert(
-                "max_green_strain".into(),
-                JsonValue::Number(round6(s.max_green_strain)),
-            );
-            sm.insert("min_det_f".into(), JsonValue::Number(round6(s.min_det_f)));
-            sm.insert(
-                "nr_iterations".into(),
-                JsonValue::Number(s.nr_iterations as f64),
-            );
+            j_num(&mut sm, "step", s.step as f64);
+            j_r4(&mut sm, "load_factor", s.load_factor);
+            j_r6(&mut sm, "max_displacement_mm", s.max_displacement * 1e3);
+            j_r4(&mut sm, "max_von_mises_mpa", s.max_von_mises * 1e-6);
+            j_r6(&mut sm, "max_green_strain", s.max_green_strain);
+            j_r6(&mut sm, "min_det_f", s.min_det_f);
+            j_num(&mut sm, "nr_iterations", s.nr_iterations as f64);
             JsonValue::Object(sm)
         })
         .collect();
-    m.insert("load_steps".into(), JsonValue::Array(steps_arr));
+    j_val(&mut m, "load_steps", JsonValue::Array(steps_arr));
     JsonValue::Object(m)
 }
 
@@ -862,98 +658,50 @@ pub fn transient_dynamic_result_to_json(
     td: &TransientDynamicResult,
 ) -> JsonValue {
     let mut m = BTreeMap::new();
-    m.insert("schema".into(), JsonValue::String("voigt.report.v1".into()));
-    m.insert(
-        "analysis".into(),
-        JsonValue::String("transient_dynamic_newmark".into()),
-    );
-    m.insert("model".into(), JsonValue::String(model_name.into()));
-    m.insert("material".into(), JsonValue::String(mat.id.clone()));
-    m.insert("nodes".into(), JsonValue::Number(mesh.num_nodes() as f64));
-    m.insert("elements".into(), JsonValue::Number(mesh.num_elements() as f64));
-    m.insert("duration_s".into(), JsonValue::Number(round6(td.duration_s)));
-    m.insert("dt_s".into(), JsonValue::Number(round6(td.dt_s)));
-    m.insert("damping_ratio".into(), JsonValue::Number(round6(td.damping_ratio)));
-    m.insert(
-        "load_profile".into(),
-        JsonValue::String(td.load_profile_name.clone()),
-    );
-    m.insert("peak_time_s".into(), JsonValue::Number(round6(td.peak_time_s)));
-    m.insert(
-        "peak_displacement_mm".into(),
-        JsonValue::Number(round6(td.peak_displacement_m * 1e3)),
-    );
-    m.insert(
-        "static_displacement_mm".into(),
-        JsonValue::Number(round6(td.static_displacement_m * 1e3)),
-    );
-    m.insert("daf".into(), JsonValue::Number(round4(td.daf)));
-    m.insert(
-        "rayleigh_alpha_m".into(),
-        JsonValue::Number(round6(td.rayleigh_alpha_m)),
-    );
-    m.insert(
-        "rayleigh_beta_k".into(),
-        JsonValue::Number(round6(td.rayleigh_beta_k)),
-    );
-    m.insert(
-        "peak_von_mises_mpa".into(),
-        JsonValue::Number(round4(td.peak_von_mises_pa * 1e-6)),
-    );
-    m.insert(
-        "min_safety_factor".into(),
-        JsonValue::Number(round4(td.min_safety_factor)),
-    );
+    j_str(&mut m, "schema", "voigt.report.v1");
+    j_str(&mut m, "analysis", "transient_dynamic_newmark");
+    j_val(&mut m, "model", JsonValue::String(model_name.into()));
+    j_str(&mut m, "material", &mat.id);
+    j_num(&mut m, "nodes", mesh.num_nodes() as f64);
+    j_num(&mut m, "elements", mesh.num_elements() as f64);
+    j_r6(&mut m, "duration_s", td.duration_s);
+    j_r6(&mut m, "dt_s", td.dt_s);
+    j_r6(&mut m, "damping_ratio", td.damping_ratio);
+    j_str(&mut m, "load_profile", &td.load_profile_name);
+    j_r6(&mut m, "peak_time_s", td.peak_time_s);
+    j_r6(&mut m, "peak_displacement_mm", td.peak_displacement_m * 1e3);
+    j_r6(&mut m, "static_displacement_mm", td.static_displacement_m * 1e3);
+    j_r4(&mut m, "daf", td.daf);
+    j_r6(&mut m, "rayleigh_alpha_m", td.rayleigh_alpha_m);
+    j_r6(&mut m, "rayleigh_beta_k", td.rayleigh_beta_k);
+    j_r4(&mut m, "peak_von_mises_mpa", td.peak_von_mises_pa * 1e-6);
+    j_r4(&mut m, "min_safety_factor", td.min_safety_factor);
     let hist: Vec<JsonValue> = td
         .time_history
         .iter()
         .map(|s| {
             let mut sm = BTreeMap::new();
-            sm.insert("step".into(), JsonValue::Number(s.step as f64));
-            sm.insert("time_s".into(), JsonValue::Number(round6(s.time_s)));
-            sm.insert("load_scale".into(), JsonValue::Number(round4(s.load_scale)));
-            sm.insert(
-                "max_displacement_mm".into(),
-                JsonValue::Number(round6(s.max_displacement_m * 1e3)),
-            );
-            sm.insert(
-                "probe_displacement_mm".into(),
-                JsonValue::Number(round6(s.probe_displacement_m * 1e3)),
-            );
-            sm.insert(
-                "kinetic_energy_j".into(),
-                JsonValue::Number(round6(s.kinetic_energy_j)),
-            );
-            sm.insert(
-                "strain_energy_j".into(),
-                JsonValue::Number(round6(s.strain_energy_j)),
-            );
-            sm.insert(
-                "total_energy_j".into(),
-                JsonValue::Number(round6(s.total_energy_j)),
-            );
+            j_num(&mut sm, "step", s.step as f64);
+            j_r6(&mut sm, "time_s", s.time_s);
+            j_r4(&mut sm, "load_scale", s.load_scale);
+            j_r6(&mut sm, "max_displacement_mm", s.max_displacement_m * 1e3);
+            j_r6(&mut sm, "probe_displacement_mm", s.probe_displacement_m * 1e3);
+            j_r6(&mut sm, "kinetic_energy_j", s.kinetic_energy_j);
+            j_r6(&mut sm, "strain_energy_j", s.strain_energy_j);
+            j_r6(&mut sm, "total_energy_j", s.total_energy_j);
             JsonValue::Object(sm)
         })
         .collect();
-    m.insert("time_history".into(), JsonValue::Array(hist));
+    j_val(&mut m, "time_history", JsonValue::Array(hist));
     let mut ts_sum = BTreeMap::new();
-    ts_sum.insert(
-        "waveform".into(),
-        JsonValue::String(td.load_profile_name.clone()),
-    );
-    ts_sum.insert("dt_s".into(), JsonValue::Number(round6(td.dt_s)));
-    ts_sum.insert("daf".into(), JsonValue::Number(round4(td.daf)));
-    ts_sum.insert(
-        "peak_time_s".into(),
-        JsonValue::Number(round6(td.peak_time_s)),
-    );
-    ts_sum.insert(
-        "peak_displacement_mm".into(),
-        JsonValue::Number(round6(td.peak_displacement_m * 1e3)),
-    );
-    m.insert("transient_structural".into(), JsonValue::Object(ts_sum));
-    m.insert("solver".into(), JsonValue::String(td.solver_name.clone()));
-    m.insert("solve_time_ms".into(), JsonValue::Number(round4(td.solve_time_ms)));
+    j_str(&mut ts_sum, "waveform", &td.load_profile_name);
+    j_r6(&mut ts_sum, "dt_s", td.dt_s);
+    j_r4(&mut ts_sum, "daf", td.daf);
+    j_r6(&mut ts_sum, "peak_time_s", td.peak_time_s);
+    j_r6(&mut ts_sum, "peak_displacement_mm", td.peak_displacement_m * 1e3);
+    j_val(&mut m, "transient_structural", JsonValue::Object(ts_sum));
+    j_str(&mut m, "solver", &td.solver_name);
+    j_r4(&mut m, "solve_time_ms", td.solve_time_ms);
     JsonValue::Object(m)
 }
 
@@ -965,58 +713,37 @@ pub fn harmonic_result_to_json(
     hm: &HarmonicResult,
 ) -> JsonValue {
     let mut m = BTreeMap::new();
-    m.insert("schema".into(), JsonValue::String("voigt.report.v1".into()));
-    m.insert("analysis".into(), JsonValue::String("harmonic_frf".into()));
-    m.insert("model".into(), JsonValue::String(model_name.into()));
-    m.insert("material".into(), JsonValue::String(mat.id.clone()));
-    m.insert("nodes".into(), JsonValue::Number(mesh.num_nodes() as f64));
-    m.insert("elements".into(), JsonValue::Number(mesh.num_elements() as f64));
-    m.insert("damping_ratio".into(), JsonValue::Number(round6(hm.damping_ratio)));
-    m.insert("peak_freq_hz".into(), JsonValue::Number(round4(hm.peak_freq_hz)));
-    m.insert(
-        "peak_amplitude_mm".into(),
-        JsonValue::Number(round6(hm.peak_amplitude_m * 1e3)),
-    );
-    m.insert(
-        "static_amplitude_mm".into(),
-        JsonValue::Number(round6(hm.static_amplitude_m * 1e3)),
-    );
-    m.insert(
-        "peak_amplification_q".into(),
-        JsonValue::Number(round4(hm.peak_amplification_q)),
-    );
-    m.insert(
-        "modal_frequencies_hz".into(),
-        JsonValue::Array(
+    j_str(&mut m, "schema", "voigt.report.v1");
+    j_str(&mut m, "analysis", "harmonic_frf");
+    j_val(&mut m, "model", JsonValue::String(model_name.into()));
+    j_str(&mut m, "material", &mat.id);
+    j_num(&mut m, "nodes", mesh.num_nodes() as f64);
+    j_num(&mut m, "elements", mesh.num_elements() as f64);
+    j_r6(&mut m, "damping_ratio", hm.damping_ratio);
+    j_r4(&mut m, "peak_freq_hz", hm.peak_freq_hz);
+    j_r6(&mut m, "peak_amplitude_mm", hm.peak_amplitude_m * 1e3);
+    j_r6(&mut m, "static_amplitude_mm", hm.static_amplitude_m * 1e3);
+    j_r4(&mut m, "peak_amplification_q", hm.peak_amplification_q);
+    j_val(&mut m, "modal_frequencies_hz", JsonValue::Array(
             hm.modal_frequencies_hz
                 .iter()
                 .map(|&f| JsonValue::Number(round4(f)))
                 .collect(),
-        ),
-    );
+        ));
     let sweep_arr: Vec<JsonValue> = hm
         .sweep
         .iter()
         .map(|p| {
             let mut pm = BTreeMap::new();
-            pm.insert("freq_hz".into(), JsonValue::Number(round4(p.freq_hz)));
-            pm.insert(
-                "max_amplitude_mm".into(),
-                JsonValue::Number(round6(p.max_amplitude_m * 1e3)),
-            );
-            pm.insert(
-                "probe_phase_deg".into(),
-                JsonValue::Number(round4(p.probe_phase_deg)),
-            );
-            pm.insert(
-                "amplification".into(),
-                JsonValue::Number(round4(p.dynamic_amplification)),
-            );
+            j_r4(&mut pm, "freq_hz", p.freq_hz);
+            j_r6(&mut pm, "max_amplitude_mm", p.max_amplitude_m * 1e3);
+            j_r4(&mut pm, "probe_phase_deg", p.probe_phase_deg);
+            j_r4(&mut pm, "amplification", p.dynamic_amplification);
             JsonValue::Object(pm)
         })
         .collect();
-    m.insert("frf_sweep".into(), JsonValue::Array(sweep_arr));
-    m.insert("solve_time_ms".into(), JsonValue::Number(round4(hm.solve_time_ms)));
+    j_val(&mut m, "frf_sweep", JsonValue::Array(sweep_arr));
+    j_r4(&mut m, "solve_time_ms", hm.solve_time_ms);
     JsonValue::Object(m)
 }
 
@@ -1028,133 +755,64 @@ pub fn random_vib_result_to_json(
     rv: &RandomVibResult,
 ) -> JsonValue {
     let mut m = BTreeMap::new();
-    m.insert("schema".into(), JsonValue::String("voigt.report.v1".into()));
-    m.insert(
-        "analysis".into(),
-        JsonValue::String("random_vibration_psd".into()),
-    );
-    m.insert("model".into(), JsonValue::String(model_name.into()));
-    m.insert("material".into(), JsonValue::String(mat.id.clone()));
-    m.insert("nodes".into(), JsonValue::Number(mesh.num_nodes() as f64));
-    m.insert(
-        "elements".into(),
-        JsonValue::Number(mesh.num_elements() as f64),
-    );
-    m.insert("damping_ratio".into(), JsonValue::Number(round4(rv.damping_ratio)));
-    m.insert("input_grms".into(), JsonValue::Number(round4(rv.input_grms)));
-    m.insert(
-        "max_disp_1sigma_mm".into(),
-        JsonValue::Number(round6(rv.max_disp_1sigma_m * 1e3)),
-    );
-    m.insert(
-        "max_disp_3sigma_mm".into(),
-        JsonValue::Number(round6(rv.max_disp_3sigma_m * 1e3)),
-    );
-    m.insert(
-        "max_accel_1sigma_g".into(),
-        JsonValue::Number(round4(rv.max_accel_1sigma_g)),
-    );
-    m.insert(
-        "max_accel_3sigma_g".into(),
-        JsonValue::Number(round4(rv.max_accel_3sigma_g)),
-    );
-    m.insert(
-        "max_vm_1sigma_mpa".into(),
-        JsonValue::Number(round4(rv.max_vm_1sigma_pa * 1e-6)),
-    );
-    m.insert(
-        "max_vm_3sigma_mpa".into(),
-        JsonValue::Number(round4(rv.max_vm_3sigma_pa * 1e-6)),
-    );
-    m.insert(
-        "total_mass_kg".into(),
-        JsonValue::Number(round6(rv.total_mass_kg)),
-    );
+    j_str(&mut m, "schema", "voigt.report.v1");
+    j_str(&mut m, "analysis", "random_vibration_psd");
+    j_val(&mut m, "model", JsonValue::String(model_name.into()));
+    j_str(&mut m, "material", &mat.id);
+    j_num(&mut m, "nodes", mesh.num_nodes() as f64);
+    j_num(&mut m, "elements", mesh.num_elements() as f64);
+    j_r4(&mut m, "damping_ratio", rv.damping_ratio);
+    j_r4(&mut m, "input_grms", rv.input_grms);
+    j_r6(&mut m, "max_disp_1sigma_mm", rv.max_disp_1sigma_m * 1e3);
+    j_r6(&mut m, "max_disp_3sigma_mm", rv.max_disp_3sigma_m * 1e3);
+    j_r4(&mut m, "max_accel_1sigma_g", rv.max_accel_1sigma_g);
+    j_r4(&mut m, "max_accel_3sigma_g", rv.max_accel_3sigma_g);
+    j_r4(&mut m, "max_vm_1sigma_mpa", rv.max_vm_1sigma_pa * 1e-6);
+    j_r4(&mut m, "max_vm_3sigma_mpa", rv.max_vm_3sigma_pa * 1e-6);
+    j_r6(&mut m, "total_mass_kg", rv.total_mass_kg);
 
     let mut st = BTreeMap::new();
-    st.insert(
-        "duration_s".into(),
-        JsonValue::Number(round4(rv.steinberg.duration_s)),
-    );
-    st.insert(
-        "zero_crossing_hz".into(),
-        JsonValue::Number(round4(rv.steinberg.zero_crossing_hz)),
-    );
-    st.insert(
-        "total_cycles".into(),
-        JsonValue::Number(rv.steinberg.total_cycles.round()),
-    );
-    st.insert(
-        "damage_1sigma".into(),
-        JsonValue::Number(round6(rv.steinberg.damage_1sigma)),
-    );
-    st.insert(
-        "damage_2sigma".into(),
-        JsonValue::Number(round6(rv.steinberg.damage_2sigma)),
-    );
-    st.insert(
-        "damage_3sigma".into(),
-        JsonValue::Number(round6(rv.steinberg.damage_3sigma)),
-    );
-    st.insert(
-        "total_damage".into(),
-        JsonValue::Number(round6(rv.steinberg.total_damage)),
-    );
-    st.insert("passes".into(), JsonValue::Bool(rv.steinberg.passes));
-    st.insert(
-        "fos_3sigma".into(),
-        JsonValue::Number(round4(rv.steinberg.fos_3sigma)),
-    );
-    m.insert("steinberg_fatigue".into(), JsonValue::Object(st));
+    j_r4(&mut st, "duration_s", rv.steinberg.duration_s);
+    j_r4(&mut st, "zero_crossing_hz", rv.steinberg.zero_crossing_hz);
+    j_num(&mut st, "total_cycles", rv.steinberg.total_cycles.round());
+    j_r6(&mut st, "damage_1sigma", rv.steinberg.damage_1sigma);
+    j_r6(&mut st, "damage_2sigma", rv.steinberg.damage_2sigma);
+    j_r6(&mut st, "damage_3sigma", rv.steinberg.damage_3sigma);
+    j_r6(&mut st, "total_damage", rv.steinberg.total_damage);
+    j_bool(&mut st, "passes", rv.steinberg.passes);
+    j_r4(&mut st, "fos_3sigma", rv.steinberg.fos_3sigma);
+    j_val(&mut m, "steinberg_fatigue", JsonValue::Object(st));
 
     let mp_arr: Vec<JsonValue> = rv
         .modal_participation
         .iter()
         .map(|mp| {
             let mut mm = BTreeMap::new();
-            mm.insert("mode".into(), JsonValue::Number(mp.mode_number as f64));
-            mm.insert("freq_hz".into(), JsonValue::Number(round4(mp.freq_hz)));
-            mm.insert("gamma".into(), JsonValue::Number(round6(mp.gamma)));
-            mm.insert(
-                "effective_mass_kg".into(),
-                JsonValue::Number(round6(mp.effective_mass_kg)),
-            );
-            mm.insert(
-                "mass_fraction".into(),
-                JsonValue::Number(round4(mp.mass_fraction)),
-            );
+            j_num(&mut mm, "mode", mp.mode_number as f64);
+            j_r4(&mut mm, "freq_hz", mp.freq_hz);
+            j_r6(&mut mm, "gamma", mp.gamma);
+            j_r6(&mut mm, "effective_mass_kg", mp.effective_mass_kg);
+            j_r4(&mut mm, "mass_fraction", mp.mass_fraction);
             JsonValue::Object(mm)
         })
         .collect();
-    m.insert("modal_participation".into(), JsonValue::Array(mp_arr));
+    j_val(&mut m, "modal_participation", JsonValue::Array(mp_arr));
 
     let psd_arr: Vec<JsonValue> = rv
         .response_psd
         .iter()
         .map(|p| {
             let mut pm = BTreeMap::new();
-            pm.insert("freq_hz".into(), JsonValue::Number(round4(p.freq_hz)));
-            pm.insert(
-                "input_accel_g2_hz".into(),
-                JsonValue::Number(round6(p.input_accel_g2_hz)),
-            );
-            pm.insert(
-                "resp_accel_g2_hz".into(),
-                JsonValue::Number(round6(p.resp_accel_g2_hz)),
-            );
-            pm.insert(
-                "resp_disp_mm2_hz".into(),
-                JsonValue::Number(round6(p.resp_disp_m2_hz * 1e6)),
-            );
-            pm.insert(
-                "resp_vm_mpa2_hz".into(),
-                JsonValue::Number(round6(p.resp_vm_mpa2_hz)),
-            );
+            j_r4(&mut pm, "freq_hz", p.freq_hz);
+            j_r6(&mut pm, "input_accel_g2_hz", p.input_accel_g2_hz);
+            j_r6(&mut pm, "resp_accel_g2_hz", p.resp_accel_g2_hz);
+            j_r6(&mut pm, "resp_disp_mm2_hz", p.resp_disp_m2_hz * 1e6);
+            j_r6(&mut pm, "resp_vm_mpa2_hz", p.resp_vm_mpa2_hz);
             JsonValue::Object(pm)
         })
         .collect();
-    m.insert("response_psd".into(), JsonValue::Array(psd_arr));
-    m.insert("solve_time_ms".into(), JsonValue::Number(round4(rv.solve_time_ms)));
+    j_val(&mut m, "response_psd", JsonValue::Array(psd_arr));
+    j_r4(&mut m, "solve_time_ms", rv.solve_time_ms);
     JsonValue::Object(m)
 }
 
@@ -1181,82 +839,43 @@ pub fn vtu_fields_from_spectrum(rs: &ResponseSpectrumResult) -> VtuFields {
 /// Serialize a 3D Response Spectrum Analysis (`SRSS` / `CQC`) summary payload into JSON.
 pub fn response_spectrum_summary_json(rs: &ResponseSpectrumResult) -> JsonValue {
     let mut m = BTreeMap::new();
-    m.insert("method".into(), JsonValue::String(rs.method.as_str().into()));
-    m.insert(
-        "damping_ratio".into(),
-        JsonValue::Number(round4(rs.damping_ratio)),
-    );
-    m.insert(
-        "excitation_dir".into(),
-        JsonValue::Array(vec![
+    j_val(&mut m, "method", JsonValue::String(rs.method.as_str().into()));
+    j_r4(&mut m, "damping_ratio", rs.damping_ratio);
+    j_val(&mut m, "excitation_dir", JsonValue::Array(vec![
             JsonValue::Number(round4(rs.excitation_dir.x)),
             JsonValue::Number(round4(rs.excitation_dir.y)),
             JsonValue::Number(round4(rs.excitation_dir.z)),
-        ]),
-    );
-    m.insert("base_shear_n".into(), JsonValue::Number(round4(rs.base_shear_n)));
-    m.insert(
-        "max_displacement_mm".into(),
-        JsonValue::Number(round6(rs.max_disp_m * 1e3)),
-    );
-    m.insert(
-        "max_von_mises_mpa".into(),
-        JsonValue::Number(round4(rs.max_von_mises_pa * 1e-6)),
-    );
-    m.insert(
-        "min_safety_factor".into(),
-        JsonValue::Number(round4(rs.min_safety_factor)),
-    );
-    m.insert(
-        "cumulative_dir_mass_ratio".into(),
-        JsonValue::Number(round4(rs.cumulative_dir_mass_ratio)),
-    );
-    m.insert(
-        "modal_mass_90pct_pass".into(),
-        JsonValue::Bool(rs.modal_mass_90pct_pass),
-    );
-    m.insert(
-        "cumulative_mass_ratios_xyz".into(),
-        JsonValue::Array(
+        ]));
+    j_r4(&mut m, "base_shear_n", rs.base_shear_n);
+    j_r6(&mut m, "max_displacement_mm", rs.max_disp_m * 1e3);
+    j_r4(&mut m, "max_von_mises_mpa", rs.max_von_mises_pa * 1e-6);
+    j_r4(&mut m, "min_safety_factor", rs.min_safety_factor);
+    j_r4(&mut m, "cumulative_dir_mass_ratio", rs.cumulative_dir_mass_ratio);
+    j_bool(&mut m, "modal_mass_90pct_pass", rs.modal_mass_90pct_pass);
+    j_val(&mut m, "cumulative_mass_ratios_xyz", JsonValue::Array(
             rs.modal_result
                 .cumulative_mass_ratios
                 .iter()
                 .map(|&v| JsonValue::Number(round4(v)))
                 .collect(),
-        ),
-    );
+        ));
     let modes_arr: Vec<JsonValue> = rs
         .mode_responses
         .iter()
         .map(|mr| {
             let mut mm = BTreeMap::new();
-            mm.insert("mode".into(), JsonValue::Number(mr.mode_number as f64));
-            mm.insert("freq_hz".into(), JsonValue::Number(round4(mr.freq_hz)));
-            mm.insert("gamma".into(), JsonValue::Number(round6(mr.gamma)));
-            mm.insert(
-                "effective_mass_kg".into(),
-                JsonValue::Number(round6(mr.effective_mass_kg)),
-            );
-            mm.insert(
-                "mass_fraction".into(),
-                JsonValue::Number(round4(mr.mass_fraction)),
-            );
-            mm.insert(
-                "spectral_accel_g".into(),
-                JsonValue::Number(round4(mr.spectral_accel_g)),
-            );
-            mm.insert(
-                "modal_base_shear_n".into(),
-                JsonValue::Number(round4(mr.modal_base_shear_n)),
-            );
-            mm.insert(
-                "max_modal_disp_mm".into(),
-                JsonValue::Number(round6(mr.max_modal_disp_m * 1e3)),
-            );
+            j_num(&mut mm, "mode", mr.mode_number as f64);
+            j_r4(&mut mm, "freq_hz", mr.freq_hz);
+            j_r6(&mut mm, "gamma", mr.gamma);
+            j_r6(&mut mm, "effective_mass_kg", mr.effective_mass_kg);
+            j_r4(&mut mm, "mass_fraction", mr.mass_fraction);
+            j_r4(&mut mm, "spectral_accel_g", mr.spectral_accel_g);
+            j_r4(&mut mm, "modal_base_shear_n", mr.modal_base_shear_n);
+            j_r6(&mut mm, "max_modal_disp_mm", mr.max_modal_disp_m * 1e3);
             JsonValue::Object(mm)
         })
         .collect();
-    m.insert("modes".into(), JsonValue::Array(modes_arr));
+    j_val(&mut m, "modes", JsonValue::Array(modes_arr));
     JsonValue::Object(m)
 }
 
@@ -1268,30 +887,15 @@ pub fn response_spectrum_result_to_json(
     rs: &ResponseSpectrumResult,
 ) -> JsonValue {
     let mut m = BTreeMap::new();
-    m.insert("schema".into(), JsonValue::String("voigt.report.v1".into()));
-    m.insert(
-        "analysis".into(),
-        JsonValue::String("response_spectrum".into()),
-    );
-    m.insert("model".into(), JsonValue::String(model_name.into()));
-    m.insert("material".into(), JsonValue::String(mat.id.clone()));
-    m.insert("nodes".into(), JsonValue::Number(mesh.num_nodes() as f64));
-    m.insert(
-        "elements".into(),
-        JsonValue::Number(mesh.num_elements() as f64),
-    );
-    m.insert(
-        "total_mass_kg".into(),
-        JsonValue::Number(round6(rs.modal_result.total_mass_kg)),
-    );
-    m.insert(
-        "response_spectrum".into(),
-        response_spectrum_summary_json(rs),
-    );
-    m.insert(
-        "solve_time_ms".into(),
-        JsonValue::Number(round4(rs.total_time_ms)),
-    );
+    j_str(&mut m, "schema", "voigt.report.v1");
+    j_str(&mut m, "analysis", "response_spectrum");
+    j_val(&mut m, "model", JsonValue::String(model_name.into()));
+    j_str(&mut m, "material", &mat.id);
+    j_num(&mut m, "nodes", mesh.num_nodes() as f64);
+    j_num(&mut m, "elements", mesh.num_elements() as f64);
+    j_r6(&mut m, "total_mass_kg", rs.modal_result.total_mass_kg);
+    j_val(&mut m, "response_spectrum", response_spectrum_summary_json(rs));
+    j_r4(&mut m, "solve_time_ms", rs.total_time_ms);
     JsonValue::Object(m)
 }
 
@@ -1305,53 +909,23 @@ pub fn attach_scl_json(report: &mut JsonValue, scls: &[StressLinearizationResult
             .iter()
             .map(|s| {
                 let mut sm = BTreeMap::new();
-                sm.insert("name".into(), JsonValue::String(s.name.clone()));
-                sm.insert(
-                    "thickness_mm".into(),
-                    JsonValue::Number(round4(s.thickness_m * 1e3)),
-                );
-                sm.insert("samples".into(), JsonValue::Number(s.num_samples as f64));
-                sm.insert(
-                    "membrane_pm_mpa".into(),
-                    JsonValue::Number(round4(s.membrane_vm_mpa)),
-                );
-                sm.insert(
-                    "bending_pb_mpa".into(),
-                    JsonValue::Number(round4(s.bending_vm_mpa)),
-                );
-                sm.insert(
-                    "pm_plus_pb_p0_mpa".into(),
-                    JsonValue::Number(round4(s.membrane_plus_bending_p0_mpa)),
-                );
-                sm.insert(
-                    "pm_plus_pb_p1_mpa".into(),
-                    JsonValue::Number(round4(s.membrane_plus_bending_p1_mpa)),
-                );
-                sm.insert(
-                    "pm_plus_pb_max_mpa".into(),
-                    JsonValue::Number(round4(s.membrane_plus_bending_max_mpa)),
-                );
-                sm.insert(
-                    "peak_f_mpa".into(),
-                    JsonValue::Number(round4(s.peak_vm_mpa)),
-                );
-                sm.insert(
-                    "allowable_sm_mpa".into(),
-                    JsonValue::Number(round4(s.allowable_sm_mpa)),
-                );
-                sm.insert(
-                    "membrane_fos".into(),
-                    JsonValue::Number(round4(s.membrane_fos)),
-                );
-                sm.insert(
-                    "membrane_bending_fos".into(),
-                    JsonValue::Number(round4(s.membrane_bending_fos)),
-                );
-                sm.insert("asme_passes".into(), JsonValue::Bool(s.asme_passes));
+                j_str(&mut sm, "name", &s.name);
+                j_r4(&mut sm, "thickness_mm", s.thickness_m * 1e3);
+                j_num(&mut sm, "samples", s.num_samples as f64);
+                j_r4(&mut sm, "membrane_pm_mpa", s.membrane_vm_mpa);
+                j_r4(&mut sm, "bending_pb_mpa", s.bending_vm_mpa);
+                j_r4(&mut sm, "pm_plus_pb_p0_mpa", s.membrane_plus_bending_p0_mpa);
+                j_r4(&mut sm, "pm_plus_pb_p1_mpa", s.membrane_plus_bending_p1_mpa);
+                j_r4(&mut sm, "pm_plus_pb_max_mpa", s.membrane_plus_bending_max_mpa);
+                j_r4(&mut sm, "peak_f_mpa", s.peak_vm_mpa);
+                j_r4(&mut sm, "allowable_sm_mpa", s.allowable_sm_mpa);
+                j_r4(&mut sm, "membrane_fos", s.membrane_fos);
+                j_r4(&mut sm, "membrane_bending_fos", s.membrane_bending_fos);
+                j_bool(&mut sm, "asme_passes", s.asme_passes);
                 JsonValue::Object(sm)
             })
             .collect();
-        map.insert("stress_linearization".into(), JsonValue::Array(arr));
+        j_val(map, "stress_linearization", JsonValue::Array(arr));
     }
 }
 
@@ -1362,140 +936,77 @@ pub fn attach_submodel_json(report: &mut JsonValue, sub: Option<&SubmodelResult>
     };
     if let JsonValue::Object(map) = report {
         let mut sm = BTreeMap::new();
-        sm.insert(
-            "elements".into(),
-            JsonValue::Number(s.sub_mesh.num_elements() as f64),
-        );
-        sm.insert(
-            "nodes".into(),
-            JsonValue::Number(s.sub_mesh.num_nodes() as f64),
-        );
-        sm.insert(
-            "cut_boundary_faces".into(),
-            JsonValue::Number(s.cut_boundary_faces as f64),
-        );
-        sm.insert(
-            "cut_boundary_nodes".into(),
-            JsonValue::Number(s.cut_boundary_nodes as f64),
-        );
-        sm.insert(
-            "max_cut_disp_mismatch_mm".into(),
-            JsonValue::Number(round6(s.max_cut_disp_mismatch_m * 1e3)),
-        );
-        sm.insert(
-            "global_max_von_mises_mpa".into(),
-            JsonValue::Number(round4(s.global_max_von_mises * 1e-6)),
-        );
-        sm.insert(
-            "submodel_max_von_mises_mpa".into(),
-            JsonValue::Number(round4(s.submodel_max_von_mises * 1e-6)),
-        );
-        sm.insert(
-            "submodel_min_safety_factor".into(),
-            JsonValue::Number(round4(s.static_result.min_safety_factor)),
-        );
-        sm.insert(
-            "submodel_zz_error_pct".into(),
-            JsonValue::Number(round4(s.static_result.zz_error_pct)),
-        );
-        map.insert("submodel".into(), JsonValue::Object(sm));
+        j_num(&mut sm, "elements", s.sub_mesh.num_elements() as f64);
+        j_num(&mut sm, "nodes", s.sub_mesh.num_nodes() as f64);
+        j_num(&mut sm, "cut_boundary_faces", s.cut_boundary_faces as f64);
+        j_num(&mut sm, "cut_boundary_nodes", s.cut_boundary_nodes as f64);
+        j_r6(&mut sm, "max_cut_disp_mismatch_mm", s.max_cut_disp_mismatch_m * 1e3);
+        j_r4(&mut sm, "global_max_von_mises_mpa", s.global_max_von_mises * 1e-6);
+        j_r4(&mut sm, "submodel_max_von_mises_mpa", s.submodel_max_von_mises * 1e-6);
+        j_r4(&mut sm, "submodel_min_safety_factor", s.static_result.min_safety_factor);
+        j_r4(&mut sm, "submodel_zz_error_pct", s.static_result.zz_error_pct);
+        j_val(map, "submodel", JsonValue::Object(sm));
     }
 }
 
 /// Serialize a Classical Laminate Theory (CLT) + First-Ply Failure audit into JSON.
 pub fn laminate_audit_to_json(la: &LaminateAudit) -> JsonValue {
     let mut m = BTreeMap::new();
-    m.insert(
-        "base_material".into(),
-        JsonValue::String(la.base_material_id.clone()),
-    );
-    m.insert("num_plies".into(), JsonValue::Number(la.num_plies as f64));
-    m.insert(
-        "full_angles_deg".into(),
-        JsonValue::Array(
+    j_str(&mut m, "base_material", &la.base_material_id);
+    j_num(&mut m, "num_plies", la.num_plies as f64);
+    j_val(&mut m, "full_angles_deg", JsonValue::Array(
             la.full_angles_deg
                 .iter()
                 .map(|&a| JsonValue::Number(round4(a)))
                 .collect(),
-        ),
-    );
-    m.insert(
-        "total_thickness_mm".into(),
-        JsonValue::Number(round4(la.total_thickness_mm)),
-    );
-    m.insert("is_symmetric".into(), JsonValue::Bool(la.is_symmetric));
-    m.insert("is_balanced".into(), JsonValue::Bool(la.is_balanced));
-    m.insert(
-        "b_coupling_norm".into(),
-        JsonValue::Number(round6(la.b_coupling_norm)),
-    );
+        ));
+    j_r4(&mut m, "total_thickness_mm", la.total_thickness_mm);
+    j_bool(&mut m, "is_symmetric", la.is_symmetric);
+    j_bool(&mut m, "is_balanced", la.is_balanced);
+    j_r6(&mut m, "b_coupling_norm", la.b_coupling_norm);
 
     let mut eff = BTreeMap::new();
-    eff.insert("ex_gpa".into(), JsonValue::Number(round4(la.ex_eff_gpa)));
-    eff.insert("ey_gpa".into(), JsonValue::Number(round4(la.ey_eff_gpa)));
-    eff.insert("gxy_gpa".into(), JsonValue::Number(round4(la.gxy_eff_gpa)));
-    eff.insert("nu_xy".into(), JsonValue::Number(round4(la.nu_xy_eff)));
-    m.insert("effective_engineering_constants".into(), JsonValue::Object(eff));
+    j_r4(&mut eff, "ex_gpa", la.ex_eff_gpa);
+    j_r4(&mut eff, "ey_gpa", la.ey_eff_gpa);
+    j_r4(&mut eff, "gxy_gpa", la.gxy_eff_gpa);
+    j_r4(&mut eff, "nu_xy", la.nu_xy_eff);
+    j_val(&mut m, "effective_engineering_constants", JsonValue::Object(eff));
 
     let mut abd = BTreeMap::new();
-    abd.insert(
-        "a11_n_per_mm".into(),
-        JsonValue::Number(round4(la.a11_n_per_mm)),
-    );
-    abd.insert(
-        "a22_n_per_mm".into(),
-        JsonValue::Number(round4(la.a22_n_per_mm)),
-    );
-    abd.insert("d11_n_mm".into(), JsonValue::Number(round4(la.d11_n_mm)));
-    abd.insert("d22_n_mm".into(), JsonValue::Number(round4(la.d22_n_mm)));
-    m.insert("abd_summary".into(), JsonValue::Object(abd));
+    j_r4(&mut abd, "a11_n_per_mm", la.a11_n_per_mm);
+    j_r4(&mut abd, "a22_n_per_mm", la.a22_n_per_mm);
+    j_r4(&mut abd, "d11_n_mm", la.d11_n_mm);
+    j_r4(&mut abd, "d22_n_mm", la.d22_n_mm);
+    j_val(&mut m, "abd_summary", JsonValue::Object(abd));
 
     let mut fpf = BTreeMap::new();
-    fpf.insert("ply_index".into(), JsonValue::Number(la.fpf_ply_index as f64));
-    fpf.insert("angle_deg".into(), JsonValue::Number(round4(la.fpf_angle_deg)));
-    fpf.insert(
-        "reserve_factor".into(),
-        JsonValue::Number(round4(la.fpf_reserve_factor)),
-    );
-    fpf.insert(
-        "max_stress_rf".into(),
-        JsonValue::Number(round4(la.fpf_max_stress_rf)),
-    );
-    fpf.insert(
-        "tsai_wu_index".into(),
-        JsonValue::Number(round4(la.fpf_tsai_wu_index)),
-    );
-    fpf.insert("mode".into(), JsonValue::String(la.fpf_mode.clone()));
-    fpf.insert(
-        "critical_node".into(),
-        JsonValue::Number(la.critical_node as f64),
-    );
-    m.insert("first_ply_failure".into(), JsonValue::Object(fpf));
+    j_num(&mut fpf, "ply_index", la.fpf_ply_index as f64);
+    j_r4(&mut fpf, "angle_deg", la.fpf_angle_deg);
+    j_r4(&mut fpf, "reserve_factor", la.fpf_reserve_factor);
+    j_r4(&mut fpf, "max_stress_rf", la.fpf_max_stress_rf);
+    j_r4(&mut fpf, "tsai_wu_index", la.fpf_tsai_wu_index);
+    j_str(&mut fpf, "mode", &la.fpf_mode);
+    j_num(&mut fpf, "critical_node", la.critical_node as f64);
+    j_val(&mut m, "first_ply_failure", JsonValue::Object(fpf));
 
     let plies_arr: Vec<JsonValue> = la
         .plies
         .iter()
         .map(|p| {
             let mut pm = BTreeMap::new();
-            pm.insert("ply".into(), JsonValue::Number(p.ply_index as f64));
-            pm.insert("angle_deg".into(), JsonValue::Number(round4(p.angle_deg)));
-            pm.insert("sigma_1_mpa".into(), JsonValue::Number(round4(p.sigma_1_mpa)));
-            pm.insert("sigma_2_mpa".into(), JsonValue::Number(round4(p.sigma_2_mpa)));
-            pm.insert("tau_12_mpa".into(), JsonValue::Number(round4(p.tau_12_mpa)));
-            pm.insert(
-                "tsai_wu_index".into(),
-                JsonValue::Number(round4(p.tsai_wu_index)),
-            );
-            pm.insert("tsai_wu_rf".into(), JsonValue::Number(round4(p.tsai_wu_rf)));
-            pm.insert(
-                "max_stress_rf".into(),
-                JsonValue::Number(round4(p.max_stress_rf)),
-            );
-            pm.insert("mode".into(), JsonValue::String(p.dominant_mode.clone()));
+            j_num(&mut pm, "ply", p.ply_index as f64);
+            j_r4(&mut pm, "angle_deg", p.angle_deg);
+            j_r4(&mut pm, "sigma_1_mpa", p.sigma_1_mpa);
+            j_r4(&mut pm, "sigma_2_mpa", p.sigma_2_mpa);
+            j_r4(&mut pm, "tau_12_mpa", p.tau_12_mpa);
+            j_r4(&mut pm, "tsai_wu_index", p.tsai_wu_index);
+            j_r4(&mut pm, "tsai_wu_rf", p.tsai_wu_rf);
+            j_r4(&mut pm, "max_stress_rf", p.max_stress_rf);
+            j_str(&mut pm, "mode", &p.dominant_mode);
             JsonValue::Object(pm)
         })
         .collect();
-    m.insert("plies".into(), JsonValue::Array(plies_arr));
+    j_val(&mut m, "plies", JsonValue::Array(plies_arr));
     JsonValue::Object(m)
 }
 
@@ -1505,98 +1016,50 @@ pub fn attach_laminate_json(report: &mut JsonValue, la: Option<&LaminateAudit>) 
         return;
     };
     if let JsonValue::Object(map) = report {
-        map.insert("laminate_audit".into(), laminate_audit_to_json(audit));
+        j_val(map, "laminate_audit", laminate_audit_to_json(audit));
     }
 }
 
 /// Serialize a Linear Elastic Fracture Mechanics (LEFM) & Paris crack-growth result into JSON.
 pub fn fracture_result_to_json(fr: &FractureResult) -> JsonValue {
     let mut m = BTreeMap::new();
-    m.insert(
-        "crack_type".into(),
-        JsonValue::String(fr.crack_type.as_str().into()),
-    );
-    m.insert(
-        "sigma_max_mpa".into(),
-        JsonValue::Number(round4(fr.sigma_max_mpa)),
-    );
-    m.insert(
-        "delta_sigma_mpa".into(),
-        JsonValue::Number(round4(fr.delta_sigma_mpa)),
-    );
-    m.insert(
-        "stress_ratio_r".into(),
-        JsonValue::Number(round4(fr.stress_ratio_r)),
-    );
-    m.insert(
-        "initial_crack_mm".into(),
-        JsonValue::Number(round4(fr.initial_crack_mm)),
-    );
-    m.insert("width_mm".into(), JsonValue::Number(round4(fr.width_mm)));
-    m.insert(
-        "geometry_factor_y0".into(),
-        JsonValue::Number(round4(fr.geometry_factor_y0)),
-    );
+    j_val(&mut m, "crack_type", JsonValue::String(fr.crack_type.as_str().into()));
+    j_r4(&mut m, "sigma_max_mpa", fr.sigma_max_mpa);
+    j_r4(&mut m, "delta_sigma_mpa", fr.delta_sigma_mpa);
+    j_r4(&mut m, "stress_ratio_r", fr.stress_ratio_r);
+    j_r4(&mut m, "initial_crack_mm", fr.initial_crack_mm);
+    j_r4(&mut m, "width_mm", fr.width_mm);
+    j_r4(&mut m, "geometry_factor_y0", fr.geometry_factor_y0);
     if let Some(yd) = fr.y_deep_point {
-        m.insert("y_deep_point".into(), JsonValue::Number(round4(yd)));
+        j_r4(&mut m, "y_deep_point", yd);
     }
     if let Some(ys) = fr.y_surface_point {
-        m.insert("y_surface_point".into(), JsonValue::Number(round4(ys)));
+        j_r4(&mut m, "y_surface_point", ys);
     }
-    m.insert(
-        "k_i_mpa_sqrt_m".into(),
-        JsonValue::Number(round4(fr.k_i_mpa_sqrt_m)),
-    );
-    m.insert(
-        "delta_k_0_mpa_sqrt_m".into(),
-        JsonValue::Number(round4(fr.delta_k_0_mpa_sqrt_m)),
-    );
-    m.insert(
-        "k_ic_mpa_sqrt_m".into(),
-        JsonValue::Number(round4(fr.k_ic_mpa_sqrt_m)),
-    );
-    m.insert(
-        "dk_th_mpa_sqrt_m".into(),
-        JsonValue::Number(round4(fr.dk_th_mpa_sqrt_m)),
-    );
-    m.insert("paris_c".into(), JsonValue::Number(fr.paris_c));
-    m.insert("paris_m".into(), JsonValue::Number(round4(fr.paris_m)));
-    m.insert(
-        "fracture_safety_factor".into(),
-        JsonValue::Number(round4(fr.fracture_safety_factor)),
-    );
-    m.insert(
-        "critical_crack_mm".into(),
-        JsonValue::Number(round4(fr.critical_crack_mm)),
-    );
-    m.insert("arrested".into(), JsonValue::Bool(fr.arrested));
-    m.insert("unstable_now".into(), JsonValue::Bool(fr.unstable_now));
-    m.insert(
-        "propagation_cycles".into(),
-        JsonValue::Number(fr.propagation_cycles.round()),
-    );
-    m.insert(
-        "inspection_interval_cycles".into(),
-        JsonValue::Number(fr.inspection_interval_cycles.round()),
-    );
+    j_r4(&mut m, "k_i_mpa_sqrt_m", fr.k_i_mpa_sqrt_m);
+    j_r4(&mut m, "delta_k_0_mpa_sqrt_m", fr.delta_k_0_mpa_sqrt_m);
+    j_r4(&mut m, "k_ic_mpa_sqrt_m", fr.k_ic_mpa_sqrt_m);
+    j_r4(&mut m, "dk_th_mpa_sqrt_m", fr.dk_th_mpa_sqrt_m);
+    j_num(&mut m, "paris_c", fr.paris_c);
+    j_r4(&mut m, "paris_m", fr.paris_m);
+    j_r4(&mut m, "fracture_safety_factor", fr.fracture_safety_factor);
+    j_r4(&mut m, "critical_crack_mm", fr.critical_crack_mm);
+    j_bool(&mut m, "arrested", fr.arrested);
+    j_bool(&mut m, "unstable_now", fr.unstable_now);
+    j_num(&mut m, "propagation_cycles", fr.propagation_cycles.round());
+    j_num(&mut m, "inspection_interval_cycles", fr.inspection_interval_cycles.round());
     let curve_arr: Vec<JsonValue> = fr
         .growth_curve
         .iter()
         .map(|p| {
             let mut pm = BTreeMap::new();
-            pm.insert("cycles".into(), JsonValue::Number(p.cycles.round()));
-            pm.insert(
-                "crack_length_mm".into(),
-                JsonValue::Number(round4(p.crack_length_mm)),
-            );
-            pm.insert(
-                "delta_k_mpa_sqrt_m".into(),
-                JsonValue::Number(round4(p.delta_k_mpa_sqrt_m)),
-            );
+            j_num(&mut pm, "cycles", p.cycles.round());
+            j_r4(&mut pm, "crack_length_mm", p.crack_length_mm);
+            j_r4(&mut pm, "delta_k_mpa_sqrt_m", p.delta_k_mpa_sqrt_m);
             JsonValue::Object(pm)
         })
         .collect();
-    m.insert("growth_curve".into(), JsonValue::Array(curve_arr));
+    j_val(&mut m, "growth_curve", JsonValue::Array(curve_arr));
     JsonValue::Object(m)
 }
 
@@ -1606,7 +1069,7 @@ pub fn attach_fracture_json(report: &mut JsonValue, fr: Option<&FractureResult>)
         return;
     };
     if let JsonValue::Object(map) = report {
-        map.insert("fracture_audit".into(), fracture_result_to_json(f));
+        j_val(map, "fracture_audit", fracture_result_to_json(f));
     }
 }
 
@@ -1621,43 +1084,28 @@ pub fn prestressed_modal_result_to_json(
         JsonValue::Object(map) => map,
         _ => BTreeMap::new(),
     };
-    m.insert("analysis".into(), JsonValue::String("prestressed_modal".into()));
-    m.insert(
-        "base_frequencies_hz".into(),
-        JsonValue::Array(
+    j_str(&mut m, "analysis", "prestressed_modal");
+    j_val(&mut m, "base_frequencies_hz", JsonValue::Array(
             pm.base_frequencies_hz
                 .iter()
                 .map(|&f| JsonValue::Number(round4(f)))
                 .collect(),
-        ),
-    );
-    m.insert(
-        "prestressed_frequencies_hz".into(),
-        JsonValue::Array(
+        ));
+    j_val(&mut m, "prestressed_frequencies_hz", JsonValue::Array(
             pm.prestressed_frequencies_hz
                 .iter()
                 .map(|&f| JsonValue::Number(round4(f)))
                 .collect(),
-        ),
-    );
-    m.insert(
-        "frequency_shift_pct".into(),
-        JsonValue::Array(
+        ));
+    j_val(&mut m, "frequency_shift_pct", JsonValue::Array(
             pm.frequency_shift_pct
                 .iter()
                 .map(|&p| JsonValue::Number(round4(p)))
                 .collect(),
-        ),
-    );
-    m.insert(
-        "preload_max_vm_mpa".into(),
-        JsonValue::Number(round4(pm.preload_static.max_von_mises * 1e-6)),
-    );
-    m.insert(
-        "preload_min_fos".into(),
-        JsonValue::Number(round4(pm.preload_static.min_safety_factor)),
-    );
-    m.insert("total_time_ms".into(), JsonValue::Number(round4(pm.total_time_ms)));
+        ));
+    j_r4(&mut m, "preload_max_vm_mpa", pm.preload_static.max_von_mises * 1e-6);
+    j_r4(&mut m, "preload_min_fos", pm.preload_static.min_safety_factor);
+    j_r4(&mut m, "total_time_ms", pm.total_time_ms);
     JsonValue::Object(m)
 }
 
@@ -1668,25 +1116,16 @@ pub fn attach_fatigue_json(report: &mut JsonValue, fatigue: Option<&FatigueResul
     };
     if let JsonValue::Object(map) = report {
         let mut fm = BTreeMap::new();
-        fm.insert("target_cycles".into(), JsonValue::Number(f.target_cycles));
-        fm.insert("stress_ratio_r".into(), JsonValue::Number(round4(f.stress_ratio_r)));
-        fm.insert(
-            "endurance_limit_mpa".into(),
-            JsonValue::Number(round4(f.endurance_limit_mpa)),
-        );
-        fm.insert(
-            "alternating_stress_mpa".into(),
-            JsonValue::Number(round4(f.alternating_stress_mpa)),
-        );
-        fm.insert(
-            "mean_stress_mpa".into(),
-            JsonValue::Number(round4(f.mean_stress_mpa)),
-        );
-        fm.insert("goodman_fos".into(), JsonValue::Number(round4(f.goodman_fos)));
-        fm.insert("soderberg_fos".into(), JsonValue::Number(round4(f.soderberg_fos)));
-        fm.insert("predicted_cycles".into(), JsonValue::Number(f.predicted_cycles.round()));
-        fm.insert("infinite_life".into(), JsonValue::Bool(f.infinite_life));
-        map.insert("fatigue".into(), JsonValue::Object(fm));
+        j_num(&mut fm, "target_cycles", f.target_cycles);
+        j_r4(&mut fm, "stress_ratio_r", f.stress_ratio_r);
+        j_r4(&mut fm, "endurance_limit_mpa", f.endurance_limit_mpa);
+        j_r4(&mut fm, "alternating_stress_mpa", f.alternating_stress_mpa);
+        j_r4(&mut fm, "mean_stress_mpa", f.mean_stress_mpa);
+        j_r4(&mut fm, "goodman_fos", f.goodman_fos);
+        j_r4(&mut fm, "soderberg_fos", f.soderberg_fos);
+        j_num(&mut fm, "predicted_cycles", f.predicted_cycles.round());
+        j_bool(&mut fm, "infinite_life", f.infinite_life);
+        j_val(map, "fatigue", JsonValue::Object(fm));
     }
 }
 
@@ -1700,24 +1139,18 @@ pub fn attach_adaptive_history_json(report: &mut JsonValue, history: &[AdaptiveS
             .iter()
             .map(|s| {
                 let mut sm = BTreeMap::new();
-                sm.insert("iteration".into(), JsonValue::Number(s.iteration as f64));
-                sm.insert("cell_size_mm".into(), JsonValue::Number(round4(s.cell_size_mm)));
-                sm.insert("elements".into(), JsonValue::Number(s.elements as f64));
-                sm.insert("nodes".into(), JsonValue::Number(s.nodes as f64));
-                sm.insert("dofs".into(), JsonValue::Number(s.dofs as f64));
-                sm.insert(
-                    "max_von_mises_mpa".into(),
-                    JsonValue::Number(round4(s.max_von_mises_mpa)),
-                );
-                sm.insert(
-                    "max_displacement_mm".into(),
-                    JsonValue::Number(round6(s.max_displacement_mm)),
-                );
-                sm.insert("zz_error_pct".into(), JsonValue::Number(round4(s.zz_error_pct)));
+                j_num(&mut sm, "iteration", s.iteration as f64);
+                j_r4(&mut sm, "cell_size_mm", s.cell_size_mm);
+                j_num(&mut sm, "elements", s.elements as f64);
+                j_num(&mut sm, "nodes", s.nodes as f64);
+                j_num(&mut sm, "dofs", s.dofs as f64);
+                j_r4(&mut sm, "max_von_mises_mpa", s.max_von_mises_mpa);
+                j_r6(&mut sm, "max_displacement_mm", s.max_displacement_mm);
+                j_r4(&mut sm, "zz_error_pct", s.zz_error_pct);
                 JsonValue::Object(sm)
             })
             .collect();
-        map.insert("adaptive_history".into(), JsonValue::Array(arr));
+        j_val(map, "adaptive_history", JsonValue::Array(arr));
     }
 }
 
@@ -2093,9 +1526,26 @@ pub fn format_html_for_executed(exec: &ExecutedSimulation) -> String {
         SimulationOutcome::NonlinearStatic(nl) => {
             let r = &nl.static_result;
             let vm: Vec<f64> = r.nodal_von_mises.iter().map(|&v| v * 1e-6).collect();
+            let (analysis, extra_kpi) = if nl.is_hyperelastic {
+                (
+                    "Neo-Hookean Hyperelastic".into(),
+                    Some((
+                        "Stretch / J_min".into(),
+                        format!("{:.3}x | {:.3}", nl.max_principal_stretch, nl.min_det_f),
+                    )),
+                )
+            } else {
+                (
+                    "Total Lagrangian Nonlinear".into(),
+                    Some((
+                        "Max Green Strain".into(),
+                        format!("{:.2}%", nl.max_green_strain * 100.0),
+                    )),
+                )
+            };
             let meta = HtmlViewerMeta {
                 title,
-                analysis: "Total Lagrangian Nonlinear".into(),
+                analysis,
                 material: mat_id,
                 field_name: "Cauchy VM".into(),
                 unit: "MPa".into(),
@@ -2111,10 +1561,7 @@ pub fn format_html_for_executed(exec: &ExecutedSimulation) -> String {
                 ],
                 default_deform_scale: 1.0,
                 solver: r.solver_name.clone(),
-                extra_kpi: Some((
-                    "Max Green Strain".into(),
-                    format!("{:.2}%", nl.max_green_strain * 100.0),
-                )),
+                extra_kpi,
                 extra_svg: None,
             };
             format_html_viewer(&exec.mesh, &vm, Some(&r.displacements), &meta)
@@ -2687,41 +2134,20 @@ fn build_creep_svg(cr: &CreepResult) -> String {
 /// Compact structured JSON summary for 3D Electro-Thermal / Joule Heating.
 pub fn electro_thermal_summary_json(et: &ElectroThermalResult) -> JsonValue {
     let mut m = BTreeMap::new();
-    m.insert("min_voltage_v".into(), JsonValue::Number(round6(et.min_voltage_v)));
-    m.insert("max_voltage_v".into(), JsonValue::Number(round6(et.max_voltage_v)));
-    m.insert("voltage_drop_v".into(), JsonValue::Number(round6(et.voltage_drop_v)));
-    m.insert("total_current_a".into(), JsonValue::Number(round4(et.total_current_a)));
-    m.insert("resistance_ohm".into(), JsonValue::Number(et.resistance_ohm));
-    m.insert("joule_power_w".into(), JsonValue::Number(round4(et.joule_power_w)));
-    m.insert(
-        "max_current_density_a_mm2".into(),
-        JsonValue::Number(round4(et.max_current_density_a_mm2)),
-    );
-    m.insert(
-        "min_temp_c".into(),
-        JsonValue::Number(round4(et.thermal_result.min_temp_c)),
-    );
-    m.insert(
-        "max_temp_c".into(),
-        JsonValue::Number(round4(et.thermal_result.max_temp_c)),
-    );
-    m.insert(
-        "avg_temp_c".into(),
-        JsonValue::Number(round4(et.thermal_result.avg_temp_c)),
-    );
+    j_r6(&mut m, "min_voltage_v", et.min_voltage_v);
+    j_r6(&mut m, "max_voltage_v", et.max_voltage_v);
+    j_r6(&mut m, "voltage_drop_v", et.voltage_drop_v);
+    j_r4(&mut m, "total_current_a", et.total_current_a);
+    j_num(&mut m, "resistance_ohm", et.resistance_ohm);
+    j_r4(&mut m, "joule_power_w", et.joule_power_w);
+    j_r4(&mut m, "max_current_density_a_mm2", et.max_current_density_a_mm2);
+    j_r4(&mut m, "min_temp_c", et.thermal_result.min_temp_c);
+    j_r4(&mut m, "max_temp_c", et.thermal_result.max_temp_c);
+    j_r4(&mut m, "avg_temp_c", et.thermal_result.avg_temp_c);
     if let Some(ref st) = et.static_result {
-        m.insert(
-            "max_von_mises_mpa".into(),
-            JsonValue::Number(round4(st.max_von_mises * 1e-6)),
-        );
-        m.insert(
-            "min_safety_factor".into(),
-            JsonValue::Number(round4(st.min_safety_factor)),
-        );
-        m.insert(
-            "max_displacement_mm".into(),
-            JsonValue::Number(round6(st.max_displacement * 1e3)),
-        );
+        j_r4(&mut m, "max_von_mises_mpa", st.max_von_mises * 1e-6);
+        j_r4(&mut m, "min_safety_factor", st.min_safety_factor);
+        j_r6(&mut m, "max_displacement_mm", st.max_displacement * 1e3);
     }
     JsonValue::Object(m)
 }
@@ -2744,26 +2170,17 @@ pub fn electro_thermal_result_to_json(
         JsonValue::Object(map) => map,
         _ => BTreeMap::new(),
     };
-    m.insert(
-        "analysis".into(),
-        JsonValue::String(
+    j_val(&mut m, "analysis", JsonValue::String(
             if et.static_result.is_some() {
                 "electro_thermal_mechanical"
             } else {
                 "electro_thermal"
             }
             .into(),
-        ),
-    );
-    m.insert("electro_thermal".into(), electro_thermal_summary_json(et));
-    m.insert(
-        "electrical_solve_time_ms".into(),
-        JsonValue::Number(round4(et.electrical_solve_time_ms)),
-    );
-    m.insert(
-        "total_time_ms".into(),
-        JsonValue::Number(round4(et.total_time_ms)),
-    );
+        ));
+    j_val(&mut m, "electro_thermal", electro_thermal_summary_json(et));
+    j_r4(&mut m, "electrical_solve_time_ms", et.electrical_solve_time_ms);
+    j_r4(&mut m, "total_time_ms", et.total_time_ms);
     JsonValue::Object(m)
 }
 
@@ -2775,68 +2192,32 @@ pub fn thermal_result_to_json(
     coupled: Option<&StaticResult>,
 ) -> JsonValue {
     let mut m = BTreeMap::new();
-    m.insert("schema".into(), JsonValue::String("voigt.report.v1".into()));
-    m.insert(
-        "analysis".into(),
-        JsonValue::String(
+    j_str(&mut m, "schema", "voigt.report.v1");
+    j_val(&mut m, "analysis", JsonValue::String(
             if coupled.is_some() {
                 "thermo_elastic"
             } else {
                 "steady_thermal"
             }
             .into(),
-        ),
-    );
-    m.insert("model".into(), JsonValue::String(model_name.into()));
-    m.insert("material".into(), JsonValue::String(mat.id.clone()));
-    m.insert("nodes".into(), JsonValue::Number(mesh.num_nodes() as f64));
-    m.insert(
-        "elements".into(),
-        JsonValue::Number(mesh.num_elements() as f64),
-    );
-    m.insert(
-        "min_temp_c".into(),
-        JsonValue::Number(round4(th.min_temp_c)),
-    );
-    m.insert(
-        "max_temp_c".into(),
-        JsonValue::Number(round4(th.max_temp_c)),
-    );
-    m.insert(
-        "avg_temp_c".into(),
-        JsonValue::Number(round4(th.avg_temp_c)),
-    );
-    m.insert(
-        "heat_in_w".into(),
-        JsonValue::Number(round4(th.total_heat_in_w)),
-    );
-    m.insert(
-        "heat_convected_w".into(),
-        JsonValue::Number(round4(th.total_heat_convected_w)),
-    );
+        ));
+    j_val(&mut m, "model", JsonValue::String(model_name.into()));
+    j_str(&mut m, "material", &mat.id);
+    j_num(&mut m, "nodes", mesh.num_nodes() as f64);
+    j_num(&mut m, "elements", mesh.num_elements() as f64);
+    j_r4(&mut m, "min_temp_c", th.min_temp_c);
+    j_r4(&mut m, "max_temp_c", th.max_temp_c);
+    j_r4(&mut m, "avg_temp_c", th.avg_temp_c);
+    j_r4(&mut m, "heat_in_w", th.total_heat_in_w);
+    j_r4(&mut m, "heat_convected_w", th.total_heat_convected_w);
     if th.total_heat_radiated_w.abs() > 1e-9 {
-        m.insert(
-            "heat_radiated_w".into(),
-            JsonValue::Number(round4(th.total_heat_radiated_w)),
-        );
+        j_r4(&mut m, "heat_radiated_w", th.total_heat_radiated_w);
     }
-    m.insert(
-        "solve_time_ms".into(),
-        JsonValue::Number(round4(th.solve_time_ms)),
-    );
+    j_r4(&mut m, "solve_time_ms", th.solve_time_ms);
     if let Some(st) = coupled {
-        m.insert(
-            "thermal_stress_max_vm_mpa".into(),
-            JsonValue::Number(round4(st.max_von_mises * 1e-6)),
-        );
-        m.insert(
-            "thermal_stress_min_fos".into(),
-            JsonValue::Number(round4(st.min_safety_factor)),
-        );
-        m.insert(
-            "thermal_max_expansion_mm".into(),
-            JsonValue::Number(round6(st.max_displacement * 1e3)),
-        );
+        j_r4(&mut m, "thermal_stress_max_vm_mpa", st.max_von_mises * 1e-6);
+        j_r4(&mut m, "thermal_stress_min_fos", st.min_safety_factor);
+        j_r6(&mut m, "thermal_max_expansion_mm", st.max_displacement * 1e3);
     }
     JsonValue::Object(m)
 }
@@ -2848,80 +2229,53 @@ pub fn modal_result_to_json(
     modal: &ModalResult,
 ) -> JsonValue {
     let mut m = BTreeMap::new();
-    m.insert("schema".into(), JsonValue::String("voigt.report.v1".into()));
-    m.insert("analysis".into(), JsonValue::String("modal".into()));
-    m.insert("model".into(), JsonValue::String(model_name.into()));
-    m.insert("material".into(), JsonValue::String(mat.id.clone()));
-    m.insert("nodes".into(), JsonValue::Number(mesh.num_nodes() as f64));
-    m.insert(
-        "elements".into(),
-        JsonValue::Number(mesh.num_elements() as f64),
-    );
-    m.insert(
-        "total_mass_kg".into(),
-        JsonValue::Number(round6(modal.total_mass_kg)),
-    );
-    m.insert(
-        "cumulative_effective_mass_xyz_kg".into(),
-        JsonValue::Array(
+    j_str(&mut m, "schema", "voigt.report.v1");
+    j_str(&mut m, "analysis", "modal");
+    j_val(&mut m, "model", JsonValue::String(model_name.into()));
+    j_str(&mut m, "material", &mat.id);
+    j_num(&mut m, "nodes", mesh.num_nodes() as f64);
+    j_num(&mut m, "elements", mesh.num_elements() as f64);
+    j_r6(&mut m, "total_mass_kg", modal.total_mass_kg);
+    j_val(&mut m, "cumulative_effective_mass_xyz_kg", JsonValue::Array(
             modal
                 .cumulative_effective_mass_kg
                 .iter()
                 .map(|&v| JsonValue::Number(round6(v)))
                 .collect(),
-        ),
-    );
-    m.insert(
-        "cumulative_mass_ratios_xyz".into(),
-        JsonValue::Array(
+        ));
+    j_val(&mut m, "cumulative_mass_ratios_xyz", JsonValue::Array(
             modal
                 .cumulative_mass_ratios
                 .iter()
                 .map(|&v| JsonValue::Number(round4(v)))
                 .collect(),
-        ),
-    );
-    m.insert(
-        "modal_mass_90pct_pass_xyz".into(),
-        JsonValue::Array(
+        ));
+    j_val(&mut m, "modal_mass_90pct_pass_xyz", JsonValue::Array(
             modal
                 .modal_mass_90pct_pass
                 .iter()
                 .map(|&b| JsonValue::Bool(b))
                 .collect(),
-        ),
-    );
-    m.insert(
-        "solve_time_ms".into(),
-        JsonValue::Number(round4(modal.solve_time_ms)),
-    );
+        ));
+    j_r4(&mut m, "solve_time_ms", modal.solve_time_ms);
     let modes_arr: Vec<JsonValue> = modal
         .modes
         .iter()
         .map(|mode| {
             let mut mm = BTreeMap::new();
-            mm.insert("mode".into(), JsonValue::Number(mode.mode_index as f64));
-            mm.insert(
-                "frequency_hz".into(),
-                JsonValue::Number(round4(mode.frequency_hz)),
-            );
-            mm.insert(
-                "dominant_axis".into(),
-                JsonValue::String(mode.dominant_axis.clone()),
-            );
-            mm.insert(
-                "participation_xyz".into(),
-                JsonValue::Array(
+            j_num(&mut mm, "mode", mode.mode_index as f64);
+            j_r4(&mut mm, "frequency_hz", mode.frequency_hz);
+            j_str(&mut mm, "dominant_axis", &mode.dominant_axis);
+            j_val(&mut mm, "participation_xyz", JsonValue::Array(
                     mode.participation_ratios
                         .iter()
                         .map(|&r| JsonValue::Number(round4(r)))
                         .collect(),
-                ),
-            );
+                ));
             JsonValue::Object(mm)
         })
         .collect();
-    m.insert("modes".into(), JsonValue::Array(modes_arr));
+    j_val(&mut m, "modes", JsonValue::Array(modes_arr));
     JsonValue::Object(m)
 }
 
@@ -2931,50 +2285,144 @@ pub fn topopt_result_to_json(
     res: &TopOptResult,
 ) -> JsonValue {
     let mut m = BTreeMap::new();
-    m.insert("schema".into(), JsonValue::String("voigt.report.v1".into()));
-    m.insert(
-        "analysis".into(),
-        JsonValue::String("simp_topology_optimization".into()),
-    );
-    m.insert("model".into(), JsonValue::String(model_name.into()));
-    m.insert("material".into(), JsonValue::String(mat.id.clone()));
-    m.insert(
-        "mass_reduction_pct".into(),
-        JsonValue::Number(round4(res.mass_reduction_pct)),
-    );
-    m.insert(
-        "baseline_mass_kg".into(),
-        JsonValue::Number(round6(res.baseline_static.total_mass_kg)),
-    );
-    m.insert(
-        "optimized_mass_kg".into(),
-        JsonValue::Number(round6(res.optimized_static.total_mass_kg)),
-    );
-    m.insert(
-        "baseline_max_vm_mpa".into(),
-        JsonValue::Number(round4(res.baseline_static.max_von_mises * 1e-6)),
-    );
-    m.insert(
-        "optimized_max_vm_mpa".into(),
-        JsonValue::Number(round4(res.optimized_static.max_von_mises * 1e-6)),
-    );
-    m.insert(
-        "baseline_fos".into(),
-        JsonValue::Number(round4(res.baseline_static.min_safety_factor)),
-    );
-    m.insert(
-        "optimized_fos".into(),
-        JsonValue::Number(round4(res.optimized_static.min_safety_factor)),
-    );
-    m.insert(
-        "iterations".into(),
-        JsonValue::Number(res.history.len() as f64),
-    );
-    m.insert(
-        "total_time_ms".into(),
-        JsonValue::Number(round4(res.total_time_ms)),
-    );
+    j_str(&mut m, "schema", "voigt.report.v1");
+    j_str(&mut m, "analysis", "simp_topology_optimization");
+    j_val(&mut m, "model", JsonValue::String(model_name.into()));
+    j_str(&mut m, "material", &mat.id);
+    j_r4(&mut m, "mass_reduction_pct", res.mass_reduction_pct);
+    j_r6(&mut m, "baseline_mass_kg", res.baseline_static.total_mass_kg);
+    j_r6(&mut m, "optimized_mass_kg", res.optimized_static.total_mass_kg);
+    j_r4(&mut m, "baseline_max_vm_mpa", res.baseline_static.max_von_mises * 1e-6);
+    j_r4(&mut m, "optimized_max_vm_mpa", res.optimized_static.max_von_mises * 1e-6);
+    j_r4(&mut m, "baseline_fos", res.baseline_static.min_safety_factor);
+    j_r4(&mut m, "optimized_fos", res.optimized_static.min_safety_factor);
+    j_num(&mut m, "iterations", res.history.len() as f64);
+    j_r4(&mut m, "total_time_ms", res.total_time_ms);
     JsonValue::Object(m)
+}
+
+/// Unified VTU exporter for any `ExecutedSimulation` (shared by CLI and MCP).
+#[inline(never)]
+pub fn write_vtu_for_executed(path: &Path, exec: &ExecutedSimulation) -> Result<()> {
+    match &exec.outcome {
+        SimulationOutcome::Static(r) => write_vtu(path, &exec.mesh, &vtu_fields_from_static(r)),
+        SimulationOutcome::LoadcaseEnvelope(env) => {
+            write_vtu(path, &exec.mesh, &vtu_fields_from_envelope(env))
+        }
+        SimulationOutcome::NonlinearStatic(nl) => {
+            write_vtu(path, &exec.mesh, &vtu_fields_from_static(&nl.static_result))
+        }
+        SimulationOutcome::Plastic(pl) => write_vtu(path, &exec.mesh, &vtu_fields_from_plastic(pl)),
+        SimulationOutcome::Creep(cr) => write_vtu(path, &exec.mesh, &vtu_fields_from_creep(cr)),
+        SimulationOutcome::Thermal(th) => {
+            write_vtu(path, &exec.mesh, &vtu_fields_from_thermal(th, None))
+        }
+        SimulationOutcome::ThermoElastic(th, st) => {
+            write_vtu(path, &exec.mesh, &vtu_fields_from_thermal(th, Some(st)))
+        }
+        SimulationOutcome::ElectroThermal(et) => {
+            write_vtu(path, &exec.mesh, &vtu_fields_from_electro_thermal(et))
+        }
+        SimulationOutcome::Modal(md) => write_vtu(path, &exec.mesh, &vtu_fields_from_modal(md)),
+        SimulationOutcome::PrestressedModal(pm) => {
+            write_vtu(path, &exec.mesh, &vtu_fields_from_modal(&pm.prestressed_modal))
+        }
+        SimulationOutcome::Harmonic(hm) => {
+            write_vtu(path, &exec.mesh, &vtu_fields_from_harmonic(hm))
+        }
+        SimulationOutcome::TransientDynamic(td) => {
+            write_vtu(path, &exec.mesh, &vtu_fields_from_dynamic(td))
+        }
+        SimulationOutcome::RandomVibration(rv) => {
+            write_vtu(path, &exec.mesh, &vtu_fields_from_random_vib(rv))
+        }
+        SimulationOutcome::ResponseSpectrum(rs) => {
+            write_vtu(path, &exec.mesh, &vtu_fields_from_spectrum(rs))
+        }
+        SimulationOutcome::TopOpt(tp) => write_vtu(
+            path,
+            &tp.optimized_mesh,
+            &vtu_fields_from_static(&tp.optimized_static),
+        ),
+    }
+}
+
+/// Unified JSON report serializer for any `ExecutedSimulation` with all attachments
+/// (adaptive history, SCL, submodel, laminate, fracture, fatigue) — shared by CLI, MCP, and WASM API.
+#[inline(never)]
+pub fn executed_simulation_to_json(exec: &ExecutedSimulation) -> JsonValue {
+    let mut report = match &exec.outcome {
+        SimulationOutcome::Static(r) => {
+            static_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, r)
+        }
+        SimulationOutcome::LoadcaseEnvelope(env) => {
+            loadcase_envelope_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, env)
+        }
+        SimulationOutcome::NonlinearStatic(nl) => {
+            nonlinear_static_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, nl)
+        }
+        SimulationOutcome::Plastic(pl) => {
+            plastic_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, pl)
+        }
+        SimulationOutcome::Creep(cr) => {
+            creep_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, cr)
+        }
+        SimulationOutcome::Thermal(th) => {
+            thermal_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, th, None)
+        }
+        SimulationOutcome::ThermoElastic(th, st) => {
+            thermal_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, th, Some(st))
+        }
+        SimulationOutcome::ElectroThermal(et) => {
+            electro_thermal_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, et)
+        }
+        SimulationOutcome::Modal(md) => {
+            modal_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, md)
+        }
+        SimulationOutcome::PrestressedModal(pm) => {
+            prestressed_modal_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, pm)
+        }
+        SimulationOutcome::Harmonic(hm) => {
+            harmonic_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, hm)
+        }
+        SimulationOutcome::TransientDynamic(td) => {
+            transient_dynamic_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, td)
+        }
+        SimulationOutcome::RandomVibration(rv) => {
+            random_vib_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, rv)
+        }
+        SimulationOutcome::ResponseSpectrum(rs) => {
+            response_spectrum_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, rs)
+        }
+        SimulationOutcome::TopOpt(tp) => {
+            topopt_result_to_json(&exec.spec.name, &exec.material, tp)
+        }
+    };
+    attach_adaptive_history_json(&mut report, &exec.adaptive_history);
+    attach_scl_json(&mut report, &exec.scl_results);
+    attach_submodel_json(&mut report, exec.submodel_result.as_deref());
+    attach_laminate_json(&mut report, exec.laminate_audit.as_ref());
+    attach_fracture_json(&mut report, exec.fracture_audit.as_ref());
+    if let Some(f_spec) = exec.spec.fatigue {
+        let peak_vm = match &exec.outcome {
+            SimulationOutcome::Static(r) => Some(r.max_von_mises),
+            SimulationOutcome::LoadcaseEnvelope(env) => Some(env.envelope_max_von_mises),
+            SimulationOutcome::NonlinearStatic(nl) => Some(nl.static_result.max_von_mises),
+            SimulationOutcome::Plastic(pl) => Some(pl.static_result.max_von_mises),
+            SimulationOutcome::Creep(cr) => Some(cr.static_result.max_von_mises),
+            SimulationOutcome::ThermoElastic(_, st) => Some(st.max_von_mises),
+            SimulationOutcome::ElectroThermal(et) => {
+                et.static_result.as_ref().map(|st| st.max_von_mises)
+            }
+            SimulationOutcome::TopOpt(tp) => Some(tp.optimized_static.max_von_mises),
+            _ => None,
+        };
+        if let Some(vm) = peak_vm {
+            let fres = evaluate_fatigue(&exec.material, vm, f_spec);
+            attach_fatigue_json(&mut report, Some(&fres));
+        }
+    }
+    report
 }
 
 fn round4(v: f64) -> f64 {

@@ -12,16 +12,7 @@ use voigt::dsl::{
 use voigt::element::audit_mesh_quality;
 use voigt::error::Result;
 use voigt::export::{
-    attach_adaptive_history_json, attach_fatigue_json, attach_fracture_json, attach_laminate_json,
-    attach_scl_json, attach_submodel_json, creep_result_to_json, electro_thermal_result_to_json,
-    harmonic_result_to_json, loadcase_envelope_result_to_json, modal_result_to_json,
-    nonlinear_static_result_to_json, plastic_result_to_json, prestressed_modal_result_to_json,
-    random_vib_result_to_json, response_spectrum_result_to_json, static_result_to_json,
-    thermal_result_to_json, topopt_result_to_json, transient_dynamic_result_to_json,
-    vtu_fields_from_creep, vtu_fields_from_dynamic, vtu_fields_from_electro_thermal,
-    vtu_fields_from_envelope, vtu_fields_from_harmonic, vtu_fields_from_modal,
-    vtu_fields_from_plastic, vtu_fields_from_random_vib, vtu_fields_from_spectrum,
-    vtu_fields_from_static, vtu_fields_from_thermal, write_html_for_executed, write_vtu,
+    executed_simulation_to_json, write_html_for_executed, write_vtu_for_executed,
 };
 use voigt::geometry::{TriMesh, builtin_part};
 use voigt::harmonic::evaluate_fatigue;
@@ -235,7 +226,7 @@ fn run_cli() -> Result<()> {
                 }
             }
 
-            let mut report_json = match &exec.outcome {
+            match &exec.outcome {
                 SimulationOutcome::Static(r) => {
                     println!(
                         "  [Static] max_VM={:.2} MPa | FoS={:.2}x | max_disp={:.3} mm | ZZ_err={:.2}% | solver={} ({} iters, {:.1} ms)",
@@ -273,10 +264,6 @@ fn run_cli() -> Result<()> {
                             None,
                         )?;
                     }
-                    if let Some(ref p) = out_vtu {
-                        write_vtu(Path::new(p), &exec.mesh, &vtu_fields_from_static(r))?;
-                    }
-                    static_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, r)
                 }
                 SimulationOutcome::LoadcaseEnvelope(env) => {
                     println!(
@@ -306,28 +293,41 @@ fn run_cli() -> Result<()> {
                             None,
                         )?;
                     }
-                    if let Some(ref p) = out_vtu {
-                        write_vtu(Path::new(p), &exec.mesh, &vtu_fields_from_envelope(env))?;
-                    }
-                    loadcase_envelope_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, env)
                 }
                 SimulationOutcome::NonlinearStatic(nl) => {
                     let r = &nl.static_result;
-                    println!(
-                        "  [Total-Lagrangian NL] max_VM={:.2} MPa | max_disp={:.3} mm | max_E={:.2}% | min_detF={:.4} | ZZ_err={:.2}% | steps={} nr={} ({:.1} ms)",
-                        r.max_von_mises * 1e-6,
-                        r.max_displacement * 1e3,
-                        nl.max_green_strain * 100.0,
-                        nl.min_det_f,
-                        r.zz_error_pct,
-                        nl.load_steps.len(),
-                        nl.total_nr_iterations,
-                        nl.total_time_ms
-                    );
+                    if nl.is_hyperelastic {
+                        println!(
+                            "  [Neo-Hookean Hyperelastic] Cauchy_VM={:.3} MPa | max_stretch={:.4}x | J_min={:.4} | max_disp={:.3} mm | steps={} nr={} ({:.1} ms)",
+                            r.max_von_mises * 1e-6,
+                            nl.max_principal_stretch,
+                            nl.min_det_f,
+                            r.max_displacement * 1e3,
+                            nl.load_steps.len(),
+                            nl.total_nr_iterations,
+                            nl.total_time_ms
+                        );
+                    } else {
+                        println!(
+                            "  [Total-Lagrangian NL] max_VM={:.2} MPa | max_disp={:.3} mm | max_E={:.2}% | min_detF={:.4} | ZZ_err={:.2}% | steps={} nr={} ({:.1} ms)",
+                            r.max_von_mises * 1e-6,
+                            r.max_displacement * 1e3,
+                            nl.max_green_strain * 100.0,
+                            nl.min_det_f,
+                            r.zz_error_pct,
+                            nl.load_steps.len(),
+                            nl.total_nr_iterations,
+                            nl.total_time_ms
+                        );
+                    }
                     if let Some(ref p) = out_png {
                         render_static_report_png(
                             Path::new(p),
-                            &format!("{} (NONLINEAR)", exec.spec.name.to_uppercase()),
+                            &format!(
+                                "{} ({})",
+                                exec.spec.name.to_uppercase(),
+                                if nl.is_hyperelastic { "HYPERELASTIC" } else { "NONLINEAR" }
+                            ),
                             &exec.mesh,
                             &exec.material,
                             r,
@@ -336,10 +336,6 @@ fn run_cli() -> Result<()> {
                             Some(1.0),
                         )?;
                     }
-                    if let Some(ref p) = out_vtu {
-                        write_vtu(Path::new(p), &exec.mesh, &vtu_fields_from_static(r))?;
-                    }
-                    nonlinear_static_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, nl)
                 }
                 SimulationOutcome::Plastic(pl) => {
                     let r = &pl.static_result;
@@ -365,10 +361,6 @@ fn run_cli() -> Result<()> {
                             cm,
                         )?;
                     }
-                    if let Some(ref p) = out_vtu {
-                        write_vtu(Path::new(p), &exec.mesh, &vtu_fields_from_plastic(pl))?;
-                    }
-                    plastic_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, pl)
                 }
                 SimulationOutcome::Creep(cr) => {
                     let r = &cr.static_result;
@@ -397,20 +389,12 @@ fn run_cli() -> Result<()> {
                             None,
                         )?;
                     }
-                    if let Some(ref p) = out_vtu {
-                        write_vtu(Path::new(p), &exec.mesh, &vtu_fields_from_creep(cr))?;
-                    }
-                    creep_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, cr)
                 }
                 SimulationOutcome::Thermal(th) => {
                     println!(
                         "  [Thermal] T_min={:.1} C | T_max={:.1} C | Q_in={:.1} W | Q_conv={:.1} W ({:.1} ms)",
                         th.min_temp_c, th.max_temp_c, th.total_heat_in_w, th.total_heat_convected_w, th.solve_time_ms
                     );
-                    if let Some(ref p) = out_vtu {
-                        write_vtu(Path::new(p), &exec.mesh, &vtu_fields_from_thermal(th, None))?;
-                    }
-                    thermal_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, th, None)
                 }
                 SimulationOutcome::ThermoElastic(th, st) => {
                     println!(
@@ -432,14 +416,6 @@ fn run_cli() -> Result<()> {
                             view,
                         )?;
                     }
-                    if let Some(ref p) = out_vtu {
-                        write_vtu(
-                            Path::new(p),
-                            &exec.mesh,
-                            &vtu_fields_from_thermal(th, Some(st)),
-                        )?;
-                    }
-                    thermal_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, th, Some(st))
                 }
                 SimulationOutcome::ElectroThermal(et) => {
                     println!(
@@ -471,14 +447,6 @@ fn run_cli() -> Result<()> {
                             )?;
                         }
                     }
-                    if let Some(ref p) = out_vtu {
-                        write_vtu(
-                            Path::new(p),
-                            &exec.mesh,
-                            &vtu_fields_from_electro_thermal(et),
-                        )?;
-                    }
-                    electro_thermal_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, et)
                 }
                 SimulationOutcome::Modal(md) => {
                     for m in &md.modes {
@@ -502,10 +470,6 @@ fn run_cli() -> Result<()> {
                             ex,
                         )?;
                     }
-                    if let Some(ref p) = out_vtu {
-                        write_vtu(Path::new(p), &exec.mesh, &vtu_fields_from_modal(md))?;
-                    }
-                    modal_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, md)
                 }
                 SimulationOutcome::PrestressedModal(pm) => {
                     for (i, ((&fb, &fp), &sh)) in pm
@@ -538,14 +502,6 @@ fn run_cli() -> Result<()> {
                             ex,
                         )?;
                     }
-                    if let Some(ref p) = out_vtu {
-                        write_vtu(
-                            Path::new(p),
-                            &exec.mesh,
-                            &vtu_fields_from_modal(&pm.prestressed_modal),
-                        )?;
-                    }
-                    prestressed_modal_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, pm)
                 }
                 SimulationOutcome::Harmonic(hm) => {
                     println!(
@@ -558,10 +514,6 @@ fn run_cli() -> Result<()> {
                         hm.sweep.len(),
                         hm.solve_time_ms
                     );
-                    if let Some(ref p) = out_vtu {
-                        write_vtu(Path::new(p), &exec.mesh, &vtu_fields_from_harmonic(hm))?;
-                    }
-                    harmonic_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, hm)
                 }
                 SimulationOutcome::TransientDynamic(td) => {
                     println!(
@@ -574,10 +526,6 @@ fn run_cli() -> Result<()> {
                         td.time_history.len().saturating_sub(1),
                         td.solve_time_ms
                     );
-                    if let Some(ref p) = out_vtu {
-                        write_vtu(Path::new(p), &exec.mesh, &vtu_fields_from_dynamic(td))?;
-                    }
-                    transient_dynamic_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, td)
                 }
                 SimulationOutcome::RandomVibration(rv) => {
                     println!(
@@ -591,10 +539,6 @@ fn run_cli() -> Result<()> {
                         rv.steinberg.total_damage,
                         rv.solve_time_ms
                     );
-                    if let Some(ref p) = out_vtu {
-                        write_vtu(Path::new(p), &exec.mesh, &vtu_fields_from_random_vib(rv))?;
-                    }
-                    random_vib_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, rv)
                 }
                 SimulationOutcome::ResponseSpectrum(rs) => {
                     println!(
@@ -608,10 +552,6 @@ fn run_cli() -> Result<()> {
                         rs.modal_mass_90pct_pass,
                         rs.total_time_ms
                     );
-                    if let Some(ref p) = out_vtu {
-                        write_vtu(Path::new(p), &exec.mesh, &vtu_fields_from_spectrum(rs))?;
-                    }
-                    response_spectrum_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, rs)
                 }
                 SimulationOutcome::TopOpt(tp) => {
                     println!(
@@ -635,22 +575,12 @@ fn run_cli() -> Result<()> {
                             view,
                         )?;
                     }
-                    if let Some(ref p) = out_vtu {
-                        write_vtu(
-                            Path::new(p),
-                            &tp.optimized_mesh,
-                            &vtu_fields_from_static(&tp.optimized_static),
-                        )?;
-                    }
-                    topopt_result_to_json(&exec.spec.name, &exec.material, tp)
                 }
-            };
+            }
 
-            attach_adaptive_history_json(&mut report_json, &exec.adaptive_history);
-            attach_scl_json(&mut report_json, &exec.scl_results);
-            attach_submodel_json(&mut report_json, exec.submodel_result.as_deref());
-            attach_laminate_json(&mut report_json, exec.laminate_audit.as_ref());
-            attach_fracture_json(&mut report_json, exec.fracture_audit.as_ref());
+            if let Some(ref p) = out_vtu {
+                write_vtu_for_executed(Path::new(p), &exec)?;
+            }
             if let Some(ref fr) = exec.fracture_audit {
                 println!(
                     "  [LEFM Fracture] {} crack a0={:.2} mm -> ac={:.2} mm | K_I={:.2}/{:.1} MPa*m^0.5 (SF_K={:.2}x) | Paris N_prop={:.2e} (NDT={:.2e}, arrested={})",
@@ -719,7 +649,6 @@ fn run_cli() -> Result<()> {
                         },
                         fres.stress_ratio_r
                     );
-                    attach_fatigue_json(&mut report_json, Some(&fres));
                 }
             }
             if let Some(ref p) = out_html {
@@ -733,6 +662,7 @@ fn run_cli() -> Result<()> {
                 tri.write_binary_stl(Path::new(p))?;
             }
             if let Some(ref p) = out_json {
+                let report_json = executed_simulation_to_json(&exec);
                 let path_j = PathBuf::from(p);
                 if let Some(par) = path_j.parent() {
                     if !par.as_os_str().is_empty() {

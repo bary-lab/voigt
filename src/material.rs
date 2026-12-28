@@ -375,6 +375,22 @@ impl Material {
         Some(strength.tsai_wu_local(&local))
     }
 
+    /// Returns true if this material is a built-in hyperelastic elastomer/rubber.
+    #[inline]
+    pub fn is_hyperelastic_elastomer(&self) -> bool {
+        self.category.eq_ignore_ascii_case("Elastomer")
+    }
+
+    /// Isotropic Lame constants `(lambda, mu)` [Pa] derived from `(E, nu)`.
+    #[inline]
+    pub fn lame_constants(&self) -> (f64, f64) {
+        let e = self.youngs_modulus;
+        let nu = self.poissons_ratio;
+        let mu = e / (2.0 * (1.0 + nu));
+        let lam = e * nu / ((1.0 + nu) * (1.0 - 2.0 * nu));
+        (lam, mu)
+    }
+
     /// 6x6 symmetric elasticity matrix D in global coordinates, Voigt order:
     /// [xx, yy, zz, xy, yz, zx] with engineering shear strains [gamma_xy, gamma_yz, gamma_zx].
     /// Supports both isotropic and arbitrarily 3D-rotated orthotropic materials via C_global = T^T C_local T.
@@ -823,6 +839,63 @@ pub fn builtin_materials() -> Vec<Material> {
             ortho_strength: None,
             orientation_deg: [0.0; 3],
         },
+        Material {
+            id: "Silicone_60A".into(),
+            name: "Silicone Rubber (Shore 60A, Hyperelastic)".into(),
+            category: "Elastomer".into(),
+            youngs_modulus: 3.19e6,
+            poissons_ratio: 0.45,
+            yield_strength: 8.0e6,
+            ultimate_strength: 10.0e6,
+            density: 1150.0,
+            thermal_conductivity: 0.20,
+            electrical_conductivity: 1.0e-13,
+            specific_heat: 1300.0,
+            thermal_expansion: 250.0e-6,
+            max_service_temp_c: 200.0,
+            relative_cost: 0.45,
+            orthotropic: None,
+            ortho_strength: None,
+            orientation_deg: [0.0; 3],
+        },
+        Material {
+            id: "Natural_Rubber".into(),
+            name: "Natural Rubber (Vulcanized NR 50A, Hyperelastic)".into(),
+            category: "Elastomer".into(),
+            youngs_modulus: 2.044e6,
+            poissons_ratio: 0.46,
+            yield_strength: 15.0e6,
+            ultimate_strength: 25.0e6,
+            density: 930.0,
+            thermal_conductivity: 0.14,
+            electrical_conductivity: 1.0e-13,
+            specific_heat: 1900.0,
+            thermal_expansion: 220.0e-6,
+            max_service_temp_c: 80.0,
+            relative_cost: 0.30,
+            orthotropic: None,
+            ortho_strength: None,
+            orientation_deg: [0.0; 3],
+        },
+        Material {
+            id: "Neoprene_70A".into(),
+            name: "Neoprene CR Rubber (Shore 70A, Hyperelastic)".into(),
+            category: "Elastomer".into(),
+            youngs_modulus: 5.22e6,
+            poissons_ratio: 0.45,
+            yield_strength: 12.0e6,
+            ultimate_strength: 18.0e6,
+            density: 1230.0,
+            thermal_conductivity: 0.19,
+            electrical_conductivity: 1.0e-12,
+            specific_heat: 1600.0,
+            thermal_expansion: 200.0e-6,
+            max_service_temp_c: 110.0,
+            relative_cost: 0.40,
+            orthotropic: None,
+            ortho_strength: None,
+            orientation_deg: [0.0; 3],
+        },
     ]
 }
 
@@ -850,6 +923,9 @@ pub fn lookup_material(query: &str) -> Result<Material> {
         "petg_fdm" | "fdm_petg" | "petg_anisotropic" => "PETG_FDM",
         "abs" => "ABS",
         "nylon" | "pa12" | "nylon_pa12" | "pa_12" => "Nylon_PA12",
+        "silicone" | "silicone_60a" | "silicone60a" | "vmq" => "Silicone_60A",
+        "rubber" | "natural_rubber" | "nr" | "elastomer" => "Natural_Rubber",
+        "neoprene" | "neoprene_70a" | "neoprene70a" | "cr" => "Neoprene_70A",
         _ => "",
     };
 

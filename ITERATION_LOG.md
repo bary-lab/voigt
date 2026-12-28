@@ -449,3 +449,18 @@
     - 三场耦合两端轴向固支母排热压应力：$\sigma_{xx} = -59.886\,\text{MPa}$ vs 解析 $-\frac{2}{3}E\alpha\Delta T_{\max} = -60.121\,\text{MPa}$（误差 **`0.3906%`**，严格吻合 16 单元梯形抛物线离散理论值 $1/256$）；
     - 同步验证 `CurrentIn` 注入电流边界（误差 `< 0.001%`）与高电流母排 `.vgt` DSL + `wasm_api` + 零 CDN HTML5 + MCP `voigt_eval` + `JOULE_OVERHEAT` 全链路闭环。
   - 全量验收：`#![forbid(unsafe_code)]`、`PRODUCTION_UNWRAP_EXPECT_COUNT=0`、唯一依赖 `flate2`、`cargo clippy --all-targets -- -D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings` 零警告、`wasm32-unknown-unknown` 零警告、`cargo test` **72/72 全绿**、`release-lite` **1,108 KB**（`1,134,864 bytes` / `1.08 MiB`，仅 `+16 KB`，严格 `<= 1.15 MB`）、`release` **1.74 MiB**（`1,824,816 bytes`）。
+
+
+## v3.6.14 — 3D 可压缩 Neo-Hookean 超弹性有限变形求解器（`solve: hyperelastic`）+ 二进制体积治理
+- **超弹性体材料库与精确 Total Lagrangian Neo-Hookean 本构内核（`src/material.rs`, `src/nonlinear.rs`）**：
+  - 材料库升级至 **18 种内置工程材料**，新增 3 种工程橡胶/弹性体：`Silicone_60A`、`Natural_Rubber`、`Neoprene_70A`（及 `silicone`/`rubber`/`nr`/`neoprene`/`cr` 别名）与 `lame_constants()` / `is_hyperelastic_elastomer()`。
+  - 复用 `src/nonlinear.rs` 全拉格朗日 Newton-Raphson 框架，新增 `ConstitutiveModel::NeoHookean`，精确实现应变能密度 $W(\mathbf{F}) = \frac{\mu}{2}(I_1 - 3 - 2\ln J) + \frac{\lambda}{2}(\ln J)^2$、第二 Piola-Kirchhoff 应力 $\mathbf{S} = \mu(\mathbf{I}-\mathbf{C}^{-1}) + \lambda(\ln J)\mathbf{C}^{-1}$、精确一致算法材料切线张量 $\mathbb{C}_{IJKL} = \lambda C^{-1}_{IJ}C^{-1}_{KL} + (\mu-\lambda\ln J)(C^{-1}_{IK}C^{-1}_{JL} + C^{-1}_{IL}C^{-1}_{JK})$（中心差分校验 `< 1e-6`）、真实 Cauchy 应力 $\boldsymbol{\sigma}=\frac{1}{J}\mathbf{F}\mathbf{S}\mathbf{F}^T$、最大主伸长比 $\lambda_{\max}$、体积比 $J=\det\mathbf{F}$ 与对数 Hencky 应变。
+  - 在 `.vgt` DSL 接入 `solve: hyperelastic(...)`（支持 `mu`/`lambda`/`kappa` 覆写，选用内置弹性体且未显式指定 `solve:` 时自动路由），全链路贯通 JSON（`hyperelastic` 摘要对象）、CLI、VTU、零 CDN HTML5 查看器、MCP 与 `wasm_api`。
+- **共享分发与序列化体积整理（`src/json.rs`, `src/export.rs`, `src/audit.rs`, `src/dsl.rs`, `src/main.rs`, `src/mcp.rs`, `src/wasm_api.rs`）**：
+  - 提炼统一的 `executed_simulation_to_json` 与 `write_vtu_for_executed`（消除 CLI / MCP / WASM 三处 `-370` 行重复 15 分支分发），在 `src/json.rs` 增设 `#[inline(never)]` 字段辅助函数（`j_num`/`j_r2`/`j_r4`/`j_r6`/`j_str`/`j_bool`/`j_val`）并在 `src/dsl.rs` 提炼 `opt_arg_f64` / `parse_err_line` 并切换参数表为 `BTreeMap`——在新增整套 Neo-Hookean 超弹性物理内核与 3 种弹性体材料后，`release-lite` 反而 **净缩减 `-16 bytes`**（`1,134,848 bytes` = **`1,108 KB` / `1.08 MiB`**），`release` 更是 **净缩减 `-49.6 KB`**（`1.74 MiB` → **`1.69 MiB`**）！
+- **第 34 项黄金解析基准与全红线验收**：
+  - 新增 `golden_neo_hookean_large_strain_stretch`（3D `HEX8` `Silicone_60A`）：
+    - **+50% 大应变单轴拉伸（$\lambda_1=1.50$，单加载步 `nr_tol=1e-9`）**：仅 **6 步**二次收敛！$\lambda_2=0.830679$、$J=1.035041$、Cauchy $\sigma_{11}=1.6579\,\text{MPa}$、第一 PK $P_{11}=1.1440\,\text{MPa}$，四项误差全部 **`0.00000%`**；
+    - **-30% 大应变压缩（$\lambda_1=0.70$）**：$J=0.959627$、$\sigma_{11}=-1.0098\,\text{MPa}$，误差全部 **`0.00000%`**；
+    - 同步验证 `.vgt` DSL `solve: hyperelastic` + `wasm_api` + 零 CDN HTML5 + MCP `voigt_eval` 全闭环。
+  - 全量验收：`#![forbid(unsafe_code)]`、`PRODUCTION_UNWRAP_EXPECT_COUNT=0`、唯一依赖 `flate2`、`cargo clippy --all-targets -- -D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings` 零警告、`wasm32-unknown-unknown` 零警告、`cargo test` **73/73 全绿**、`release-lite` **1,108 KB**（`1,134,848 bytes` / `1.08 MiB`，严格 `<= 1.12 MiB` 且 `<= 1.15 MB`）、`release` **1.69 MiB**（`1,775,264 bytes`）。
