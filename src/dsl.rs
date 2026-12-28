@@ -7,7 +7,10 @@ use crate::error::{Result, VoigtError};
 use crate::geometry::{NamedHole, ParametricPart, SdfNode, TriMesh, builtin_part};
 use crate::harmonic::{FatigueSpec, HarmonicProblem, HarmonicResult, solve_harmonic};
 use crate::json::JsonValue;
-use crate::material::{Material, lookup_material};
+use crate::material::{
+    LaminateAudit, LaminateProperties, LaminateSpec, Material, evaluate_laminate_fpf_on_stresses,
+    homogenize_laminate, lookup_material,
+};
 use crate::math::Vec3;
 use crate::mesh::{BBox, ElementKind, VolumeMesh};
 use crate::mesher::{MesherConfig, mesh_parametric_part, mesh_trimesh, mesh_trimesh_clipped};
@@ -221,6 +224,7 @@ pub struct SimulationSpec {
     pub surface_snap: bool,
     pub material_id: String,
     pub orientation_deg: [f64; 3],
+    pub laminate: Option<LaminateSpec>,
     pub material_regions: Vec<MaterialRegionSpec>,
     pub adaptive: Option<AdaptiveConfig>,
     pub fatigue: Option<FatigueSpec>,
@@ -257,6 +261,8 @@ pub struct ExecutedSimulation {
     pub adaptive_history: Vec<AdaptiveStep>,
     pub scl_results: Vec<StressLinearizationResult>,
     pub submodel_result: Option<Box<SubmodelResult>>,
+    pub laminate: Option<LaminateProperties>,
+    pub laminate_audit: Option<LaminateAudit>,
 }
 
 /// Parse a compact Voigt `.vgt` simulation DSL script.
@@ -268,6 +274,7 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
     let mut surface_snap = true;
     let mut material_id = "Al6061_T6".to_string();
     let mut orientation_deg = [0.0; 3];
+    let mut laminate: Option<LaminateSpec> = None;
     let mut material_regions = Vec::new();
     let mut adaptive: Option<AdaptiveConfig> = None;
     let mut fatigue: Option<FatigueSpec> = None;
@@ -364,19 +371,33 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
                 }
                 "material" => {
                     if let Some((mat_name, args_str)) = split_call(val) {
-                        material_id = unquote(mat_name).unwrap_or_else(|| mat_name.to_string());
-                        let map = parse_named_args(args_str, line_no + 1)?;
-                        if let Some(ang) = map.get("angle").or_else(|| map.get("fiber_angle")) {
-                            let deg = parse_value_with_unit(ang, line_no + 1)?;
-                            orientation_deg = [0.0, 0.0, deg];
-                        }
-                        if let Some(ori) = map.get("orientation") {
-                            let v = parse_vec3_expr(ori, line_no + 1)?;
-                            orientation_deg = v.to_array();
+                        if mat_name.eq_ignore_ascii_case("laminate") {
+                            let map = parse_named_args(args_str, line_no + 1)?;
+                            let lam = parse_laminate_spec(&map, line_no + 1)?;
+                            material_id = lam.base_material_id.clone();
+                            laminate = Some(lam);
+                        } else {
+                            material_id = unquote(mat_name).unwrap_or_else(|| mat_name.to_string());
+                            let map = parse_named_args(args_str, line_no + 1)?;
+                            if let Some(ang) = map.get("angle").or_else(|| map.get("fiber_angle")) {
+                                let deg = parse_value_with_unit(ang, line_no + 1)?;
+                                orientation_deg = [0.0, 0.0, deg];
+                            }
+                            if let Some(ori) = map.get("orientation") {
+                                let v = parse_vec3_expr(ori, line_no + 1)?;
+                                orientation_deg = v.to_array();
+                            }
                         }
                     } else {
                         material_id = unquote(val).unwrap_or_else(|| val.to_string());
                     }
+                }
+                "laminate" => {
+                    let args_str = split_call(val).map(|(_, a)| a).unwrap_or(val);
+                    let map = parse_named_args(args_str, line_no + 1)?;
+                    let lam = parse_laminate_spec(&map, line_no + 1)?;
+                    material_id = lam.base_material_id.clone();
+                    laminate = Some(lam);
                 }
                 "orientation" => {
                     let v = parse_vec3_expr(val, line_no + 1)?;
@@ -702,6 +723,11 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
                         cell_size_m: sz_m,
                     });
                 }
+                "laminate" => {
+                    let lam = parse_laminate_spec(&args, line_no + 1)?;
+                    material_id = lam.base_material_id.clone();
+                    laminate = Some(lam);
+                }
                 "region" => {
                     let box_str = args.get("box").ok_or_else(|| {
                         VoigtError::Parse(format!(
@@ -935,6 +961,7 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
         surface_snap,
         material_id,
         orientation_deg,
+        laminate,
         material_regions,
         adaptive,
         fatigue,
@@ -1039,7 +1066,18 @@ impl LoadedGeometry {
 /// Execute a parsed DSL `SimulationSpec` end-to-end: build/load geometry -> mesh (with optional
 /// ZZ-driven closed-loop adaptive refinement) -> resolve semantic anchors -> solve!
 pub fn execute_spec(spec: SimulationSpec, base_dir: Option<&Path>) -> Result<ExecutedSimulation> {
-    let material = lookup_material(&spec.material_id)?.with_orientation_deg(spec.orientation_deg);
+    let laminate_props = if let Some(ref lam_spec) = spec.laminate {
+        Some(homogenize_laminate(lam_spec)?)
+    } else {
+        None
+    };
+    let material = if let Some(ref lam) = laminate_props {
+        lam.homogenized_material
+            .clone()
+            .with_orientation_deg(spec.orientation_deg)
+    } else {
+        lookup_material(&spec.material_id)?.with_orientation_deg(spec.orientation_deg)
+    };
 
     let loaded = match &spec.geometry {
         GeometrySpec::BuiltinPart(name) => LoadedGeometry::Part(builtin_part(name)?, false),
@@ -1295,6 +1333,26 @@ pub fn execute_spec(spec: SimulationSpec, base_dir: Option<&Path>) -> Result<Exe
         None
     };
 
+    // Evaluate Classical Laminate Theory (CLT) ply-by-ply First-Ply Failure audit if laminate is active
+    let laminate_audit = if let Some(ref lam) = laminate_props {
+        let stresses_opt: Option<&[crate::math::StressTensor]> = match &final_outcome {
+            SimulationOutcome::Static(r) => Some(&r.nodal_stresses),
+            SimulationOutcome::LoadcaseEnvelope(env) => env
+                .cases
+                .get(env.governing_loadcase_idx)
+                .map(|c| c.result.nodal_stresses.as_slice()),
+            SimulationOutcome::NonlinearStatic(nl) => Some(&nl.static_result.nodal_stresses),
+            SimulationOutcome::Plastic(pl) => Some(&pl.static_result.nodal_stresses),
+            SimulationOutcome::ThermoElastic(_, st) => Some(&st.nodal_stresses),
+            SimulationOutcome::PrestressedModal(pm) => Some(&pm.preload_static.nodal_stresses),
+            SimulationOutcome::TopOpt(tp) => Some(&tp.optimized_static.nodal_stresses),
+            _ => None,
+        };
+        stresses_opt.map(|st| evaluate_laminate_fpf_on_stresses(lam, st))
+    } else {
+        None
+    };
+
     Ok(ExecutedSimulation {
         spec,
         material,
@@ -1304,6 +1362,8 @@ pub fn execute_spec(spec: SimulationSpec, base_dir: Option<&Path>) -> Result<Exe
         adaptive_history,
         scl_results,
         submodel_result,
+        laminate: laminate_props,
+        laminate_audit,
     })
 }
 
@@ -2753,6 +2813,7 @@ impl DslDiagnostics {
 pub fn inspect_dsl(dsl_text: &str, _base_dir: Option<&Path>) -> Result<DslDiagnostics> {
     let spec = parse_dsl(dsl_text)?;
     let mat = lookup_material(&spec.material_id)?;
+    let is_ortho_mat = mat.orthotropic.is_some() || spec.laminate.is_some();
     let (geometry_kind, geometry_source, bbox_m) = match &spec.geometry {
         GeometrySpec::BuiltinPart(p) => {
             let sz = builtin_part(p).ok().map(|bp| bp.bbox.size());
@@ -2916,7 +2977,7 @@ pub fn inspect_dsl(dsl_text: &str, _base_dir: Option<&Path>) -> Result<DslDiagno
         estimated_dofs: est_dofs,
         estimated_ram_mb: est_ram_mb,
         material_id: spec.material_id,
-        is_orthotropic: mat.orthotropic.is_some(),
+        is_orthotropic: is_ortho_mat,
         orientation_deg: spec.orientation_deg,
         region_materials: spec
             .material_regions
@@ -2939,6 +3000,83 @@ pub fn inspect_dsl(dsl_text: &str, _base_dir: Option<&Path>) -> Result<DslDiagno
 /// Format `DslDiagnostics` as pretty JSON string (`voigt.inspect.v1`).
 pub fn format_dsl_diagnostics_json(diag: &DslDiagnostics) -> String {
     diag.to_json().to_json_pretty()
+}
+
+fn parse_laminate_spec(
+    args: &std::collections::HashMap<String, String>,
+    line_no: usize,
+) -> Result<LaminateSpec> {
+    let base_raw = args
+        .get("base")
+        .or_else(|| args.get("material"))
+        .or_else(|| args.get("ply"))
+        .ok_or_else(|| {
+            VoigtError::Parse(format!(
+                "Line {line_no}: laminate() requires base=<material_id> (e.g. CFRP_T300)"
+            ))
+        })?;
+    let base_material_id = unquote(base_raw).unwrap_or_else(|| base_raw.clone());
+
+    let ang_raw = args
+        .get("angles")
+        .or_else(|| args.get("layup"))
+        .or_else(|| args.get("stack"))
+        .ok_or_else(|| {
+            VoigtError::Parse(format!(
+                "Line {line_no}: laminate() requires angles=[0, 45, -45, 90]"
+            ))
+        })?;
+    let t = ang_raw.trim();
+    let inner = t
+        .strip_prefix('[')
+        .and_then(|r| r.strip_suffix(']'))
+        .ok_or_else(|| {
+            VoigtError::Parse(format!(
+                "Line {line_no}: laminate angles must be a bracketed list [...], got '{ang_raw}'"
+            ))
+        })?;
+    let mut angles_deg = Vec::new();
+    for part in split_top_level_commas(inner) {
+        angles_deg.push(parse_value_with_unit(part, line_no)?);
+    }
+    if angles_deg.is_empty() {
+        return Err(VoigtError::Parse(format!(
+            "Line {line_no}: laminate angles list cannot be empty"
+        )));
+    }
+
+    let symmetric = args
+        .get("symmetric")
+        .or_else(|| args.get("sym"))
+        .map(|s| s.eq_ignore_ascii_case("true") || s == "1")
+        .unwrap_or(true);
+
+    let ply_thickness_m = if let Some(pt_str) = args
+        .get("ply_thickness")
+        .or_else(|| args.get("thickness"))
+        .or_else(|| args.get("t_ply"))
+    {
+        let trimmed = pt_str.trim();
+        let has_unit = trimmed
+            .bytes()
+            .any(|b| b.is_ascii_alphabetic() && b != b'e' && b != b'E');
+        let val = parse_value_with_unit(trimmed, line_no)?;
+        // Bare ply thickness like `0.125` (> 10 mm in meters) is universally specified in millimeters
+        if !has_unit && val > 0.01 {
+            val * 1e-3
+        } else {
+            val
+        }
+    } else {
+        0.125e-3
+    };
+
+    Ok(LaminateSpec {
+        base_material_id,
+        angles_deg,
+        symmetric,
+        ply_thickness_m,
+    })
 }
 
 /// Parse a numeric literal with optional SI engineering unit suffix (mm, cm, m, N, kN, Pa, MPa, GPa, W, C, K, kg, g, Hz, W/m2, W/m2K).

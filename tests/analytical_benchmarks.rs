@@ -3369,3 +3369,175 @@ fn golden_submodeling_and_bolt_joint_audit() {
         top_bj.tearout_fos
     );
 }
+
+#[test]
+fn golden_clt_laminate_homogenization_and_fpf_audit() {
+    use voigt::audit::audit_executed_simulation;
+    use voigt::dsl::{SimulationOutcome, execute_spec, parse_dsl};
+    use voigt::material::{LaminateSpec, homogenize_laminate, lamina_q_matrix};
+    use voigt::mcp::handle_mcp_message;
+    use voigt::wasm_api::{eval_dsl_json, solve_dsl_json};
+
+    // Base lamina CFRP_T300 (E1=135 GPa, E2=10 GPa, nu12=0.28, G12=5 GPa, Xt=1500, Xc=1200, Yt=50, Yc=200, S12=70 MPa)
+    let cfrp = lookup_material("CFRP_T300").unwrap();
+    let ortho = cfrp.orthotropic.unwrap();
+    let str_o = cfrp.ortho_strength.unwrap();
+    let q = lamina_q_matrix(&ortho);
+    let (q11, q22, q12) = (q[0][0], q[1][1], q[0][1]);
+
+    // 1. [0/90]s Symmetric Cross-Ply Exact Closed-Form CLT Verification
+    let cp_spec = LaminateSpec {
+        base_material_id: "CFRP_T300".into(),
+        angles_deg: vec![0.0, 90.0],
+        symmetric: true,
+        ply_thickness_m: 0.125e-3,
+    };
+    let cp = homogenize_laminate(&cp_spec).unwrap();
+    assert!(cp.is_symmetric && cp.is_balanced);
+    assert!(cp.b_coupling_norm < 1e-12);
+    assert_eq!(cp.full_angles_deg, vec![0.0, 90.0, 90.0, 0.0]);
+
+    let ex_cp_exact = ((q11 + q22).powi(2) - 4.0 * q12 * q12) / (2.0 * (q11 + q22));
+    let nu_cp_exact = 2.0 * q12 / (q11 + q22);
+    let err_cp_ex = (cp.ex_eff - ex_cp_exact).abs() / ex_cp_exact;
+    let err_cp_ey = (cp.ey_eff - ex_cp_exact).abs() / ex_cp_exact;
+    let err_cp_nu = (cp.nu_xy_eff - nu_cp_exact).abs() / nu_cp_exact;
+    println!(
+        "[CLT [0/90]s] Ex={:.4} GPa Ey={:.4} GPa (exact {:.4} GPa, err={:.5}%) | nu_xy={:.6} (exact {:.6}, err={:.5}%) | ||B||={:.2e}",
+        cp.ex_eff * 1e-9,
+        cp.ey_eff * 1e-9,
+        ex_cp_exact * 1e-9,
+        err_cp_ex.max(err_cp_ey) * 100.0,
+        cp.nu_xy_eff,
+        nu_cp_exact,
+        err_cp_nu * 100.0,
+        cp.b_coupling_norm
+    );
+    assert!(err_cp_ex < 1e-4, "[0/90]s Ex err {:.5}% >= 0.01%", err_cp_ex * 100.0);
+    assert!(err_cp_ey < 1e-4, "[0/90]s Ey err {:.5}% >= 0.01%", err_cp_ey * 100.0);
+    assert!(err_cp_nu < 1e-4, "[0/90]s nu err {:.5}% >= 0.01%", err_cp_nu * 100.0);
+
+    // 2. [0/45/-45/90]s Quasi-Isotropic 8-Ply Exact Invariant Verification
+    let qi_spec = LaminateSpec {
+        base_material_id: "CFRP_T300".into(),
+        angles_deg: vec![0.0, 45.0, -45.0, 90.0],
+        symmetric: true,
+        ply_thickness_m: 0.125e-3,
+    };
+    let qi = homogenize_laminate(&qi_spec).unwrap();
+    assert!(qi.is_symmetric && qi.is_balanced);
+    assert!(qi.b_coupling_norm < 1e-12);
+    assert_eq!(qi.full_angles_deg.len(), 8);
+
+    let g_iso_rel = qi.ex_eff / (2.0 * (1.0 + qi.nu_xy_eff));
+    let err_qi_xy = (qi.ex_eff - qi.ey_eff).abs() / qi.ex_eff;
+    let err_qi_g = (qi.gxy_eff - g_iso_rel).abs() / g_iso_rel;
+    println!(
+        "[CLT [0/45/-45/90]s] Ex={:.4} GPa Ey={:.4} GPa (diff={:.5}%) | Gxy={:.4} GPa vs Ex/(2(1+nu))={:.4} GPa (err={:.5}%) | nu_xy={:.5}",
+        qi.ex_eff * 1e-9,
+        qi.ey_eff * 1e-9,
+        err_qi_xy * 100.0,
+        qi.gxy_eff * 1e-9,
+        g_iso_rel * 1e-9,
+        err_qi_g * 100.0,
+        qi.nu_xy_eff
+    );
+    assert!(err_qi_xy < 1e-4, "Quasi-isotropic Ex vs Ey diff {:.5}% >= 0.01%", err_qi_xy * 100.0);
+    assert!(err_qi_g < 1e-3, "Quasi-isotropic Gxy relation err {:.5}% >= 0.1%", err_qi_g * 100.0);
+
+    // Verify unsymmetric [0/90] is flagged with non-zero B coupling matrix
+    let unsym = homogenize_laminate(&LaminateSpec {
+        base_material_id: "CFRP_T300".into(),
+        angles_deg: vec![0.0, 90.0],
+        symmetric: false,
+        ply_thickness_m: 0.125e-3,
+    })
+    .unwrap();
+    assert!(!unsym.is_symmetric);
+    assert!(unsym.b_coupling_norm > 0.05);
+
+    // 3. End-to-End 3D Solid FEA + `.vgt` DSL Uniaxial Tension [0/90]s First-Ply Failure (FPF) Audit!
+    //    Bar: 200mm x 20mm x 10mm (A = 200 mm^2), uniaxial force Fx = 80,000 N -> sigma_x = 400 MPa!
+    let sigma_x = 400.0e6_f64;
+    let dsl_lam = r#"model "cfrp_crossply_fpf" {
+  geometry: box(200mm, 20mm, 10mm)
+  mesh: hex8(size=10mm)
+  laminate(base=CFRP_T300, angles=[0, 90], symmetric=true, ply_thickness=0.125)
+  fix(face="left", axes="x")
+  fix(face="bottom", axes="y")
+  fix(face="back", axes="z")
+  load(face="right", force=[80000N, 0, 0])
+  solve: static(safety_factor=1.5)
+}"#;
+    let exec = execute_spec(parse_dsl(dsl_lam).unwrap(), None).unwrap();
+    let st_res = match &exec.outcome {
+        SimulationOutcome::Static(r) => r,
+        _ => panic!("expected static outcome"),
+    };
+
+    // Check 3D FEA axial displacement matches exact CLT homogenized stiffness Ex_eff!
+    let u_exact = sigma_x * 0.200 / ex_cp_exact;
+    let right_nodes = exec.mesh.select_nodes(|_, p| (p.x - 0.200).abs() < 1e-6);
+    let avg_ux: f64 = right_nodes
+        .iter()
+        .map(|&n| st_res.displacements[n].x)
+        .sum::<f64>()
+        / right_nodes.len() as f64;
+    let err_u = (avg_ux - u_exact).abs() / u_exact;
+    assert!(err_u < 1e-4, "3D CLT axial elongation err {:.5}% >= 0.01%", err_u * 100.0);
+
+    // Exact analytical CLT 90-deg ply stress & Tsai-Wu / Max-Stress FPF Reserve Factor under sigma_x = 400 MPa:
+    let eps_x_exact = sigma_x / ex_cp_exact;
+    let eps_y_exact = -nu_cp_exact * eps_x_exact;
+    // In 90-deg ply: eps_1 = eps_y, eps_2 = eps_x
+    let s1_90 = q11 * eps_y_exact + q12 * eps_x_exact;
+    let s2_90 = q12 * eps_y_exact + q22 * eps_x_exact;
+    let (_, tw_rf_exact) =
+        str_o.tsai_wu_local(&voigt::math::StressTensor::from_voigt([s1_90, s2_90, 0.0, 0.0, 0.0, 0.0]));
+    let ms_rf_exact = str_o.yt / s2_90;
+
+    let la = exec.laminate_audit.as_ref().expect("laminate_audit present");
+    assert_eq!(la.num_plies, 4);
+    assert!((la.fpf_angle_deg - 90.0).abs() < 1e-6, "FPF must occur in 90-deg ply");
+    assert_eq!(la.fpf_mode, "matrix_tension");
+    let err_tw_rf = (la.fpf_reserve_factor - tw_rf_exact).abs() / tw_rf_exact;
+    let err_ms_rf = (la.fpf_max_stress_rf - ms_rf_exact).abs() / ms_rf_exact;
+    println!(
+        "[CLT 3D FPF [0/90]s] u_err={:.5}% | FPF ply #{} ({:.0}deg, mode={}) | TW_RF={:.5} (exact {:.5}, err={:.5}%) | MS_RF={:.5} (exact {:.5}, err={:.5}%)",
+        err_u * 100.0,
+        la.fpf_ply_index,
+        la.fpf_angle_deg,
+        la.fpf_mode,
+        la.fpf_reserve_factor,
+        tw_rf_exact,
+        err_tw_rf * 100.0,
+        la.fpf_max_stress_rf,
+        ms_rf_exact,
+        err_ms_rf * 100.0
+    );
+    assert!(err_tw_rf < 1e-4, "FPF Tsai-Wu RF err {:.5}% >= 0.01%", err_tw_rf * 100.0);
+    assert!(err_ms_rf < 1e-4, "FPF Max-Stress RF err {:.5}% >= 0.01%", err_ms_rf * 100.0);
+
+    // Audit flags FPF failure (since RF < 1.0 at 400 MPa on [0/90]s!) and emits LAMINATE_FPF recommendation
+    let audit = audit_executed_simulation(&exec);
+    assert_eq!(audit.verdict, voigt::audit::AuditVerdict::Fail);
+    assert!(audit.recommendations.iter().any(|r| r.category == "LAMINATE_FPF"));
+
+    // Verify WASM API & MCP JSON wiring
+    let solve_json = solve_dsl_json(dsl_lam);
+    assert!(solve_json.contains("\"ok\":true") && solve_json.contains("\"laminate_audit\""));
+    let eval_json = eval_dsl_json(dsl_lam);
+    assert!(eval_json.contains("\"ok\":true") && eval_json.contains("\"matrix_tension\""));
+    assert!(eval_json.contains("\"abd_summary\"") && eval_json.contains("\"first_ply_failure\""));
+
+    let escaped = dsl_lam
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n");
+    let req = format!(
+        r#"{{"jsonrpc":"2.0","id":88,"method":"tools/call","params":{{"name":"voigt_eval","arguments":{{"dsl":"{escaped}"}}}}}}"#
+    );
+    let resp = handle_mcp_message(&req).unwrap().to_json_string();
+    assert!(!resp.contains("\"isError\":true"));
+    assert!(resp.contains("laminate_audit") && resp.contains("matrix_tension"));
+}

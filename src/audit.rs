@@ -2,10 +2,11 @@ use std::collections::BTreeMap;
 
 use crate::dsl::{AdaptiveStep, DslStatement, ExecutedSimulation, SimulationOutcome, SolveSpec};
 use crate::dynamics::TransientDynamicResult;
+use crate::export::laminate_audit_to_json;
 use crate::geometry::NamedHole;
 use crate::harmonic::{FatigueResult, HarmonicResult, evaluate_fatigue};
 use crate::json::JsonValue;
-use crate::material::{Material, builtin_materials};
+use crate::material::{LaminateAudit, Material, builtin_materials};
 use crate::math::Vec3;
 use crate::mesh::VolumeMesh;
 use crate::modal::{ModalResult, PrestressedModalResult};
@@ -104,6 +105,7 @@ pub struct EngineeringAudit {
     pub governing_loadcase: Option<String>,
     pub stress_linearization: Vec<StressLinearizationResult>,
     pub bolt_joints: Vec<BoltJointAudit>,
+    pub laminate_audit: Option<LaminateAudit>,
     pub hotspots: Vec<HotspotInfo>,
     pub recommendations: Vec<RedesignAction>,
     pub material_alternatives: Vec<MaterialAlternative>,
@@ -298,6 +300,9 @@ impl EngineeringAudit {
                 .collect();
             m.insert("bolt_joints".into(), JsonValue::Array(bjs));
         }
+        if let Some(ref la) = self.laminate_audit {
+            m.insert("laminate_audit".into(), laminate_audit_to_json(la));
+        }
 
         let hs: Vec<JsonValue> = self
             .hotspots
@@ -449,6 +454,86 @@ pub fn audit_executed_simulation(exec: &ExecutedSimulation) -> EngineeringAudit 
     };
     audit.adaptive_history = exec.adaptive_history.clone();
     audit.stress_linearization = exec.scl_results.clone();
+    if let Some(ref la) = exec.laminate_audit {
+        if !la.is_symmetric {
+            if audit.verdict == AuditVerdict::Pass {
+                audit.verdict = AuditVerdict::Warning;
+                audit.score_0_100 = audit.score_0_100.min(78);
+            }
+            audit.recommendations.push(RedesignAction {
+                category: "LAMINATE_UNSYMMETRIC".into(),
+                priority: "RECOMMENDED".into(),
+                summary: format!(
+                    "Unsymmetric layup detected (||B||/(||A||*H) = {:.3e}): induces cure warpage & bend-extension coupling",
+                    la.b_coupling_norm
+                ),
+                quantitative_detail:
+                    "Mirror the laminate stacking sequence (`symmetric=true`) to drive B = 0 and eliminate thermal warpage."
+                        .into(),
+            });
+        }
+        if !la.is_balanced {
+            if audit.verdict == AuditVerdict::Pass {
+                audit.verdict = AuditVerdict::Warning;
+                audit.score_0_100 = audit.score_0_100.min(82);
+            }
+            audit.recommendations.push(RedesignAction {
+                category: "LAMINATE_UNBALANCED".into(),
+                priority: "RECOMMENDED".into(),
+                summary:
+                    "Unbalanced layup (A16/A26 != 0): axial load induces unintended in-plane shear distortion"
+                        .into(),
+                quantitative_detail:
+                    "Pair every +theta off-axis ply with an equal-thickness -theta ply to achieve A16 = A26 = 0."
+                        .into(),
+            });
+        }
+        if let Some(ref mut cur_fos) = audit.min_safety_factor {
+            *cur_fos = (*cur_fos).min(la.fpf_reserve_factor);
+        } else {
+            audit.min_safety_factor = Some(la.fpf_reserve_factor);
+        }
+        if la.fpf_reserve_factor < audit.target_safety_factor {
+            if la.fpf_reserve_factor < 1.0 {
+                audit.verdict = AuditVerdict::Fail;
+                audit.score_0_100 = audit.score_0_100.min(28);
+            } else if audit.verdict == AuditVerdict::Pass {
+                audit.verdict = AuditVerdict::Warning;
+                audit.score_0_100 = audit.score_0_100.min(68);
+            }
+            let fix_hint = match la.fpf_mode.as_str() {
+                "matrix_tension" | "matrix_compression" => {
+                    "Matrix cracking governs FPF: add +/-45 deg plies or re-orient transverse 90 deg plies toward principal load direction."
+                }
+                "in_plane_shear" => {
+                    "In-plane shear governs FPF: increase +/-45 deg ply fraction."
+                }
+                _ => "Fiber failure governs FPF: increase laminate ply count along primary load axis.",
+            };
+            audit.recommendations.insert(
+                0,
+                RedesignAction {
+                    category: "LAMINATE_FPF".into(),
+                    priority: if la.fpf_reserve_factor < 1.0 {
+                        "CRITICAL"
+                    } else {
+                        "RECOMMENDED"
+                    }
+                    .into(),
+                    summary: format!(
+                        "First-Ply Failure at ply #{} ({:.1} deg): Tsai-Wu RF = {:.2}x (FI = {:.3}), mode = {}",
+                        la.fpf_ply_index,
+                        la.fpf_angle_deg,
+                        la.fpf_reserve_factor,
+                        la.fpf_tsai_wu_index,
+                        la.fpf_mode
+                    ),
+                    quantitative_detail: fix_hint.into(),
+                },
+            );
+        }
+        audit.laminate_audit = Some(la.clone());
+    }
     audit.bolt_joints = audit_bolt_joints(
         &exec.mesh,
         &exec.material,
@@ -824,6 +909,7 @@ pub fn audit_static(
         governing_loadcase: None,
         stress_linearization: Vec::new(),
         bolt_joints: Vec::new(),
+        laminate_audit: None,
         hotspots,
         recommendations: recs,
         material_alternatives: alts,
@@ -999,6 +1085,7 @@ pub fn audit_thermal(
         governing_loadcase: None,
         stress_linearization: Vec::new(),
         bolt_joints: Vec::new(),
+        laminate_audit: None,
         hotspots,
         recommendations: recs,
         material_alternatives: Vec::new(),
@@ -1106,6 +1193,7 @@ pub fn audit_modal(
         governing_loadcase: None,
         stress_linearization: Vec::new(),
         bolt_joints: Vec::new(),
+        laminate_audit: None,
         hotspots: Vec::new(),
         recommendations: recs,
         material_alternatives: Vec::new(),
@@ -1174,6 +1262,7 @@ pub fn audit_harmonic(model_name: &str, hm: &HarmonicResult) -> EngineeringAudit
         governing_loadcase: None,
         stress_linearization: Vec::new(),
         bolt_joints: Vec::new(),
+        laminate_audit: None,
         hotspots: Vec::new(),
         recommendations: recs,
         material_alternatives: Vec::new(),
@@ -1250,6 +1339,7 @@ pub fn audit_transient_dynamic(
         governing_loadcase: None,
         stress_linearization: Vec::new(),
         bolt_joints: Vec::new(),
+        laminate_audit: None,
         hotspots: vec![HotspotInfo {
             rank: 1,
             value: td.peak_von_mises_pa * 1e-6,
@@ -1343,6 +1433,7 @@ pub fn audit_random_vibration(
         governing_loadcase: None,
         stress_linearization: Vec::new(),
         bolt_joints: Vec::new(),
+        laminate_audit: None,
         hotspots: vec![HotspotInfo {
             rank: 1,
             value: rv.max_vm_3sigma_pa * 1e-6,

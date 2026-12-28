@@ -803,7 +803,8 @@ pub fn lookup_material(query: &str) -> Result<Material> {
         "steel4140" | "steel_4140" | "4140" | "chromoly" | "steel" => "Steel_4140",
         "ti6al4v" | "ti_6al_4v" | "ti64" | "titanium" | "ti" => "Ti_6Al_4V",
         "copper" | "cu" | "copper_c110" | "c110" => "Copper_C110",
-        "cfrp" | "cfrp_ud" | "carbon" | "carbon_fiber" | "carbon_fibre" | "cf" => "CFRP",
+        "cfrp" | "cfrp_ud" | "cfrp_t300" | "t300" | "carbon" | "carbon_fiber" | "carbon_fibre"
+        | "cf" => "CFRP",
         "cfrp_woven" | "woven_cfrp" | "carbon_woven" | "cf_woven" => "CFRP_Woven",
         "pla" => "PLA",
         "pla_fdm" | "fdm_pla" | "pla_anisotropic" => "PLA_FDM",
@@ -828,6 +829,574 @@ pub fn lookup_material(query: &str) -> Result<Material> {
         return Ok(m);
     }
     Err(VoigtError::MaterialNotFound(query.to_string()))
+}
+
+/// Classical Laminate Theory (CLT) composite layup specification.
+#[derive(Debug, Clone)]
+pub struct LaminateSpec {
+    /// Base unidirectional/woven lamina material ID (e.g. "CFRP", "CFRP_T300").
+    pub base_material_id: String,
+    /// Ply fiber orientation angles [deg] (half-stack if `symmetric == true`, full stack otherwise).
+    pub angles_deg: Vec<f64>,
+    /// Mirror ply sequence symmetrically about laminate mid-plane (e.g. [0, 90]s -> [0, 90, 90, 0]).
+    pub symmetric: bool,
+    /// Single-ply thickness [m] (default 0.125 mm = 1.25e-4 m).
+    pub ply_thickness_m: f64,
+}
+
+impl LaminateSpec {
+    /// Expand half-stack into full ply angle sequence [deg] from bottom (z = -H/2) to top (z = +H/2).
+    pub fn full_stack_angles(&self) -> Vec<f64> {
+        let mut out = self.angles_deg.clone();
+        if self.symmetric {
+            for &a in self.angles_deg.iter().rev() {
+                out.push(a);
+            }
+        }
+        out
+    }
+}
+
+/// Homogenized Classical Laminate Theory (CLT) ABD stiffness matrices, effective engineering
+/// constants, and 3D orthotropic equivalent solid material for 3D FEA (`TET4`/`TET10`/`HEX8`).
+#[derive(Debug, Clone)]
+pub struct LaminateProperties {
+    pub base_material: Material,
+    pub full_angles_deg: Vec<f64>,
+    pub ply_thickness_m: f64,
+    pub total_thickness_m: f64,
+    pub is_symmetric: bool,
+    pub is_balanced: bool,
+    /// Extensional stiffness matrix A [N/m].
+    pub a_matrix: [[f64; 3]; 3],
+    /// Extension-bending coupling stiffness matrix B [N].
+    pub b_matrix: [[f64; 3]; 3],
+    /// Bending stiffness matrix D [N*m].
+    pub d_matrix: [[f64; 3]; 3],
+    /// Dimensionless relative B-coupling norm ||B||_F / (||A||_F * H).
+    pub b_coupling_norm: f64,
+    /// Effective in-plane engineering constants [Pa] / dimensionless.
+    pub ex_eff: f64,
+    pub ey_eff: f64,
+    pub gxy_eff: f64,
+    pub nu_xy_eff: f64,
+    pub nu_yx_eff: f64,
+    /// 3D homogenized orthotropic material (preserving transverse E3, G23, G13) ready for 3D FEA.
+    pub homogenized_material: Material,
+}
+
+/// Per-ply stress and failure evaluation in local fiber coordinates (1, 2, 12).
+#[derive(Debug, Clone)]
+pub struct PlyFailureResult {
+    /// 1-indexed ply number from bottom to top.
+    pub ply_index: usize,
+    pub angle_deg: f64,
+    pub sigma_1_mpa: f64,
+    pub sigma_2_mpa: f64,
+    pub tau_12_mpa: f64,
+    pub tsai_wu_index: f64,
+    pub tsai_wu_rf: f64,
+    pub max_stress_rf: f64,
+    /// Dominant failure mode: fiber_tension, fiber_compression, matrix_tension, matrix_compression, in_plane_shear.
+    pub dominant_mode: String,
+}
+
+/// Complete First-Ply Failure (FPF) laminate audit summary across all plies.
+#[derive(Debug, Clone)]
+pub struct LaminateAudit {
+    pub base_material_id: String,
+    pub num_plies: usize,
+    pub full_angles_deg: Vec<f64>,
+    pub total_thickness_mm: f64,
+    pub is_symmetric: bool,
+    pub is_balanced: bool,
+    pub b_coupling_norm: f64,
+    pub ex_eff_gpa: f64,
+    pub ey_eff_gpa: f64,
+    pub gxy_eff_gpa: f64,
+    pub nu_xy_eff: f64,
+    pub a11_n_per_mm: f64,
+    pub a22_n_per_mm: f64,
+    pub d11_n_mm: f64,
+    pub d22_n_mm: f64,
+    pub fpf_ply_index: usize,
+    pub fpf_angle_deg: f64,
+    pub fpf_reserve_factor: f64,
+    pub fpf_max_stress_rf: f64,
+    pub fpf_tsai_wu_index: f64,
+    pub fpf_mode: String,
+    pub critical_node: usize,
+    pub plies: Vec<PlyFailureResult>,
+}
+
+/// Reduced plane-stress lamina stiffness matrix Q in local fiber coordinates (1, 2, 12).
+pub fn lamina_q_matrix(ortho: &OrthotropicElastic) -> [[f64; 3]; 3] {
+    let nu21 = ortho.nu12 * (ortho.e2 / ortho.e1);
+    let denom = (1.0 - ortho.nu12 * nu21).max(1e-12);
+    let q11 = ortho.e1 / denom;
+    let q22 = ortho.e2 / denom;
+    let q12 = ortho.nu12 * ortho.e2 / denom;
+    let q66 = ortho.g12;
+    [[q11, q12, 0.0], [q12, q22, 0.0], [0.0, 0.0, q66]]
+}
+
+/// 3x3 in-plane engineering strain transform T_eps(theta): eps_local = T_eps * eps_global.
+fn clt_strain_transform(angle_deg: f64) -> [[f64; 3]; 3] {
+    let (s, c) = angle_deg.to_radians().sin_cos();
+    let c2 = c * c;
+    let s2 = s * s;
+    let sc = s * c;
+    [
+        [c2, s2, sc],
+        [s2, c2, -sc],
+        [-2.0 * sc, 2.0 * sc, c2 - s2],
+    ]
+}
+
+/// Transformed lamina stiffness matrix Q_bar(theta) = T_eps^T * Q * T_eps in global laminate axes.
+pub fn lamina_q_bar(q: &[[f64; 3]; 3], angle_deg: f64) -> [[f64; 3]; 3] {
+    let t = clt_strain_transform(angle_deg);
+    let mut qt = [[0.0; 3]; 3];
+    for (i, q_row) in q.iter().enumerate() {
+        for j in 0..3 {
+            qt[i][j] = q_row[0] * t[0][j] + q_row[1] * t[1][j] + q_row[2] * t[2][j];
+        }
+    }
+    let mut qb = [[0.0; 3]; 3];
+    for i in 0..3 {
+        for j in i..3 {
+            let v = t[0][i] * qt[0][j] + t[1][i] * qt[1][j] + t[2][i] * qt[2][j];
+            qb[i][j] = v;
+            qb[j][i] = v;
+        }
+    }
+    qb
+}
+
+fn mat3_mul(a: &[[f64; 3]; 3], b: &[[f64; 3]; 3]) -> [[f64; 3]; 3] {
+    let mut out = [[0.0; 3]; 3];
+    for i in 0..3 {
+        for j in 0..3 {
+            out[i][j] = a[i][0] * b[0][j] + a[i][1] * b[1][j] + a[i][2] * b[2][j];
+        }
+    }
+    out
+}
+
+fn mat3_scaled_inverse(m: &[[f64; 3]; 3]) -> Option<[[f64; 3]; 3]> {
+    let scale = m[0][0].abs().max(m[1][1].abs()).max(m[2][2].abs());
+    if !(scale.is_finite() && scale > 1e-30) {
+        return None;
+    }
+    let inv_s = 1.0 / scale;
+    let scaled = Mat3(m.map(|row| row.map(|v| v * inv_s)));
+    let (inv_scaled, _) = scaled.inverse()?;
+    Some(inv_scaled.0.map(|row| row.map(|v| v * inv_s)))
+}
+
+fn frob_norm_3x3(m: &[[f64; 3]; 3]) -> f64 {
+    let mut sq = 0.0;
+    for row in m {
+        for &v in row {
+            sq += v * v;
+        }
+    }
+    sq.sqrt()
+}
+
+/// Compute exact Classical Laminate Theory (CLT) A, B, D matrices, effective in-plane engineering
+/// constants, symmetry/balance checks, and a 3D homogenized orthotropic `Material` for 3D FEA.
+pub fn homogenize_laminate(spec: &LaminateSpec) -> Result<LaminateProperties> {
+    if spec.angles_deg.is_empty() {
+        return Err(VoigtError::InvalidInput(
+            "Laminate requires at least 1 ply angle".into(),
+        ));
+    }
+    if !(spec.ply_thickness_m.is_finite() && spec.ply_thickness_m > 0.0) {
+        return Err(VoigtError::InvalidInput(
+            "Laminate ply_thickness must be positive finite".into(),
+        ));
+    }
+    if spec.angles_deg.iter().any(|&a| !a.is_finite()) {
+        return Err(VoigtError::InvalidInput(
+            "Laminate ply angles must be finite".into(),
+        ));
+    }
+
+    let base_mat = lookup_material(&spec.base_material_id)?;
+    let base_ortho = base_mat.orthotropic.unwrap_or_else(|| {
+        let g = base_mat.shear_modulus();
+        OrthotropicElastic {
+            e1: base_mat.youngs_modulus,
+            e2: base_mat.youngs_modulus,
+            e3: base_mat.youngs_modulus,
+            nu12: base_mat.poissons_ratio,
+            nu23: base_mat.poissons_ratio,
+            nu13: base_mat.poissons_ratio,
+            g12: g,
+            g23: g,
+            g13: g,
+        }
+    });
+
+    let q_local = lamina_q_matrix(&base_ortho);
+    let full_angles = spec.full_stack_angles();
+    let n_plies = full_angles.len();
+    let t_ply = spec.ply_thickness_m;
+    let h_tot = n_plies as f64 * t_ply;
+
+    let mut a_mat = [[0.0; 3]; 3];
+    let mut b_mat = [[0.0; 3]; 3];
+    let mut d_mat = [[0.0; 3]; 3];
+
+    for (k, &ang) in full_angles.iter().enumerate() {
+        let z0 = -0.5 * h_tot + k as f64 * t_ply;
+        let z1 = z0 + t_ply;
+        let dz = z1 - z0;
+        let dz2 = 0.5 * (z1 * z1 - z0 * z0);
+        let dz3 = (z1 * z1 * z1 - z0 * z0 * z0) / 3.0;
+        let qb = lamina_q_bar(&q_local, ang);
+        for i in 0..3 {
+            for j in 0..3 {
+                a_mat[i][j] += qb[i][j] * dz;
+                b_mat[i][j] += qb[i][j] * dz2;
+                d_mat[i][j] += qb[i][j] * dz3;
+            }
+        }
+    }
+
+    let a_norm = frob_norm_3x3(&a_mat).max(1e-30);
+    let b_norm = frob_norm_3x3(&b_mat);
+    let b_coupling_norm = b_norm / (a_norm * h_tot);
+    let is_symmetric = b_coupling_norm < 1e-10;
+    let a_ref = a_mat[0][0].abs().max(a_mat[1][1].abs()).max(1e-30);
+    let is_balanced = (a_mat[0][2].abs().max(a_mat[1][2].abs()) / a_ref) < 1e-8;
+
+    // Effective in-plane stiffness A* = A - B * D^-1 * B (reduces identically to A when symmetric)
+    let a_star = if is_symmetric {
+        a_mat
+    } else if let Some(d_inv) = mat3_scaled_inverse(&d_mat) {
+        let bd_inv = mat3_mul(&b_mat, &d_inv);
+        let bd_inv_b = mat3_mul(&bd_inv, &b_mat);
+        let mut s = [[0.0; 3]; 3];
+        for i in 0..3 {
+            for j in 0..3 {
+                s[i][j] = a_mat[i][j] - bd_inv_b[i][j];
+            }
+        }
+        s
+    } else {
+        a_mat
+    };
+
+    let a_inv = mat3_scaled_inverse(&a_star).ok_or_else(|| {
+        VoigtError::InvalidInput("Singular CLT laminate stiffness matrix A".into())
+    })?;
+    let ex_eff = 1.0 / (h_tot * a_inv[0][0]);
+    let ey_eff = 1.0 / (h_tot * a_inv[1][1]);
+    let gxy_eff = 1.0 / (h_tot * a_inv[2][2]);
+    let nu_xy_eff = -a_inv[0][1] / a_inv[0][0];
+    let nu_yx_eff = -a_inv[0][1] / a_inv[1][1];
+
+    // Build thermodynamically positive-definite 3D homogenized orthotropic material preserving
+    // through-thickness E3, G23, G13 from the base lamina!
+    let mut nu13_h = base_ortho.nu13;
+    let mut nu23_h = base_ortho.nu23.min(0.45);
+    // Ensure 3D compliance positive-definiteness even for extreme layups
+    let check_delta = |n13: f64, n23: f64| -> f64 {
+        let n21 = nu_xy_eff * (ey_eff / ex_eff);
+        let n32 = n23 * (base_ortho.e3 / ey_eff);
+        let n31 = n13 * (base_ortho.e3 / ex_eff);
+        1.0 - nu_xy_eff * n21 - n23 * n32 - n13 * n31 - 2.0 * n21 * n32 * n13
+    };
+    if check_delta(nu13_h, nu23_h) <= 1e-3 {
+        nu13_h *= 0.5;
+        nu23_h *= 0.5;
+    }
+
+    let ortho_3d = OrthotropicElastic {
+        e1: ex_eff,
+        e2: ey_eff,
+        e3: base_ortho.e3,
+        nu12: nu_xy_eff,
+        nu23: nu23_h,
+        nu13: nu13_h,
+        g12: gxy_eff,
+        g23: base_ortho.g23,
+        g13: base_ortho.g13,
+    };
+    ortho_3d.validate(&format!("{}_laminate", base_mat.id))?;
+
+    let mut homogenized = base_mat.clone();
+    homogenized.id = format!("{}_Laminate", base_mat.id);
+    homogenized.name = format!("{} CLT Laminate ({} plies)", base_mat.name, n_plies);
+    homogenized.category = "CLT Composite Laminate".into();
+    homogenized.youngs_modulus = ex_eff;
+    homogenized.poissons_ratio = nu_xy_eff.clamp(-0.95, 0.495);
+    homogenized.orthotropic = Some(ortho_3d);
+    // Disable single-ply Tsai-Wu on homogenized 3D stress; ply-by-ply FPF handles exact laminate failure!
+    homogenized.ortho_strength = None;
+    homogenized.orientation_deg = [0.0; 3];
+    homogenized.validate()?;
+
+    Ok(LaminateProperties {
+        base_material: base_mat,
+        full_angles_deg: full_angles,
+        ply_thickness_m: t_ply,
+        total_thickness_m: h_tot,
+        is_symmetric,
+        is_balanced,
+        a_matrix: a_mat,
+        b_matrix: b_mat,
+        d_matrix: d_mat,
+        b_coupling_norm,
+        ex_eff,
+        ey_eff,
+        gxy_eff,
+        nu_xy_eff,
+        nu_yx_eff,
+        homogenized_material: homogenized,
+    })
+}
+
+/// Evaluate ply-by-ply stresses, Tsai-Wu Failure Index / Reserve Factor, Max-Stress RF, and
+/// First-Ply Failure (FPF) mode for a laminate under in-plane engineering strain `[ex, ey, gxy]`.
+pub fn evaluate_laminate_fpf_from_strain(
+    lam: &LaminateProperties,
+    eps_inplane: [f64; 3],
+    critical_node: usize,
+) -> LaminateAudit {
+    let base_ortho = lam.base_material.orthotropic.unwrap_or_else(|| {
+        let g = lam.base_material.shear_modulus();
+        OrthotropicElastic {
+            e1: lam.base_material.youngs_modulus,
+            e2: lam.base_material.youngs_modulus,
+            e3: lam.base_material.youngs_modulus,
+            nu12: lam.base_material.poissons_ratio,
+            nu23: lam.base_material.poissons_ratio,
+            nu13: lam.base_material.poissons_ratio,
+            g12: g,
+            g23: g,
+            g13: g,
+        }
+    });
+    let strength = lam.base_material.ortho_strength.unwrap_or_else(|| {
+        let sy = lam.base_material.yield_strength;
+        let tau = sy / 3.0_f64.sqrt();
+        OrthotropicStrength {
+            xt: sy,
+            xc: sy,
+            yt: sy,
+            yc: sy,
+            zt: sy,
+            zc: sy,
+            s12: tau,
+            s23: tau,
+            s13: tau,
+        }
+    });
+    let q_local = lamina_q_matrix(&base_ortho);
+
+    let mut plies = Vec::with_capacity(lam.full_angles_deg.len());
+    let mut fpf_idx = 1usize;
+    let mut fpf_ang = lam.full_angles_deg.first().copied().unwrap_or(0.0);
+    let mut fpf_rf = f64::INFINITY;
+    let mut fpf_ms_rf = f64::INFINITY;
+    let mut fpf_fi = 0.0_f64;
+    let mut fpf_mode = "none".to_string();
+
+    for (k, &ang) in lam.full_angles_deg.iter().enumerate() {
+        let t_eps = clt_strain_transform(ang);
+        let e_loc = [
+            t_eps[0][0] * eps_inplane[0]
+                + t_eps[0][1] * eps_inplane[1]
+                + t_eps[0][2] * eps_inplane[2],
+            t_eps[1][0] * eps_inplane[0]
+                + t_eps[1][1] * eps_inplane[1]
+                + t_eps[1][2] * eps_inplane[2],
+            t_eps[2][0] * eps_inplane[0]
+                + t_eps[2][1] * eps_inplane[1]
+                + t_eps[2][2] * eps_inplane[2],
+        ];
+        let s1 = q_local[0][0] * e_loc[0] + q_local[0][1] * e_loc[1];
+        let s2 = q_local[1][0] * e_loc[0] + q_local[1][1] * e_loc[1];
+        let t12 = q_local[2][2] * e_loc[2];
+
+        let st = StressTensor::from_voigt([s1, s2, 0.0, t12, 0.0, 0.0]);
+        let (tw_fi, tw_rf) = strength.tsai_wu_local(&st);
+
+        let (r_f, f_mode) = if s1 >= 0.0 {
+            (s1 / strength.xt, "fiber_tension")
+        } else {
+            (-s1 / strength.xc, "fiber_compression")
+        };
+        let (r_m, m_mode) = if s2 >= 0.0 {
+            (s2 / strength.yt, "matrix_tension")
+        } else {
+            (-s2 / strength.yc, "matrix_compression")
+        };
+        let r_s = t12.abs() / strength.s12;
+
+        let (max_r, mode) = if r_f >= r_m && r_f >= r_s {
+            (r_f, f_mode)
+        } else if r_m >= r_s {
+            (r_m, m_mode)
+        } else {
+            (r_s, "in_plane_shear")
+        };
+        let ms_rf = if max_r > 1e-12 {
+            (1.0 / max_r).min(999.0)
+        } else {
+            999.0
+        };
+
+        if tw_rf < fpf_rf {
+            fpf_rf = tw_rf;
+            fpf_ms_rf = ms_rf;
+            fpf_fi = tw_fi;
+            fpf_idx = k + 1;
+            fpf_ang = ang;
+            fpf_mode = mode.to_string();
+        }
+
+        plies.push(PlyFailureResult {
+            ply_index: k + 1,
+            angle_deg: ang,
+            sigma_1_mpa: s1 * 1e-6,
+            sigma_2_mpa: s2 * 1e-6,
+            tau_12_mpa: t12 * 1e-6,
+            tsai_wu_index: tw_fi,
+            tsai_wu_rf: tw_rf,
+            max_stress_rf: ms_rf,
+            dominant_mode: mode.to_string(),
+        });
+    }
+
+    if !fpf_rf.is_finite() {
+        fpf_rf = 999.0;
+        fpf_ms_rf = 999.0;
+    }
+
+    LaminateAudit {
+        base_material_id: lam.base_material.id.clone(),
+        num_plies: lam.full_angles_deg.len(),
+        full_angles_deg: lam.full_angles_deg.clone(),
+        total_thickness_mm: lam.total_thickness_m * 1e3,
+        is_symmetric: lam.is_symmetric,
+        is_balanced: lam.is_balanced,
+        b_coupling_norm: lam.b_coupling_norm,
+        ex_eff_gpa: lam.ex_eff * 1e-9,
+        ey_eff_gpa: lam.ey_eff * 1e-9,
+        gxy_eff_gpa: lam.gxy_eff * 1e-9,
+        nu_xy_eff: lam.nu_xy_eff,
+        a11_n_per_mm: lam.a_matrix[0][0] * 1e-3,
+        a22_n_per_mm: lam.a_matrix[1][1] * 1e-3,
+        d11_n_mm: lam.d_matrix[0][0] * 1e3,
+        d22_n_mm: lam.d_matrix[1][1] * 1e3,
+        fpf_ply_index: fpf_idx,
+        fpf_angle_deg: fpf_ang,
+        fpf_reserve_factor: fpf_rf,
+        fpf_max_stress_rf: fpf_ms_rf,
+        fpf_tsai_wu_index: fpf_fi,
+        fpf_mode,
+        critical_node,
+        plies,
+    }
+}
+
+/// Evaluate ply-by-ply CLT First-Ply Failure across all nodal stresses of a 3D FEA solution,
+/// selecting the true worst-case (minimum Reserve Factor) node across the entire structure.
+pub fn evaluate_laminate_fpf_on_stresses(
+    lam: &LaminateProperties,
+    nodal_stresses: &[StressTensor],
+) -> LaminateAudit {
+    let s_comp = lam.homogenized_material.compliance_matrix_voigt();
+    let stress_to_inplane_strain = |st: &StressTensor| -> [f64; 3] {
+        let mut e = [0.0; 3];
+        for (idx, &row_i) in [0usize, 1, 3].iter().enumerate() {
+            let mut sum = 0.0;
+            for (&sc, &sv) in s_comp[row_i].iter().zip(st.voigt.iter()) {
+                sum += sc * sv;
+            }
+            e[idx] = sum;
+        }
+        e
+    };
+
+    if nodal_stresses.is_empty() {
+        return evaluate_laminate_fpf_from_strain(lam, [0.0; 3], 0);
+    }
+
+    let mut worst_node = 0usize;
+    let mut worst_eps = [0.0; 3];
+    let mut worst_rf = f64::INFINITY;
+
+    let base_ortho = lam.base_material.orthotropic.unwrap_or_else(|| {
+        let g = lam.base_material.shear_modulus();
+        OrthotropicElastic {
+            e1: lam.base_material.youngs_modulus,
+            e2: lam.base_material.youngs_modulus,
+            e3: lam.base_material.youngs_modulus,
+            nu12: lam.base_material.poissons_ratio,
+            nu23: lam.base_material.poissons_ratio,
+            nu13: lam.base_material.poissons_ratio,
+            g12: g,
+            g23: g,
+            g13: g,
+        }
+    });
+    let strength = lam.base_material.ortho_strength.unwrap_or_else(|| {
+        let sy = lam.base_material.yield_strength;
+        let tau = sy / 3.0_f64.sqrt();
+        OrthotropicStrength {
+            xt: sy,
+            xc: sy,
+            yt: sy,
+            yc: sy,
+            zt: sy,
+            zc: sy,
+            s12: tau,
+            s23: tau,
+            s13: tau,
+        }
+    });
+    let q_local = lamina_q_matrix(&base_ortho);
+
+    // Deduplicate unique ply angles for ultra-fast full-mesh scanning
+    let mut unique_angles: Vec<f64> = Vec::new();
+    for &a in &lam.full_angles_deg {
+        if !unique_angles.iter().any(|&u| (u - a).abs() < 1e-6) {
+            unique_angles.push(a);
+        }
+    }
+    let transforms: Vec<[[f64; 3]; 3]> = unique_angles
+        .iter()
+        .map(|&a| clt_strain_transform(a))
+        .collect();
+
+    for (ni, st) in nodal_stresses.iter().enumerate() {
+        let eps = stress_to_inplane_strain(st);
+        let mut node_min_rf = f64::INFINITY;
+        for t in &transforms {
+            let e0 = t[0][0] * eps[0] + t[0][1] * eps[1] + t[0][2] * eps[2];
+            let e1 = t[1][0] * eps[0] + t[1][1] * eps[1] + t[1][2] * eps[2];
+            let e2 = t[2][0] * eps[0] + t[2][1] * eps[1] + t[2][2] * eps[2];
+            let s1 = q_local[0][0] * e0 + q_local[0][1] * e1;
+            let s2 = q_local[1][0] * e0 + q_local[1][1] * e1;
+            let t12 = q_local[2][2] * e2;
+            let (_, rf) = strength.tsai_wu_local(&StressTensor::from_voigt([s1, s2, 0.0, t12, 0.0, 0.0]));
+            if rf < node_min_rf {
+                node_min_rf = rf;
+            }
+        }
+        if node_min_rf < worst_rf {
+            worst_rf = node_min_rf;
+            worst_node = ni;
+            worst_eps = eps;
+        }
+    }
+
+    evaluate_laminate_fpf_from_strain(lam, worst_eps, worst_node)
 }
 
 #[cfg(test)]

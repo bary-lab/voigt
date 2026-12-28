@@ -12,8 +12,8 @@ use voigt::dsl::{
 use voigt::element::audit_mesh_quality;
 use voigt::error::Result;
 use voigt::export::{
-    attach_adaptive_history_json, attach_fatigue_json, attach_scl_json, attach_submodel_json,
-    harmonic_result_to_json,
+    attach_adaptive_history_json, attach_fatigue_json, attach_laminate_json, attach_scl_json,
+    attach_submodel_json, harmonic_result_to_json,
     loadcase_envelope_result_to_json, modal_result_to_json, nonlinear_static_result_to_json,
     plastic_result_to_json, prestressed_modal_result_to_json, random_vib_result_to_json,
     static_result_to_json, thermal_result_to_json, topopt_result_to_json,
@@ -559,6 +559,24 @@ fn run_cli() -> Result<()> {
             attach_adaptive_history_json(&mut report_json, &exec.adaptive_history);
             attach_scl_json(&mut report_json, &exec.scl_results);
             attach_submodel_json(&mut report_json, exec.submodel_result.as_deref());
+            attach_laminate_json(&mut report_json, exec.laminate_audit.as_ref());
+            if let Some(ref la) = exec.laminate_audit {
+                println!(
+                    "  [Laminate CLT] {} plies ({:.2} mm, sym={} bal={}) | Ex={:.2} Ey={:.2} Gxy={:.2} GPa nu={:.3} | FPF ply #{} ({:.0}deg) RF={:.2}x [{}]",
+                    la.num_plies,
+                    la.total_thickness_mm,
+                    la.is_symmetric,
+                    la.is_balanced,
+                    la.ex_eff_gpa,
+                    la.ey_eff_gpa,
+                    la.gxy_eff_gpa,
+                    la.nu_xy_eff,
+                    la.fpf_ply_index,
+                    la.fpf_angle_deg,
+                    la.fpf_reserve_factor,
+                    la.fpf_mode
+                );
+            }
             if let Some(ref sub) = exec.submodel_result {
                 println!(
                     "  [Submodel] elems={} nodes={} cut_nodes={} | local_VM={:.2} MPa (global {:.2} MPa) | local_ZZ={:.2}% | cut_err={:.2e} mm",

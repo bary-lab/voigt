@@ -360,3 +360,18 @@
     - 悬臂梁根部 2× 局部加密 DSL `submodel()`：全局 60 单元 `ZZ = 6.49%` 降至局部 192 单元 `ZZ = 5.06%`，切割面失配 **`0.00e0 m`**；
     - 螺栓连接解析基准（耳片 $D=12\,\text{mm}, t=10\,\text{mm}, e=18\,\text{mm}, F=12\,\text{kN}$）：承压 `100.00 MPa`（FoS `2.76x`）、撕裂 `50.00 MPa`（FoS `3.19x`）、$e/D=1.50$（误差 **0.00%**），并验证 `cnc_servo_bracket` `eval` JSON 完整输出 `bolt_joints`。
   - 全量验收：`#![forbid(unsafe_code)]`、`PRODUCTION_UNWRAP_EXPECT_COUNT=0`、唯一依赖 `flate2`、`cargo clippy --all-targets -- -D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings` 零警告、`wasm32-unknown-unknown` 零警告、`cargo test` **66/66 全绿**、`release-lite` **1,027 KB**（`1,051,776 bytes` / `1.00 MiB`，严格 `<= 1.15 MB`）、`release` **1.57 MiB**（`1,643,008 bytes`）。
+
+
+## v3.6.8 — 经典层合板理论（CLT）铺层等效本构与逐层 Tsai-Wu 首层失效审计（`laminate()` / `laminate_audit`）
+- **CLT 铺层刚度均质化引擎（`src/material.rs`, `src/dsl.rs`）**：
+  - 新增 `LaminateSpec`、`LaminateProperties`、`lamina_q_matrix`、`lamina_q_bar` 与 `homogenize_laminate`（同步补充 `CFRP_T300`/`T300` 别名）：精确积分经典层合板理论 **$\mathbf{A}, \mathbf{B}, \mathbf{D}$ 刚度矩阵**、对称性检测（$\|\mathbf{B}\|_F / (\|\mathbf{A}\|_F H)$）、平衡性检测（$A_{16}, A_{26}$）、自由弯曲面内等效工程常数（$E_x^{\text{eff}}, E_y^{\text{eff}}, G_{xy}^{\text{eff}}, \nu_{xy}^{\text{eff}}$，非对称铺层自动引入 Schur 补 $\mathbf{A}^* = \mathbf{A} - \mathbf{B}\mathbf{D}^{-1}\mathbf{B}$），并构造保留横向 $E_3, G_{23}, G_{13}$ 的热力学正定 3D 均质化正交各向异性材料直接供 3D 实体 `TET4`/`TET10`/`HEX8` 求解。
+  - 在 `.vgt` DSL 支持 `laminate(base=CFRP_T300, angles=[0, 45, -45, 90], symmetric=true, ply_thickness=0.125)` 与 `material: laminate(...)` 双语法，并接入 `voigt inspect` 预检。
+- **逐层应变映射与首层失效（FPF）审计（`src/material.rs`, `src/audit.rs`, `src/export.rs`, `src/main.rs`, `src/mcp.rs`, `src/wasm_api.rs`）**：
+  - 新增 `PlyFailureResult`、`LaminateAudit`、`evaluate_laminate_fpf_from_strain` 与全网格扫描 `evaluate_laminate_fpf_on_stresses`：从 3D 均质化应力反求等效面内应变，逐层转换至单层局部纤维坐标系 $(1, 2, 12)$ 计算 $(\sigma_1^{(k)}, \sigma_2^{(k)}, \tau_{12}^{(k)})$，精确输出每层 **Tsai-Wu 失效指数与 Reserve Factor (RF)**、**Max-Stress RF** 与主导失效模式（`fiber_tension` / `fiber_compression` / `matrix_tension` / `matrix_compression` / `in_plane_shear`），自动定位全局最薄弱铺层序号与角度。
+  - 将 `laminate_audit`（含 `abd_summary`、`effective_engineering_constants`、`first_ply_failure`、`plies` 明细及 `LAMINATE_UNSYMMETRIC`/`LAMINATE_UNBALANCED`/`LAMINATE_FPF` 自动改型建议）全链路接入 `eval` JSON、CLI 输出、MCP 与 `wasm_api`。
+- **黄金解析基准与全红线验收**：
+  - 新增 `golden_clt_laminate_homogenization_and_fpf_audit`：
+    - `[0/90]s` 对称正交碳纤维层合板：$E_x^{\text{eff}} = E_y^{\text{eff}} = 72.8147\,\text{GPa}$（精确 `72.8147 GPa`，误差 **0.00000%**）、$\nu_{xy}^{\text{eff}} = 0.038621$（误差 **0.00000%**）、$\|\mathbf{B}\| = 2.20\times 10^{-18}$；
+    - `[0/45/-45/90]s` 准各向同性 8 层板：$E_x = E_y = 52.3976\,\text{GPa}$（偏差 **0.00000%**）、$G_{xy} = 20.0268\,\text{GPa}$ vs $E_x/(2(1+\nu_{xy})) = 20.0268\,\text{GPa}$（误差 **0.00000%**）；
+    - 3D 实体 `.vgt` 端到端单轴拉伸（`400 MPa`）`[0/90]s`：轴向伸长误差 **0.00000%**，首层失效精准锁定 **#2 铺层（`90°`）`matrix_tension`**，Tsai-Wu RF `0.90995`（误差 **0.00000%**）、Max-Stress RF `0.91479`（误差 **0.00000%**），并完整验证 `eval`/`solve` WASM API 与 MCP JSON 闭环。
+  - 全量验收：`#![forbid(unsafe_code)]`、`PRODUCTION_UNWRAP_EXPECT_COUNT=0`、唯一依赖 `flate2`、`cargo clippy --all-targets -- -D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings` 零警告、`wasm32-unknown-unknown` 零警告、`cargo test` **67/67 全绿**、`release-lite` **1,043 KB**（`1,068,368 bytes` / `1.02 MiB`，严格 `<= 1.15 MB`）、`release` **1.60 MiB**（`1,676,048 bytes`）。

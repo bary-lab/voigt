@@ -9,7 +9,7 @@ use crate::element::audit_mesh_quality;
 use crate::error::Result;
 use crate::harmonic::{FatigueResult, HarmonicResult, evaluate_fatigue};
 use crate::json::JsonValue;
-use crate::material::Material;
+use crate::material::{LaminateAudit, Material};
 use crate::math::Vec3;
 use crate::mesh::{Element, VolumeMesh};
 use crate::modal::{ModalResult, PrestressedModalResult};
@@ -1080,6 +1080,113 @@ pub fn attach_submodel_json(report: &mut JsonValue, sub: Option<&SubmodelResult>
             JsonValue::Number(round4(s.static_result.zz_error_pct)),
         );
         map.insert("submodel".into(), JsonValue::Object(sm));
+    }
+}
+
+/// Serialize a Classical Laminate Theory (CLT) + First-Ply Failure audit into JSON.
+pub fn laminate_audit_to_json(la: &LaminateAudit) -> JsonValue {
+    let mut m = BTreeMap::new();
+    m.insert(
+        "base_material".into(),
+        JsonValue::String(la.base_material_id.clone()),
+    );
+    m.insert("num_plies".into(), JsonValue::Number(la.num_plies as f64));
+    m.insert(
+        "full_angles_deg".into(),
+        JsonValue::Array(
+            la.full_angles_deg
+                .iter()
+                .map(|&a| JsonValue::Number(round4(a)))
+                .collect(),
+        ),
+    );
+    m.insert(
+        "total_thickness_mm".into(),
+        JsonValue::Number(round4(la.total_thickness_mm)),
+    );
+    m.insert("is_symmetric".into(), JsonValue::Bool(la.is_symmetric));
+    m.insert("is_balanced".into(), JsonValue::Bool(la.is_balanced));
+    m.insert(
+        "b_coupling_norm".into(),
+        JsonValue::Number(round6(la.b_coupling_norm)),
+    );
+
+    let mut eff = BTreeMap::new();
+    eff.insert("ex_gpa".into(), JsonValue::Number(round4(la.ex_eff_gpa)));
+    eff.insert("ey_gpa".into(), JsonValue::Number(round4(la.ey_eff_gpa)));
+    eff.insert("gxy_gpa".into(), JsonValue::Number(round4(la.gxy_eff_gpa)));
+    eff.insert("nu_xy".into(), JsonValue::Number(round4(la.nu_xy_eff)));
+    m.insert("effective_engineering_constants".into(), JsonValue::Object(eff));
+
+    let mut abd = BTreeMap::new();
+    abd.insert(
+        "a11_n_per_mm".into(),
+        JsonValue::Number(round4(la.a11_n_per_mm)),
+    );
+    abd.insert(
+        "a22_n_per_mm".into(),
+        JsonValue::Number(round4(la.a22_n_per_mm)),
+    );
+    abd.insert("d11_n_mm".into(), JsonValue::Number(round4(la.d11_n_mm)));
+    abd.insert("d22_n_mm".into(), JsonValue::Number(round4(la.d22_n_mm)));
+    m.insert("abd_summary".into(), JsonValue::Object(abd));
+
+    let mut fpf = BTreeMap::new();
+    fpf.insert("ply_index".into(), JsonValue::Number(la.fpf_ply_index as f64));
+    fpf.insert("angle_deg".into(), JsonValue::Number(round4(la.fpf_angle_deg)));
+    fpf.insert(
+        "reserve_factor".into(),
+        JsonValue::Number(round4(la.fpf_reserve_factor)),
+    );
+    fpf.insert(
+        "max_stress_rf".into(),
+        JsonValue::Number(round4(la.fpf_max_stress_rf)),
+    );
+    fpf.insert(
+        "tsai_wu_index".into(),
+        JsonValue::Number(round4(la.fpf_tsai_wu_index)),
+    );
+    fpf.insert("mode".into(), JsonValue::String(la.fpf_mode.clone()));
+    fpf.insert(
+        "critical_node".into(),
+        JsonValue::Number(la.critical_node as f64),
+    );
+    m.insert("first_ply_failure".into(), JsonValue::Object(fpf));
+
+    let plies_arr: Vec<JsonValue> = la
+        .plies
+        .iter()
+        .map(|p| {
+            let mut pm = BTreeMap::new();
+            pm.insert("ply".into(), JsonValue::Number(p.ply_index as f64));
+            pm.insert("angle_deg".into(), JsonValue::Number(round4(p.angle_deg)));
+            pm.insert("sigma_1_mpa".into(), JsonValue::Number(round4(p.sigma_1_mpa)));
+            pm.insert("sigma_2_mpa".into(), JsonValue::Number(round4(p.sigma_2_mpa)));
+            pm.insert("tau_12_mpa".into(), JsonValue::Number(round4(p.tau_12_mpa)));
+            pm.insert(
+                "tsai_wu_index".into(),
+                JsonValue::Number(round4(p.tsai_wu_index)),
+            );
+            pm.insert("tsai_wu_rf".into(), JsonValue::Number(round4(p.tsai_wu_rf)));
+            pm.insert(
+                "max_stress_rf".into(),
+                JsonValue::Number(round4(p.max_stress_rf)),
+            );
+            pm.insert("mode".into(), JsonValue::String(p.dominant_mode.clone()));
+            JsonValue::Object(pm)
+        })
+        .collect();
+    m.insert("plies".into(), JsonValue::Array(plies_arr));
+    JsonValue::Object(m)
+}
+
+/// Attach Classical Laminate Theory (CLT) + First-Ply Failure audit to any JSON report.
+pub fn attach_laminate_json(report: &mut JsonValue, la: Option<&LaminateAudit>) {
+    let Some(audit) = la else {
+        return;
+    };
+    if let JsonValue::Object(map) = report {
+        map.insert("laminate_audit".into(), laminate_audit_to_json(audit));
     }
 }
 
