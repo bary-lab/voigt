@@ -12,12 +12,12 @@ use crate::json::JsonValue;
 use crate::material::Material;
 use crate::math::Vec3;
 use crate::mesh::{Element, VolumeMesh};
-use crate::modal::ModalResult;
+use crate::modal::{ModalResult, PrestressedModalResult};
 use crate::nonlinear::NonlinearStaticResult;
 use crate::plastic::PlasticResult;
 use crate::random_vib::RandomVibResult;
 use crate::report_gfx::auto_deform_scale;
-use crate::structural::{LoadcaseEnvelopeResult, StaticResult};
+use crate::structural::{LoadcaseEnvelopeResult, StaticResult, StressLinearizationResult};
 use crate::thermal::ThermalResult;
 use crate::topopt::TopOptResult;
 
@@ -974,6 +974,117 @@ pub fn random_vib_result_to_json(
     JsonValue::Object(m)
 }
 
+/// Attach ASME BPVC Section VIII Div 2 3D Stress Linearization (SCL) results to any JSON report.
+pub fn attach_scl_json(report: &mut JsonValue, scls: &[StressLinearizationResult]) {
+    if scls.is_empty() {
+        return;
+    }
+    if let JsonValue::Object(map) = report {
+        let arr: Vec<JsonValue> = scls
+            .iter()
+            .map(|s| {
+                let mut sm = BTreeMap::new();
+                sm.insert("name".into(), JsonValue::String(s.name.clone()));
+                sm.insert(
+                    "thickness_mm".into(),
+                    JsonValue::Number(round4(s.thickness_m * 1e3)),
+                );
+                sm.insert("samples".into(), JsonValue::Number(s.num_samples as f64));
+                sm.insert(
+                    "membrane_pm_mpa".into(),
+                    JsonValue::Number(round4(s.membrane_vm_mpa)),
+                );
+                sm.insert(
+                    "bending_pb_mpa".into(),
+                    JsonValue::Number(round4(s.bending_vm_mpa)),
+                );
+                sm.insert(
+                    "pm_plus_pb_p0_mpa".into(),
+                    JsonValue::Number(round4(s.membrane_plus_bending_p0_mpa)),
+                );
+                sm.insert(
+                    "pm_plus_pb_p1_mpa".into(),
+                    JsonValue::Number(round4(s.membrane_plus_bending_p1_mpa)),
+                );
+                sm.insert(
+                    "pm_plus_pb_max_mpa".into(),
+                    JsonValue::Number(round4(s.membrane_plus_bending_max_mpa)),
+                );
+                sm.insert(
+                    "peak_f_mpa".into(),
+                    JsonValue::Number(round4(s.peak_vm_mpa)),
+                );
+                sm.insert(
+                    "allowable_sm_mpa".into(),
+                    JsonValue::Number(round4(s.allowable_sm_mpa)),
+                );
+                sm.insert(
+                    "membrane_fos".into(),
+                    JsonValue::Number(round4(s.membrane_fos)),
+                );
+                sm.insert(
+                    "membrane_bending_fos".into(),
+                    JsonValue::Number(round4(s.membrane_bending_fos)),
+                );
+                sm.insert("asme_passes".into(), JsonValue::Bool(s.asme_passes));
+                JsonValue::Object(sm)
+            })
+            .collect();
+        map.insert("stress_linearization".into(), JsonValue::Array(arr));
+    }
+}
+
+/// Serialize a Pre-Stressed / Stress-Stiffened Modal solve comparing base vs loaded frequencies.
+pub fn prestressed_modal_result_to_json(
+    model_name: &str,
+    mesh: &VolumeMesh,
+    mat: &Material,
+    pm: &PrestressedModalResult,
+) -> JsonValue {
+    let mut m = match modal_result_to_json(model_name, mesh, mat, &pm.prestressed_modal) {
+        JsonValue::Object(map) => map,
+        _ => BTreeMap::new(),
+    };
+    m.insert("analysis".into(), JsonValue::String("prestressed_modal".into()));
+    m.insert(
+        "base_frequencies_hz".into(),
+        JsonValue::Array(
+            pm.base_frequencies_hz
+                .iter()
+                .map(|&f| JsonValue::Number(round4(f)))
+                .collect(),
+        ),
+    );
+    m.insert(
+        "prestressed_frequencies_hz".into(),
+        JsonValue::Array(
+            pm.prestressed_frequencies_hz
+                .iter()
+                .map(|&f| JsonValue::Number(round4(f)))
+                .collect(),
+        ),
+    );
+    m.insert(
+        "frequency_shift_pct".into(),
+        JsonValue::Array(
+            pm.frequency_shift_pct
+                .iter()
+                .map(|&p| JsonValue::Number(round4(p)))
+                .collect(),
+        ),
+    );
+    m.insert(
+        "preload_max_vm_mpa".into(),
+        JsonValue::Number(round4(pm.preload_static.max_von_mises * 1e-6)),
+    );
+    m.insert(
+        "preload_min_fos".into(),
+        JsonValue::Number(round4(pm.preload_static.min_safety_factor)),
+    );
+    m.insert("total_time_ms".into(), JsonValue::Number(round4(pm.total_time_ms)));
+    JsonValue::Object(m)
+}
+
 /// Attach high-cycle fatigue (Basquin S-N + Goodman/Soderberg) metrics to a JSON report.
 pub fn attach_fatigue_json(report: &mut JsonValue, fatigue: Option<&FatigueResult>) {
     let Some(f) = fatigue else {
@@ -1524,6 +1635,34 @@ pub fn write_html_for_executed(path: &Path, exec: &ExecutedSimulation) -> Result
                 default_deform_scale: auto_deform_scale(&exec.mesh, max_m),
                 solver: "Bathe Subspace Iteration".into(),
                 extra_kpi: Some(("Mode 1".into(), format!("{:.2} Hz", m1.frequency_hz))),
+                extra_svg: None,
+            };
+            write_html_viewer(path, &exec.mesh, &mag, Some(&m1.displacements), &meta)
+        }
+        SimulationOutcome::PrestressedModal(pm) => {
+            let m1 = &pm.prestressed_modal.modes[0];
+            let mag: Vec<f64> = m1.displacements.iter().map(|d| d.norm()).collect();
+            let max_m = mag.iter().copied().fold(0.0_f64, f64::max).max(1e-6);
+            let f_base = pm.base_frequencies_hz.first().copied().unwrap_or(0.0);
+            let shift = pm.frequency_shift_pct.first().copied().unwrap_or(0.0);
+            let meta = HtmlViewerMeta {
+                title,
+                analysis: format!(
+                    "Pre-Stressed Modal ({:.1} -> {:.1} Hz, {:+.1}%)",
+                    f_base, m1.frequency_hz, shift
+                ),
+                material: mat_id,
+                field_name: "Mode 1 Shape".into(),
+                unit: "norm".into(),
+                min_val: 0.0,
+                max_val: max_m,
+                fos: Some(pm.preload_static.min_safety_factor),
+                zz_error_pct: None,
+                max_disp_mm: max_m * 1e3,
+                hotspot_mm: [0.0; 3],
+                default_deform_scale: auto_deform_scale(&exec.mesh, max_m),
+                solver: "Stress-Stiffened Subspace (K0 + K_sigma)".into(),
+                extra_kpi: Some(("Mode 1 Shift".into(), format!("{shift:+.2}%"))),
                 extra_svg: None,
             };
             write_html_viewer(path, &exec.mesh, &mag, Some(&m1.displacements), &meta)

@@ -2353,3 +2353,244 @@ fn golden_hydrostatic_pressure_and_multi_loadcase_envelope() {
     assert!(resp_eval.contains("static_loadcase_envelope"));
     assert!(resp_eval.contains("governing_loadcase"));
 }
+
+#[test]
+fn golden_prestressed_modal_and_asme_stress_linearization() {
+    use std::f64::consts::PI;
+    use voigt::mcp::handle_mcp_message;
+    use voigt::modal::{ModalProblem, PrestressedModalProblem, solve_prestressed_modal};
+    use voigt::structural::{NodeConstraint, SclSpec, linearize_stress_line};
+
+    // 1. Pre-Stressed / Stress-Stiffened Modal Analysis on a Slender Beam (Simply-Supported):
+    //    Beam: L=0.80m, h=0.012m, b=0.025m (Al6061-T6), pinned at x=0, roller Y/Z at x=L.
+    //    Exact Euler buckling load P_cr = pi^2 * E * I / L^2.
+    //    Exact frequency ratio under axial load T: f_1(T) / f_1(0) = sqrt(1 + T / P_cr)!
+    //    - Tension T = +1.0 * P_cr => ratio = sqrt(2) = 1.41421 (+41.42%)
+    //    - Compression T = -0.5 * P_cr => ratio = sqrt(0.5) = 0.70711 (-29.29%)
+    let (l, h, b) = (0.80_f64, 0.012_f64, 0.025_f64);
+    let mat = lookup_material("Al6061_T6").unwrap();
+    let mesh = VolumeMesh::structured_hex8_box(Vec3::ZERO, Vec3::new(l, h, b), 20, 2, 2);
+
+    let iz = b * h.powi(3) / 12.0;
+    let p_cr = PI * PI * mat.youngs_modulus * iz / (l * l);
+
+    // Simply-supported constraints: x=0 centerline pinned (u_x=u_y=u_z=0 on x=0 mid-height y=h/2),
+    // x=L mid-height roller (u_y=u_z=0, free u_x so axial load T transmits uniformly!)
+    let mut constraints = Vec::new();
+    for (ni, p) in mesh.nodes.iter().enumerate() {
+        if p.x.abs() < 1e-9 && (p.y - 0.5 * h).abs() < 1e-6 {
+            constraints.push(NodeConstraint::fixed_all(ni));
+        } else if (p.x - l).abs() < 1e-6 && (p.y - 0.5 * h).abs() < 1e-6 {
+            constraints.push(NodeConstraint {
+                node: ni,
+                mask: [false, true, true],
+                values: [0.0; 3],
+            });
+        }
+    }
+    let right_faces = mesh.select_faces(|f| (f.centroid.x - l).abs() < 1e-6 && f.normal.x > 0.5);
+
+    // Case 1a: Axial Tension T = +1.0 * P_cr
+    let mut modal_t = ModalProblem::new(mat.clone(), 4);
+    modal_t.constraints = constraints.clone();
+    let pm_tens = solve_prestressed_modal(
+        &mesh,
+        &PrestressedModalProblem {
+            modal: modal_t,
+            preload_loads: vec![StructuralLoad::TotalFaceForce {
+                face_indices: right_faces.clone(),
+                total_force: Vec3::new(p_cr, 0.0, 0.0),
+            }],
+            compression_supports: Vec::new(),
+        },
+    )
+    .unwrap();
+    let ratio_tens = pm_tens.prestressed_frequencies_hz[0] / pm_tens.base_frequencies_hz[0];
+    let exact_tens = 2.0_f64.sqrt();
+    let err_tens = (ratio_tens - exact_tens).abs() / exact_tens;
+
+    // Case 1b: Axial Compression T = -0.5 * P_cr
+    let mut modal_c = ModalProblem::new(mat.clone(), 4);
+    modal_c.constraints = constraints;
+    let pm_comp = solve_prestressed_modal(
+        &mesh,
+        &PrestressedModalProblem {
+            modal: modal_c,
+            preload_loads: vec![StructuralLoad::TotalFaceForce {
+                face_indices: right_faces,
+                total_force: Vec3::new(-0.5 * p_cr, 0.0, 0.0),
+            }],
+            compression_supports: Vec::new(),
+        },
+    )
+    .unwrap();
+    let ratio_comp = pm_comp.prestressed_frequencies_hz[0] / pm_comp.base_frequencies_hz[0];
+    let exact_comp = 0.5_f64.sqrt();
+    let err_comp = (ratio_comp - exact_comp).abs() / exact_comp;
+
+    println!(
+        "[Pre-Stressed Modal] f1_base={:.2}Hz | Tension(+Pcr): f1={:.2}Hz ratio={ratio_tens:.4} (exact {exact_tens:.4}, err={:.2}%) | Comp(-0.5Pcr): f1={:.2}Hz ratio={ratio_comp:.4} (exact {exact_comp:.4}, err={:.2}%)",
+        pm_tens.base_frequencies_hz[0],
+        pm_tens.prestressed_frequencies_hz[0],
+        err_tens * 100.0,
+        pm_comp.prestressed_frequencies_hz[0],
+        err_comp * 100.0
+    );
+    assert!(
+        err_tens < 0.02,
+        "Tension frequency ratio error {:.2}% >= 2.0%",
+        err_tens * 100.0
+    );
+    assert!(
+        err_comp < 0.02,
+        "Compression frequency ratio error {:.2}% >= 2.0%",
+        err_comp * 100.0
+    );
+
+    // 2. ASME Section VIII Div 2 3D Stress Linearization (Pure Tension & Pure Bending):
+    //    2a) Pure Tension bar: sigma_0 = 100 MPa => P_m = 100 MPa, P_b ~ 0 MPa, F ~ 0 MPa
+    let bar = VolumeMesh::structured_hex8_box(Vec3::ZERO, Vec3::new(0.20, 0.04, 0.04), 4, 4, 2);
+    let mut prob_t = StaticProblem::new(mat.clone());
+    for (ni, p) in bar.nodes.iter().enumerate() {
+        if p.x.abs() < 1e-9 {
+            prob_t.constraints.push(NodeConstraint::roller_x(ni));
+        }
+        if p.y.abs() < 1e-9 {
+            prob_t.constraints.push(NodeConstraint::roller_y(ni));
+        }
+        if p.z.abs() < 1e-9 {
+            prob_t.constraints.push(NodeConstraint::roller_z(ni));
+        }
+    }
+    let bar_right = bar.select_faces(|f| (f.centroid.x - 0.20).abs() < 1e-6 && f.normal.x > 0.5);
+    prob_t.loads.push(StructuralLoad::SurfaceTraction {
+        face_indices: bar_right,
+        traction: Vec3::new(100.0e6, 0.0, 0.0),
+    });
+    let res_t = solve_static(&bar, &prob_t).unwrap();
+    let scl_t = linearize_stress_line(
+        &bar,
+        &mat,
+        &res_t.nodal_stresses,
+        &SclSpec {
+            name: "pure_tension_wall".into(),
+            p0: Vec3::new(0.10, 0.0, 0.02),
+            p1: Vec3::new(0.10, 0.04, 0.02),
+            num_samples: 21,
+        },
+    )
+    .unwrap();
+    println!(
+        "[ASME SCL Tension] Pm={:.3}MPa (exact 100.0) | Pb={:.4}MPa | Pm+Pb={:.3}MPa | Peak F={:.4}MPa",
+        scl_t.membrane_vm_mpa,
+        scl_t.bending_vm_mpa,
+        scl_t.membrane_plus_bending_max_mpa,
+        scl_t.peak_vm_mpa
+    );
+    assert!((scl_t.membrane_vm_mpa - 100.0).abs() < 0.05);
+    assert!(scl_t.bending_vm_mpa < 0.05);
+    assert!(scl_t.peak_vm_mpa < 0.05);
+
+    //    2b) Pure Bending beam (end moment couple M = F_c * h, zero transverse shear V = 0):
+    //        sigma_xx(y) = sigma_max * (2*y/h - 1), sigma_max = 6*M / (b*h^2) => P_m ~ 0 MPa, P_b = sigma_max!
+    let (bl, bh, bb) = (0.40_f64, 0.04_f64, 0.02_f64);
+    let bmesh = VolumeMesh::structured_hex8_box(Vec3::ZERO, Vec3::new(bl, bh, bb), 16, 4, 2);
+    let mut prob_b = StaticProblem::new(mat.clone());
+    let bfixed = bmesh.select_nodes(|_, p| p.x.abs() < 1e-9);
+    prob_b.fix_named_nodes("left", &bfixed);
+    let top_tip_nodes =
+        bmesh.select_nodes(|_, p| (p.x - bl).abs() < 1e-6 && (p.y - bh).abs() < 1e-6);
+    let bot_tip_nodes = bmesh.select_nodes(|_, p| (p.x - bl).abs() < 1e-6 && p.y.abs() < 1e-6);
+    let f_couple = 5000.0_f64; // N -> M = 5000 * 0.04 = 200 N*m -> sigma_max = 6*200/(0.02*0.04^2) = 37.5 MPa
+    // Distribute force across width z using Simpson weights (1/4, 1/2, 1/4 for 3 nodes across z)
+    for (sign, edge_nodes) in [(1.0_f64, &top_tip_nodes), (-1.0_f64, &bot_tip_nodes)] {
+        for &ni in edge_nodes {
+            let z = bmesh.nodes[ni].z;
+            let wt = if z.abs() < 1e-6 || (z - bb).abs() < 1e-6 {
+                0.25
+            } else {
+                0.5
+            };
+            prob_b.loads.push(StructuralLoad::PointForce {
+                node: ni,
+                force: Vec3::new(sign * f_couple * wt, 0.0, 0.0),
+            });
+        }
+    }
+    let res_b = solve_static(&bmesh, &prob_b).unwrap();
+    let x_sec = 0.5 * bl;
+    let m_sec = f_couple * bh;
+    let sig_bend_exact_mpa = (6.0 * m_sec / (bb * bh * bh)) * 1e-6;
+    let scl_b = linearize_stress_line(
+        &bmesh,
+        &mat,
+        &res_b.nodal_stresses,
+        &SclSpec {
+            name: "midspan_pure_bending".into(),
+            p0: Vec3::new(x_sec, 0.0, 0.5 * bb),
+            p1: Vec3::new(x_sec, bh, 0.5 * bb),
+            num_samples: 21,
+        },
+    )
+    .unwrap();
+    let err_pb = (scl_b.bending_vm_mpa - sig_bend_exact_mpa).abs() / sig_bend_exact_mpa;
+    println!(
+        "[ASME SCL Pure Bending] Pm={:.4}MPa (~0) | Pb={:.3}MPa (exact {sig_bend_exact_mpa:.3}MPa, err={:.2}%) | Pm+Pb={:.3}MPa | Peak F={:.4}MPa",
+        scl_b.membrane_vm_mpa,
+        scl_b.bending_vm_mpa,
+        err_pb * 100.0,
+        scl_b.membrane_plus_bending_max_mpa,
+        scl_b.peak_vm_mpa
+    );
+    assert!(
+        scl_b.membrane_vm_mpa < 0.01 * sig_bend_exact_mpa,
+        "Pure bending Pm={:.4} MPa should be ~0",
+        scl_b.membrane_vm_mpa
+    );
+    assert!(
+        err_pb < 0.02,
+        "Pure bending Pb err {:.2}% >= 2.0%",
+        err_pb * 100.0
+    );
+
+    // 3. End-to-end DSL + MCP: Spinning Turbine Blade Pre-Stressed Modal + ASME SCL + HTML5
+    let tmp_html = std::env::temp_dir().join("voigt_v363_prestressed.html");
+    let tmp_html_str = tmp_html.to_string_lossy().replace('\\', "\\\\");
+    let dsl_pm = r#"model "spinning_blade_prestressed" {
+  geometry: box(300mm, 12mm, 30mm)
+  mesh: hex8(size=15mm)
+  material: Ti_6Al_4V
+  fix(face="left")
+  spin(rpm=12000, axis=[0, 0, 1], origin=[0, 0, 0])
+  scl(name="root_wall", p0=[30mm, 0mm, 15mm], p1=[30mm, 12mm, 15mm])
+  solve: prestressed_modal(modes=4)
+}"#;
+    let escaped = dsl_pm
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n");
+    let req_solve = format!(
+        r#"{{"jsonrpc":"2.0","id":42,"method":"tools/call","params":{{"name":"voigt_solve","arguments":{{"dsl":"{escaped}","out_html":"{tmp_html_str}"}}}}}}"#
+    );
+    let resp_solve = handle_mcp_message(&req_solve).unwrap().to_json_string();
+    assert!(!resp_solve.contains("\"isError\":true"), "MCP solve error: {resp_solve}");
+    assert!(resp_solve.contains("prestressed_modal"));
+    assert!(resp_solve.contains("base_frequencies_hz"));
+    assert!(resp_solve.contains("prestressed_frequencies_hz"));
+    assert!(resp_solve.contains("frequency_shift_pct"));
+    assert!(resp_solve.contains("stress_linearization"));
+    assert!(resp_solve.contains("root_wall"));
+
+    let html = std::fs::read_to_string(&tmp_html).unwrap();
+    assert!(html.contains("Pre-Stressed Modal") && html.contains("Mode 1 Shift"));
+    assert!(!html.contains("https://") && !html.contains("http://"));
+    let _ = std::fs::remove_file(&tmp_html);
+
+    let req_eval = format!(
+        r#"{{"jsonrpc":"2.0","id":43,"method":"tools/call","params":{{"name":"voigt_eval","arguments":{{"dsl":"{escaped}"}}}}}}"#
+    );
+    let resp_eval = handle_mcp_message(&req_eval).unwrap().to_json_string();
+    assert!(!resp_eval.contains("\"isError\":true"), "MCP eval error: {resp_eval}");
+    assert!(resp_eval.contains("prestressed_modal"));
+    assert!(resp_eval.contains("stress_linearization"));
+}

@@ -10,7 +10,10 @@ use crate::material::{Material, lookup_material};
 use crate::math::Vec3;
 use crate::mesh::{BBox, ElementKind, VolumeMesh};
 use crate::mesher::{MesherConfig, mesh_parametric_part, mesh_trimesh};
-use crate::modal::{ModalProblem, ModalResult, PointMass, solve_modal};
+use crate::modal::{
+    ModalProblem, ModalResult, PointMass, PrestressedModalProblem, PrestressedModalResult,
+    solve_modal, solve_prestressed_modal,
+};
 use crate::nonlinear::{
     NonlinearStaticConfig, NonlinearStaticProblem, NonlinearStaticResult, solve_nonlinear_static,
 };
@@ -21,7 +24,8 @@ use crate::random_vib::{
 use crate::step_io::import_step_file;
 use crate::structural::{
     CompressionSupport, LoadcaseEnvelopeResult, LoadcaseSpec, NodeConstraint, ReactionGroup,
-    StaticProblem, StaticResult, StructuralLoad, solve_static, solve_static_loadcases,
+    SclSpec, StaticProblem, StaticResult, StressLinearizationResult, StructuralLoad,
+    linearize_stress_line, solve_static, solve_static_loadcases,
 };
 use crate::thermal::{
     ThermalBC, ThermalProblem, ThermalResult, solve_thermal_steady, solve_thermo_elastic,
@@ -58,6 +62,10 @@ pub enum SolveSpec {
         target_fos: f64,
     },
     Modal {
+        num_modes: usize,
+        excitation_hz: Option<f64>,
+    },
+    PrestressedModal {
         num_modes: usize,
         excitation_hz: Option<f64>,
     },
@@ -201,6 +209,7 @@ pub struct SimulationSpec {
     pub fatigue: Option<FatigueSpec>,
     pub statements: Vec<DslStatement>,
     pub loadcases: Vec<DslLoadcase>,
+    pub scl_lines: Vec<SclSpec>,
     pub solve: SolveSpec,
 }
 
@@ -214,6 +223,7 @@ pub enum SimulationOutcome {
     Thermal(ThermalResult),
     ThermoElastic(ThermalResult, StaticResult),
     Modal(ModalResult),
+    PrestressedModal(Box<PrestressedModalResult>),
     Harmonic(Box<HarmonicResult>),
     TransientDynamic(Box<TransientDynamicResult>),
     RandomVibration(Box<RandomVibResult>),
@@ -227,6 +237,7 @@ pub struct ExecutedSimulation {
     pub holes: Vec<NamedHole>,
     pub outcome: SimulationOutcome,
     pub adaptive_history: Vec<AdaptiveStep>,
+    pub scl_results: Vec<StressLinearizationResult>,
 }
 
 /// Parse a compact Voigt `.vgt` simulation DSL script.
@@ -243,6 +254,7 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
     let mut fatigue: Option<FatigueSpec> = None;
     let mut statements = Vec::new();
     let mut loadcases: Vec<DslLoadcase> = Vec::new();
+    let mut scl_lines: Vec<SclSpec> = Vec::new();
     let mut active_loadcase: Option<(String, Vec<DslStatement>)> = None;
     let mut solve = SolveSpec::Static { target_fos: 2.0 };
 
@@ -544,6 +556,38 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
                         surface_factor: ka,
                     });
                 }
+                "scl" | "linearize" | "stress_linearize" => {
+                    let scl_name = args
+                        .get("name")
+                        .map(|s| unquote(s).unwrap_or_else(|| s.clone()))
+                        .unwrap_or_else(|| format!("scl_{}", scl_lines.len() + 1));
+                    let p0_str = args.get("p0").or_else(|| args.get("start")).ok_or_else(|| {
+                        VoigtError::Parse(format!(
+                            "Line {}: scl() requires p0=[x, y, z]",
+                            line_no + 1
+                        ))
+                    })?;
+                    let p1_str = args.get("p1").or_else(|| args.get("end")).ok_or_else(|| {
+                        VoigtError::Parse(format!(
+                            "Line {}: scl() requires p1=[x, y, z]",
+                            line_no + 1
+                        ))
+                    })?;
+                    let p0 = parse_vec3_expr(p0_str, line_no + 1)?;
+                    let p1 = parse_vec3_expr(p1_str, line_no + 1)?;
+                    let num_samples = args
+                        .get("samples")
+                        .or_else(|| args.get("points"))
+                        .map(|s| parse_value_with_unit(s, line_no + 1))
+                        .transpose()?
+                        .unwrap_or(21.0) as usize;
+                    scl_lines.push(SclSpec {
+                        name: scl_name,
+                        p0,
+                        p1,
+                        num_samples: num_samples.max(5),
+                    });
+                }
                 "region" => {
                     let box_str = args.get("box").ok_or_else(|| {
                         VoigtError::Parse(format!(
@@ -752,6 +796,7 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
         fatigue,
         statements,
         loadcases,
+        scl_lines,
         solve,
     })
 }
@@ -923,16 +968,51 @@ pub fn execute_spec(spec: SimulationSpec, base_dir: Option<&Path>) -> Result<Exe
         break;
     }
 
+    let final_mesh = final_mesh
+        .ok_or_else(|| VoigtError::InvalidInput("No simulation iteration produced a mesh".into()))?;
+    let final_outcome = final_outcome.ok_or_else(|| {
+        VoigtError::InvalidInput("No simulation iteration produced an outcome".into())
+    })?;
+
+    // Evaluate any ASME VIII-2 Stress Classification Lines (SCL) on the converged stress field
+    let mut scl_results = Vec::with_capacity(spec.scl_lines.len());
+    if !spec.scl_lines.is_empty() {
+        let scl_src: Option<(&VolumeMesh, &[crate::math::StressTensor])> = match &final_outcome {
+            SimulationOutcome::Static(r) => Some((&final_mesh, &r.nodal_stresses)),
+            SimulationOutcome::LoadcaseEnvelope(env) => env
+                .cases
+                .get(env.governing_loadcase_idx)
+                .map(|c| (&final_mesh, c.result.nodal_stresses.as_slice())),
+            SimulationOutcome::NonlinearStatic(nl) => {
+                Some((&final_mesh, &nl.static_result.nodal_stresses))
+            }
+            SimulationOutcome::Plastic(pl) => {
+                Some((&final_mesh, &pl.static_result.nodal_stresses))
+            }
+            SimulationOutcome::ThermoElastic(_, st) => Some((&final_mesh, &st.nodal_stresses)),
+            SimulationOutcome::PrestressedModal(pm) => {
+                Some((&final_mesh, &pm.preload_static.nodal_stresses))
+            }
+            SimulationOutcome::TopOpt(tp) => {
+                Some((&tp.optimized_mesh, &tp.optimized_static.nodal_stresses))
+            }
+            _ => None,
+        };
+        if let Some((scl_mesh, stresses)) = scl_src {
+            for scl in &spec.scl_lines {
+                scl_results.push(linearize_stress_line(scl_mesh, &material, stresses, scl)?);
+            }
+        }
+    }
+
     Ok(ExecutedSimulation {
         spec,
         material,
-        mesh: final_mesh
-            .ok_or_else(|| VoigtError::InvalidInput("No simulation iteration produced a mesh".into()))?,
+        mesh: final_mesh,
         holes,
-        outcome: final_outcome.ok_or_else(|| {
-            VoigtError::InvalidInput("No simulation iteration produced an outcome".into())
-        })?,
+        outcome: final_outcome,
         adaptive_history,
+        scl_results,
     })
 }
 
@@ -1235,6 +1315,17 @@ fn run_solve_on_mesh(
             prob.constraints = constraints;
             prob.point_masses = point_masses;
             SimulationOutcome::Modal(solve_modal(mesh, &prob)?)
+        }
+        SolveSpec::PrestressedModal { num_modes, .. } => {
+            let mut modal = ModalProblem::new(material.clone(), *num_modes);
+            modal.constraints = constraints;
+            modal.point_masses = point_masses;
+            let prob = PrestressedModalProblem {
+                modal,
+                preload_loads: struct_loads,
+                compression_supports,
+            };
+            SimulationOutcome::PrestressedModal(Box::new(solve_prestressed_modal(mesh, &prob)?))
         }
         SolveSpec::Harmonic {
             freq_min_hz,
@@ -1780,6 +1871,25 @@ fn parse_solve_expr(val: &str, line_no: usize) -> Result<SolveSpec> {
                     excitation_hz: ex,
                 })
             }
+            "prestressed_modal" | "stress_stiffened_modal" | "prestress_modal" => {
+                let modes = map
+                    .get("modes")
+                    .map(|s| parse_value_with_unit(s, line_no))
+                    .transpose()?
+                    .unwrap_or(4.0) as usize;
+                let ex = map
+                    .get("excitation_hz")
+                    .or_else(|| map.get("rpm"))
+                    .map(|s| {
+                        let v = parse_value_with_unit(s, line_no)?;
+                        Ok::<f64, VoigtError>(if map.contains_key("rpm") { v / 60.0 } else { v })
+                    })
+                    .transpose()?;
+                Ok(SolveSpec::PrestressedModal {
+                    num_modes: modes.max(1),
+                    excitation_hz: ex,
+                })
+            }
             "harmonic" | "frf" => {
                 let (f_min, f_max) = if let Some(fr) = map.get("freq").or_else(|| map.get("range")) {
                     if let Some((a, b)) = fr.split_once("..") {
@@ -1980,6 +2090,12 @@ fn parse_solve_expr(val: &str, line_no: usize) -> Result<SolveSpec> {
                 num_modes: 4,
                 excitation_hz: None,
             }),
+            "prestressed_modal" | "stress_stiffened_modal" | "prestress_modal" => {
+                Ok(SolveSpec::PrestressedModal {
+                    num_modes: 4,
+                    excitation_hz: None,
+                })
+            }
             "random_vibration" | "psd" | "random_vib" => Ok(SolveSpec::RandomVibration {
                 psd_curve: nasa_gevs_psd(),
                 excitation_dir: Vec3::new(0.0, 1.0, 0.0),

@@ -7,13 +7,14 @@ use crate::dsl::{SimulationOutcome, SolveSpec, execute_spec, parse_dsl};
 use crate::element::audit_mesh_quality;
 use crate::error::{Result, VoigtError};
 use crate::export::{
-    attach_adaptive_history_json, attach_fatigue_json, harmonic_result_to_json,
+    attach_adaptive_history_json, attach_fatigue_json, attach_scl_json, harmonic_result_to_json,
     loadcase_envelope_result_to_json, modal_result_to_json, nonlinear_static_result_to_json,
-    plastic_result_to_json, random_vib_result_to_json, static_result_to_json,
-    thermal_result_to_json, topopt_result_to_json, transient_dynamic_result_to_json,
-    vtu_fields_from_dynamic, vtu_fields_from_envelope, vtu_fields_from_harmonic,
-    vtu_fields_from_modal, vtu_fields_from_plastic, vtu_fields_from_random_vib,
-    vtu_fields_from_static, vtu_fields_from_thermal, write_html_for_executed, write_vtu,
+    plastic_result_to_json, prestressed_modal_result_to_json, random_vib_result_to_json,
+    static_result_to_json, thermal_result_to_json, topopt_result_to_json,
+    transient_dynamic_result_to_json, vtu_fields_from_dynamic, vtu_fields_from_envelope,
+    vtu_fields_from_harmonic, vtu_fields_from_modal, vtu_fields_from_plastic,
+    vtu_fields_from_random_vib, vtu_fields_from_static, vtu_fields_from_thermal,
+    write_html_for_executed, write_vtu,
 };
 use crate::geometry::{TriMesh, builtin_part};
 use crate::harmonic::evaluate_fatigue;
@@ -461,6 +462,13 @@ fn tool_solve(args: &JsonValue) -> Result<JsonValue> {
             SimulationOutcome::Modal(md) => {
                 write_vtu(Path::new(vtu_path), &exec.mesh, &vtu_fields_from_modal(md))?;
             }
+            SimulationOutcome::PrestressedModal(pm) => {
+                write_vtu(
+                    Path::new(vtu_path),
+                    &exec.mesh,
+                    &vtu_fields_from_modal(&pm.prestressed_modal),
+                )?;
+            }
             SimulationOutcome::Harmonic(hm) => {
                 write_vtu(
                     Path::new(vtu_path),
@@ -526,6 +534,9 @@ fn tool_solve(args: &JsonValue) -> Result<JsonValue> {
         SimulationOutcome::Modal(md) => {
             modal_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, md)
         }
+        SimulationOutcome::PrestressedModal(pm) => {
+            prestressed_modal_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, pm)
+        }
         SimulationOutcome::Harmonic(hm) => {
             harmonic_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, hm)
         }
@@ -540,6 +551,7 @@ fn tool_solve(args: &JsonValue) -> Result<JsonValue> {
         }
     };
     attach_adaptive_history_json(&mut report, &exec.adaptive_history);
+    attach_scl_json(&mut report, &exec.scl_results);
     if let Some(f_spec) = exec.spec.fatigue {
         let peak_vm = match &exec.outcome {
             SimulationOutcome::Static(r) => Some(r.max_von_mises),
@@ -680,6 +692,21 @@ fn tool_render(args: &JsonValue) -> Result<JsonValue> {
                 &exec.mesh,
                 &exec.material,
                 md,
+                view,
+                ex,
+            )?;
+        }
+        SimulationOutcome::PrestressedModal(pm) => {
+            let ex = match exec.spec.solve {
+                SolveSpec::PrestressedModal { excitation_hz, .. } => excitation_hz,
+                _ => None,
+            };
+            render_modal_gallery_png(
+                path,
+                &format!("{} (PRE-STRESSED)", exec.spec.name.to_uppercase()),
+                &exec.mesh,
+                &exec.material,
+                &pm.prestressed_modal,
                 view,
                 ex,
             )?;

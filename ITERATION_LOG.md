@@ -291,3 +291,17 @@
     - 垂直水墙静水压力（HEX8 / TET4 / TET10 全覆盖）：总推力 `353.160 N`（误差 **0.0000%**）、压力中心高度 $y_{\text{cp}} = H/3 = 0.20000\,\text{m}$（误差 **0.0000%**）、底端倾覆反力矩 `70.632 N·m`（误差 **0.0000%**）；
     - 三工况（`cruise` / `gust` / `landing`）共享 $\mathbf{K}$ 包络分析与独立单工况求解最大相对偏差 **`0.00e0`**（比特级一致），准确锁定主导工况 `gust`，并完整打通多工况 + `hydrostatic()` DSL → MCP `voigt_solve` + HTML5 + `voigt_eval` 闭环。
   - 全量验收：`#![forbid(unsafe_code)]`、`PRODUCTION_UNWRAP_EXPECT_COUNT=0`、唯一依赖 `flate2`、`cargo clippy --all-targets -- -D warnings` 零警告、`wasm32-unknown-unknown` 零警告、`cargo test` **60/60 全绿**、`release-lite` **962 KB**（`985,280 bytes`，严格 `<= 1.02 MB`）、`release` **1.41 MB**（`1,477,776 bytes`）。
+
+
+## v3.6.3 — 预应力/应力刚化模态分析（`prestressed_modal`）与 ASME VIII-2 3D 应力线性化（`scl`）
+- **预应力/应力刚化模态分析求解器（`src/modal.rs`, `src/dsl.rs`, `src/export.rs`, `src/audit.rs`, `src/main.rs`, `src/mcp.rs`）**：
+  - 重构 `solve_modal_with_matrices` 并新增 `PrestressedModalProblem`、`PrestressedModalResult` 与 `solve_prestressed_modal`：先求解静态预应力场 $\boldsymbol{\sigma}_0$，再组装几何应力刚度矩阵 $\mathbf{K}_\sigma(\boldsymbol{\sigma}_0)$ 并并行求解无预应力 $\mathbf{K}_0$ 与应力刚化 $(\mathbf{K}_0 + \mathbf{K}_\sigma)\boldsymbol{\phi} = \omega^2\mathbf{M}\boldsymbol{\phi}$ 广义特征值，精准输出逐阶基准频率、预应力频率与频移百分比 `frequency_shift_pct`（当压应力超过欧拉屈曲临界载荷时安全拦截报错）。
+  - 全链路接入 `.vgt` DSL（`solve: prestressed_modal(modes=4)`）、JSON（`base_frequencies_hz`、`prestressed_frequencies_hz`、`frequency_shift_pct`）、VTU、零 CDN HTML5 3D 查看器、`eval`（受压软化 `STRESS_SOFTENING` 预警）与 MCP 工具。
+- **ASME BPVC Section VIII Division 2 3D 应力线性化（`src/structural.rs`, `src/dsl.rs`, `src/export.rs`, `src/audit.rs`）**：
+  - 新增 `sample_stress_at_point`（基于 TET4 重心坐标、TET10 曲面牛顿修正、HEX8 三线性牛顿反演的精确 3D 等参点插值）与 `linearize_stress_line`（沿任意 3D 应力分类线 `p0 -> p1` 执行复合 Simpson 精确积分），完整分解 **薄膜应力（$P_m$）**、**线性弯曲应力（$P_b$）**、**薄膜+弯曲（$P_m + P_b$）** 与 **非线性峰值应力（$F$）**，并按 ASME VIII-2 许用应力强度 $S_m = \min(\frac{2}{3}S_y, S_u/2.4)$ 自动校核 `asme_passes`！
+  - 全链路接入 `.vgt` DSL（`scl(name="root_wall", p0=[...], p1=[...])`）、JSON（`stress_linearization`）、`eval`（`ASME_SCL_FAIL` 自动判定）与 MCP 工具。
+- **黄金解析基准与全红线验收**：
+  - 新增 `golden_prestressed_modal_and_asme_stress_linearization`：
+    - 简支细长梁轴向预应力模态：$+1.0 P_{\text{cr}}$ 受拉频移比 `1.4128` vs 精确解 $\sqrt{2} = 1.4142$（误差 **0.10%**）；$-0.5 P_{\text{cr}}$ 受压频移比 `0.7086` vs 精确解 $\sqrt{0.5} = 0.7071$（误差 **0.21%**）；
+    - ASME VIII-2 应力线性化：纯拉杆 `Pm = 100.000 MPa, Pb = 0.0000 MPa, Peak F = 0.0000 MPa`；纯弯梁 `Pm = 0.0006 MPa (~0), Pb = 37.502 MPa` vs 精确 `37.500 MPa`（误差 **0.00%**），并打通高速旋转叶片 `spin() + scl() + solve: prestressed_modal` → MCP `voigt_solve`/`voigt_eval` + 零 CDN HTML5 闭环。
+  - 全量验收：`#![forbid(unsafe_code)]`、`PRODUCTION_UNWRAP_EXPECT_COUNT=0`、唯一依赖 `flate2`、`cargo clippy --all-targets -- -D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings` 零警告、`wasm32-unknown-unknown` 零警告、`cargo test` **61/61 全绿**、`release-lite` **978 KB**（`1,001,888 bytes` / `0.96 MB`，严格 `<= 1.05 MB`）、`release` **1.46 MB**（`1,527,328 bytes`）。

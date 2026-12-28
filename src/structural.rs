@@ -3,11 +3,11 @@ use crate::parallel::Timer;
 use crate::amg::AmgPreconditioner;
 use crate::element::{
     compute_zz_error_estimator, element_centrifugal_load, element_stress_recovery,
-    element_structural_stiffness, element_thermal_load,
+    element_structural_stiffness, element_thermal_load, hex8_shape, jacobian_from_dn, tet10_shape,
 };
 use crate::error::{Result, VoigtError};
 use crate::material::Material;
-use crate::math::{GAUSS_2_PTS, StressTensor, Vec3};
+use crate::math::{GAUSS_2_PTS, Mat3, StressTensor, Vec3};
 use crate::mesh::{Element, VolumeMesh};
 use crate::parallel::parallel_range_map;
 use crate::sparse::{
@@ -1986,4 +1986,345 @@ pub(crate) fn compute_anchor_reactions(
     }
 
     out
+}
+
+/// Specification for an ASME BPVC Section VIII Division 2 3D Stress Classification Line (SCL).
+#[derive(Debug, Clone)]
+pub struct SclSpec {
+    pub name: String,
+    pub p0: Vec3,
+    pub p1: Vec3,
+    /// Number of sample points along `[p0, p1]` (forced odd >= 5 for exact Simpson integration; default 21).
+    pub num_samples: usize,
+}
+
+/// ASME BPVC Section VIII Division 2 3D Stress Linearization output along a thickness line `p0 -> p1`.
+#[derive(Debug, Clone)]
+pub struct StressLinearizationResult {
+    pub name: String,
+    pub p0: Vec3,
+    pub p1: Vec3,
+    pub thickness_m: f64,
+    pub num_samples: usize,
+    /// Membrane stress tensor [Pa] (thickness average).
+    pub membrane_tensor: StressTensor,
+    /// Linearized bending stress tensor [Pa] at end `p1` (negated at `p0`).
+    pub bending_tensor: StressTensor,
+    /// Membrane equivalent (Von Mises) stress P_m [MPa].
+    pub membrane_vm_mpa: f64,
+    /// Linearized bending equivalent (Von Mises) stress P_b [MPa].
+    pub bending_vm_mpa: f64,
+    /// Combined Membrane + Bending equivalent stress at `p0` [MPa].
+    pub membrane_plus_bending_p0_mpa: f64,
+    /// Combined Membrane + Bending equivalent stress at `p1` [MPa].
+    pub membrane_plus_bending_p1_mpa: f64,
+    /// Maximum Membrane + Bending equivalent stress `max(p0, p1)` [MPa].
+    pub membrane_plus_bending_max_mpa: f64,
+    /// Peak (nonlinear residual F = sigma_total - (sigma_m +/- sigma_b)) equivalent stress [MPa].
+    pub peak_vm_mpa: f64,
+    /// ASME VIII-2 design allowable S_m = min(2/3 * Sy, Su / 2.4) [MPa].
+    pub allowable_sm_mpa: f64,
+    /// Membrane safety factor S_m / P_m.
+    pub membrane_fos: f64,
+    /// Membrane + Bending safety factor (1.5 * S_m) / (P_m + P_b).
+    pub membrane_bending_fos: f64,
+    pub asme_passes: bool,
+}
+
+/// Interpolate the 3D Voigt stress tensor at an arbitrary point `x` inside `mesh` using exact
+/// element isoparametric shape functions (TET4 barycentric, TET10 quadratic, HEX8 trilinear Newton).
+pub fn sample_stress_at_point(
+    mesh: &VolumeMesh,
+    nodal_stresses: &[StressTensor],
+    x: Vec3,
+) -> StressTensor {
+    let bb = mesh.bbox();
+    let pad = (bb.diagonal() * 1e-4).max(1e-7);
+
+    let mut best_violation = f64::INFINITY;
+    let mut best_voigt = [0.0; 6];
+    let mut found = false;
+
+    for elem in &mesh.elements {
+        let en = elem.nodes();
+        let mut emin = Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
+        let mut emax = Vec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+        for &ni in en {
+            let p = mesh.nodes[ni];
+            emin = emin.min_comp(p);
+            emax = emax.max_comp(p);
+        }
+        if x.x < emin.x - pad
+            || x.x > emax.x + pad
+            || x.y < emin.y - pad
+            || x.y > emax.y + pad
+            || x.z < emin.z - pad
+            || x.z > emax.z + pad
+        {
+            continue;
+        }
+
+        match *elem {
+            Element::Tet4(n) => {
+                let p0 = mesh.nodes[n[0]];
+                let d1 = mesh.nodes[n[1]] - p0;
+                let d2 = mesh.nodes[n[2]] - p0;
+                let d3 = mesh.nodes[n[3]] - p0;
+                let mat = Mat3([[d1.x, d2.x, d3.x], [d1.y, d2.y, d3.y], [d1.z, d2.z, d3.z]]);
+                if let Some((inv, _)) = mat.inverse() {
+                    let rhs = (x - p0).to_array();
+                    let [r, s, t] = inv.mul_vec(rhs);
+                    let l0 = 1.0 - r - s - t;
+                    let lam = [l0, r, s, t];
+                    let viol = lam.iter().map(|&v| (-v).max(0.0)).fold(0.0_f64, f64::max);
+                    if viol < best_violation {
+                        best_violation = viol;
+                        let mut v = [0.0; 6];
+                        for (&ni, &w) in n.iter().zip(lam.iter()) {
+                            for (dst, &sv) in v.iter_mut().zip(nodal_stresses[ni].voigt.iter()) {
+                                *dst += w * sv;
+                            }
+                        }
+                        best_voigt = v;
+                        found = true;
+                        if viol <= 1e-6 {
+                            return StressTensor::from_voigt(best_voigt);
+                        }
+                    }
+                }
+            }
+            Element::Tet10(n) => {
+                let p0 = mesh.nodes[n[0]];
+                let d1 = mesh.nodes[n[1]] - p0;
+                let d2 = mesh.nodes[n[2]] - p0;
+                let d3 = mesh.nodes[n[3]] - p0;
+                let mat = Mat3([[d1.x, d2.x, d3.x], [d1.y, d2.y, d3.y], [d1.z, d2.z, d3.z]]);
+                if let Some((inv, _)) = mat.inverse() {
+                    let rhs = (x - p0).to_array();
+                    let [mut r, mut s, mut t] = inv.mul_vec(rhs);
+                    let pts: [Vec3; 10] = std::array::from_fn(|i| mesh.nodes[n[i]]);
+                    // 3-step Newton polish for curved mid-edge TET10 elements
+                    for _ in 0..3 {
+                        let (sf, dn) = tet10_shape(r, s, t);
+                        let mut x_est = Vec3::ZERO;
+                        for (&w, &pi) in sf.iter().zip(pts.iter()) {
+                            x_est += pi * w;
+                        }
+                        let err = x - x_est;
+                        if err.norm() <= 1e-12 {
+                            break;
+                        }
+                        let jac = jacobian_from_dn(&pts, &dn);
+                        if let Some((j_inv, _)) = jac.inverse() {
+                            let delta = j_inv.mul_vec(err.to_array());
+                            r += delta[0];
+                            s += delta[1];
+                            t += delta[2];
+                        } else {
+                            break;
+                        }
+                    }
+                    let l0 = 1.0 - r - s - t;
+                    let viol = [l0, r, s, t]
+                        .iter()
+                        .map(|&v| (-v).max(0.0))
+                        .fold(0.0_f64, f64::max);
+                    if viol < best_violation {
+                        best_violation = viol;
+                        let (sf, _) = tet10_shape(r, s, t);
+                        let mut v = [0.0; 6];
+                        for (&ni, &w) in n.iter().zip(sf.iter()) {
+                            for (dst, &sv) in v.iter_mut().zip(nodal_stresses[ni].voigt.iter()) {
+                                *dst += w * sv;
+                            }
+                        }
+                        best_voigt = v;
+                        found = true;
+                        if viol <= 1e-6 {
+                            return StressTensor::from_voigt(best_voigt);
+                        }
+                    }
+                }
+            }
+            Element::Hex8(n) => {
+                let pts: [Vec3; 8] = std::array::from_fn(|i| mesh.nodes[n[i]]);
+                let mut xi = 0.0_f64;
+                let mut eta = 0.0_f64;
+                let mut zeta = 0.0_f64;
+                let mut converged = false;
+                for _ in 0..6 {
+                    let (sf, dn) = hex8_shape(xi, eta, zeta);
+                    let mut x_est = Vec3::ZERO;
+                    for (&w, &pi) in sf.iter().zip(pts.iter()) {
+                        x_est += pi * w;
+                    }
+                    let err = x - x_est;
+                    if err.norm() <= 1e-11 {
+                        converged = true;
+                        break;
+                    }
+                    let jac = jacobian_from_dn(&pts, &dn);
+                    if let Some((j_inv, _)) = jac.inverse() {
+                        let d = j_inv.mul_vec(err.to_array());
+                        xi = (xi + d[0]).clamp(-3.0, 3.0);
+                        eta = (eta + d[1]).clamp(-3.0, 3.0);
+                        zeta = (zeta + d[2]).clamp(-3.0, 3.0);
+                    } else {
+                        break;
+                    }
+                }
+                if converged || (xi.abs().max(eta.abs()).max(zeta.abs()) <= 1.05) {
+                    let viol = (xi.abs() - 1.0)
+                        .max(eta.abs() - 1.0)
+                        .max(zeta.abs() - 1.0)
+                        .max(0.0);
+                    if viol < best_violation {
+                        best_violation = viol;
+                        let (sf, _) = hex8_shape(xi.clamp(-1.0, 1.0), eta.clamp(-1.0, 1.0), zeta.clamp(-1.0, 1.0));
+                        let mut v = [0.0; 6];
+                        for (&ni, &w) in n.iter().zip(sf.iter()) {
+                            for (dst, &sv) in v.iter_mut().zip(nodal_stresses[ni].voigt.iter()) {
+                                *dst += w * sv;
+                            }
+                        }
+                        best_voigt = v;
+                        found = true;
+                        if viol <= 1e-6 {
+                            return StressTensor::from_voigt(best_voigt);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if found {
+        return StressTensor::from_voigt(best_voigt);
+    }
+
+    // Fallback: nearest mesh node stress
+    let nearest = mesh
+        .nodes
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| (**a - x).norm_sq().total_cmp(&(**b - x).norm_sq()))
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    nodal_stresses
+        .get(nearest)
+        .copied()
+        .unwrap_or_else(|| StressTensor::from_voigt([0.0; 6]))
+}
+
+/// Evaluate ASME BPVC Section VIII Division 2 3D Stress Linearization along a Stress Classification Line (SCL).
+/// Decomposes sampled 3D stress tensors into Membrane (`P_m`), Linearized Bending (`P_b`),
+/// Combined (`P_m + P_b`), and nonlinear Peak (`F`) equivalent stresses via composite Simpson integration.
+pub fn linearize_stress_line(
+    mesh: &VolumeMesh,
+    mat: &Material,
+    nodal_stresses: &[StressTensor],
+    spec: &SclSpec,
+) -> Result<StressLinearizationResult> {
+    let thickness = (spec.p1 - spec.p0).norm();
+    if !(thickness.is_finite() && thickness > 1e-9) {
+        return Err(VoigtError::InvalidInput(format!(
+            "SCL '{}' requires distinct endpoints p0 != p1",
+            spec.name
+        )));
+    }
+    let raw_n = spec.num_samples.max(5);
+    let n = if raw_n % 2 == 0 { raw_n + 1 } else { raw_n }; // odd for exact composite Simpson
+    let mut samples = Vec::with_capacity(n);
+    for i in 0..n {
+        let u = i as f64 / (n - 1) as f64;
+        let pt = spec.p0 + (spec.p1 - spec.p0) * u;
+        samples.push(sample_stress_at_point(mesh, nodal_stresses, pt));
+    }
+
+    // Composite Simpson integration over xi in [-1, 1] (step dxi = 2 / (n - 1)):
+    //   sigma_m = (1/2) * int_{-1}^{1} sigma(xi) dxi
+    //   sigma_b = (3/2) * int_{-1}^{1} sigma(xi) * xi dxi
+    let dxi = 2.0 / (n - 1) as f64;
+    let mut sig_m = [0.0; 6];
+    let mut sig_b = [0.0; 6];
+    for (i, st) in samples.iter().enumerate() {
+        let xi = -1.0 + i as f64 * dxi;
+        let simp_w = if i == 0 || i + 1 == n {
+            1.0
+        } else if i % 2 == 1 {
+            4.0
+        } else {
+            2.0
+        };
+        let w = simp_w * (dxi / 3.0);
+        for c in 0..6 {
+            sig_m[c] += 0.5 * w * st.voigt[c];
+            sig_b[c] += 1.5 * w * st.voigt[c] * xi;
+        }
+    }
+
+    let mut sig_mb0 = [0.0; 6];
+    let mut sig_mb1 = [0.0; 6];
+    for ((dst0, dst1), (&m, &b)) in sig_mb0
+        .iter_mut()
+        .zip(sig_mb1.iter_mut())
+        .zip(sig_m.iter().zip(sig_b.iter()))
+    {
+        *dst0 = m - b;
+        *dst1 = m + b;
+    }
+
+    // Nonlinear peak residual F(xi) = sigma_total(xi) - (sigma_m + xi * sigma_b)
+    let mut max_peak_pa = 0.0_f64;
+    for (i, st) in samples.iter().enumerate() {
+        let xi = -1.0 + i as f64 * dxi;
+        let f_voigt = std::array::from_fn(|c| st.voigt[c] - (sig_m[c] + xi * sig_b[c]));
+        max_peak_pa = max_peak_pa.max(StressTensor::from_voigt(f_voigt).von_mises());
+    }
+
+    let membrane_tensor = StressTensor::from_voigt(sig_m);
+    let bending_tensor = StressTensor::from_voigt(sig_b);
+    let pm_mpa = membrane_tensor.von_mises() * 1e-6;
+    let pb_mpa = bending_tensor.von_mises() * 1e-6;
+    let mb0_mpa = StressTensor::from_voigt(sig_mb0).von_mises() * 1e-6;
+    let mb1_mpa = StressTensor::from_voigt(sig_mb1).von_mises() * 1e-6;
+    let mb_max_mpa = mb0_mpa.max(mb1_mpa);
+    let peak_mpa = max_peak_pa * 1e-6;
+
+    // ASME Section VIII Div 2 design stress intensity S_m = min(2/3 * Sy, Su / 2.4)
+    let sm_mpa = ((2.0 / 3.0) * mat.yield_strength)
+        .min(mat.ultimate_strength / 2.4)
+        .max(1.0)
+        * 1e-6;
+    let membrane_fos = if pm_mpa > 1e-6 {
+        (sm_mpa / pm_mpa).min(999.0)
+    } else {
+        999.0
+    };
+    let membrane_bending_fos = if mb_max_mpa > 1e-6 {
+        ((1.5 * sm_mpa) / mb_max_mpa).min(999.0)
+    } else {
+        999.0
+    };
+    let asme_passes = pm_mpa <= sm_mpa && mb_max_mpa <= 1.5 * sm_mpa;
+
+    Ok(StressLinearizationResult {
+        name: spec.name.clone(),
+        p0: spec.p0,
+        p1: spec.p1,
+        thickness_m: thickness,
+        num_samples: n,
+        membrane_tensor,
+        bending_tensor,
+        membrane_vm_mpa: pm_mpa,
+        bending_vm_mpa: pb_mpa,
+        membrane_plus_bending_p0_mpa: mb0_mpa,
+        membrane_plus_bending_p1_mpa: mb1_mpa,
+        membrane_plus_bending_max_mpa: mb_max_mpa,
+        peak_vm_mpa: peak_mpa,
+        allowable_sm_mpa: sm_mpa,
+        membrane_fos,
+        membrane_bending_fos,
+        asme_passes,
+    })
 }

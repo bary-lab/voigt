@@ -9,7 +9,8 @@ use crate::mesh::VolumeMesh;
 use crate::parallel::parallel_range_map;
 use crate::sparse::{CsrMatrix, PcgConfig, SkylineLdlt, TripletBuilder, pcg_solve};
 use crate::structural::{
-    NodeConstraint, StaticProblem, StructuralLoad, assemble_structural_stiffness, solve_static,
+    CompressionSupport, NodeConstraint, StaticProblem, StaticResult, StructuralLoad,
+    assemble_structural_stiffness, solve_static,
 };
 
 /// Optional lumped point mass attached to a node (e.g., drone brushless motor, sensor payload).
@@ -352,12 +353,30 @@ fn init_subspace_vectors(n_free: usize, p: usize, m_diag: &[f64]) -> Vec<Vec<f64
     q
 }
 
+/// Specification for Pre-Stressed / Stress-Stiffened Modal Analysis:
+/// `(K_0 + K_sigma(sigma_0)) * phi = omega^2 * M * phi`.
+#[derive(Debug, Clone)]
+pub struct PrestressedModalProblem {
+    pub modal: ModalProblem,
+    pub preload_loads: Vec<StructuralLoad>,
+    pub compression_supports: Vec<CompressionSupport>,
+}
+
+/// Complete output of a Pre-Stressed / Stress-Stiffened Modal solve comparing base vs loaded frequencies.
+#[derive(Debug, Clone)]
+pub struct PrestressedModalResult {
+    pub preload_static: StaticResult,
+    pub base_modal: ModalResult,
+    pub prestressed_modal: ModalResult,
+    pub base_frequencies_hz: Vec<f64>,
+    pub prestressed_frequencies_hz: Vec<f64>,
+    pub frequency_shift_pct: Vec<f64>,
+    pub total_time_ms: f64,
+}
+
 /// Solve 3D Modal Eigenvalue problem K * phi = omega^2 * M * phi using Bathe's Inverse Subspace Iteration.
 pub fn solve_modal(mesh: &VolumeMesh, problem: &ModalProblem) -> Result<ModalResult> {
     mesh.validate_materials(&problem.material)?;
-    let n_nodes = mesh.num_nodes();
-    let n_dof = 3 * n_nodes;
-
     let t0 = Timer::now();
     let (k_full, _vol) =
         assemble_structural_stiffness(mesh, &problem.material, problem.incompatible_modes, None)?;
@@ -367,6 +386,123 @@ pub fn solve_modal(mesh: &VolumeMesh, problem: &ModalProblem) -> Result<ModalRes
         problem.lumped_mass,
         &problem.point_masses,
     )?;
+    solve_modal_with_matrices(mesh, problem, &k_full, &m_full, total_mass, t0.elapsed_ms())
+}
+
+/// Solve 3D Pre-Stressed / Stress-Stiffened Modal Analysis:
+/// 1) Solve static preload -> stress field `sigma_0`;
+/// 2) Assemble geometric stress-stiffness `K_sigma(sigma_0)`;
+/// 3) Solve BOTH unstressed (`K_0`) and stress-stiffened (`K_0 + K_sigma`) natural frequencies!
+pub fn solve_prestressed_modal(
+    mesh: &VolumeMesh,
+    problem: &PrestressedModalProblem,
+) -> Result<PrestressedModalResult> {
+    mesh.validate_materials(&problem.modal.material)?;
+    let t_total = Timer::now();
+    let n_nodes = mesh.num_nodes();
+    let n_dof = 3 * n_nodes;
+
+    // 1. Solve static preload state
+    let mut static_prob = StaticProblem::new(problem.modal.material.clone());
+    static_prob.constraints = problem.modal.constraints.clone();
+    static_prob.compression_supports = problem.compression_supports.clone();
+    static_prob.loads = problem.preload_loads.clone();
+    static_prob.incompatible_modes = problem.modal.incompatible_modes;
+    let preload_static = solve_static(mesh, &static_prob)?;
+
+    // 2. Assemble elastic stiffness K_0, consistent mass M, and geometric stress-stiffness K_sigma
+    let t_asm = Timer::now();
+    let (k0_full, _vol) = assemble_structural_stiffness(
+        mesh,
+        &problem.modal.material,
+        problem.modal.incompatible_modes,
+        None,
+    )?;
+    let (m_full, total_mass) = assemble_structural_mass(
+        mesh,
+        &problem.modal.material,
+        problem.modal.lumped_mass,
+        &problem.modal.point_masses,
+    )?;
+
+    let mut kg_builder = TripletBuilder::with_capacity(n_dof, n_dof, mesh.num_elements() * 128);
+    for (ei, elem) in mesh.elements.iter().enumerate() {
+        let kg = element_geometric_stiffness(elem, &mesh.nodes, &preload_static.element_stresses[ei])?;
+        let en = elem.nodes();
+        let dim = 3 * en.len();
+        for (a, &na) in en.iter().enumerate() {
+            for (b, &nb) in en.iter().enumerate() {
+                for ia in 0..3 {
+                    for ib in 0..3 {
+                        let v = kg[(3 * a + ia) * dim + (3 * b + ib)];
+                        if v != 0.0 {
+                            kg_builder.add(3 * na + ia, 3 * nb + ib, v);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let kg_full = kg_builder.build_csr();
+    let k_eff_full = k0_full.add_scaled(1.0, &kg_full, 1.0);
+    let asm_ms = t_asm.elapsed_ms();
+
+    // 3. Solve base (unstressed) and pre-stressed eigenproblems
+    let base_modal =
+        solve_modal_with_matrices(mesh, &problem.modal, &k0_full, &m_full, total_mass, asm_ms)?;
+    let prestressed_modal = solve_modal_with_matrices(
+        mesh,
+        &problem.modal,
+        &k_eff_full,
+        &m_full,
+        total_mass,
+        asm_ms,
+    )
+    .map_err(|e| {
+        VoigtError::SingularMatrix(format!(
+            "Pre-stressed modal stiffness (K0 + K_sigma) failed (compressive preload may exceed buckling load): {e}"
+        ))
+    })?;
+
+    let base_frequencies_hz: Vec<f64> = base_modal.modes.iter().map(|m| m.frequency_hz).collect();
+    let prestressed_frequencies_hz: Vec<f64> = prestressed_modal
+        .modes
+        .iter()
+        .map(|m| m.frequency_hz)
+        .collect();
+    let frequency_shift_pct: Vec<f64> = base_frequencies_hz
+        .iter()
+        .zip(prestressed_frequencies_hz.iter())
+        .map(|(&fb, &fp)| {
+            if fb > 1e-9 {
+                (fp - fb) / fb * 100.0
+            } else {
+                0.0
+            }
+        })
+        .collect();
+
+    Ok(PrestressedModalResult {
+        preload_static,
+        base_modal,
+        prestressed_modal,
+        base_frequencies_hz,
+        prestressed_frequencies_hz,
+        frequency_shift_pct,
+        total_time_ms: t_total.elapsed_ms(),
+    })
+}
+
+fn solve_modal_with_matrices(
+    mesh: &VolumeMesh,
+    problem: &ModalProblem,
+    k_full: &CsrMatrix,
+    m_full: &CsrMatrix,
+    total_mass: f64,
+    assembly_time_ms: f64,
+) -> Result<ModalResult> {
+    let n_nodes = mesh.num_nodes();
+    let n_dof = 3 * n_nodes;
 
     let mut is_fixed = vec![false; n_dof];
     for c in &problem.constraints {
@@ -401,9 +537,8 @@ pub fn solve_modal(mesh: &VolumeMesh, problem: &ModalProblem) -> Result<ModalRes
         ));
     }
 
-    let k_ff = extract_free_submatrix(&k_full, &dof_to_free, n_free);
-    let m_ff = extract_free_submatrix(&m_full, &dof_to_free, n_free);
-    let assembly_time_ms = t0.elapsed_ms();
+    let k_ff = extract_free_submatrix(k_full, &dof_to_free, n_free);
+    let m_ff = extract_free_submatrix(m_full, &dof_to_free, n_free);
 
     let t1 = Timer::now();
     let req_modes = problem.num_modes.min(n_free);

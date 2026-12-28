@@ -7,10 +7,12 @@ use crate::json::JsonValue;
 use crate::material::{Material, builtin_materials};
 use crate::math::Vec3;
 use crate::mesh::VolumeMesh;
-use crate::modal::ModalResult;
+use crate::modal::{ModalResult, PrestressedModalResult};
 use crate::plastic::PlasticResult;
 use crate::random_vib::RandomVibResult;
-use crate::structural::{AnchorReaction, LoadcaseEnvelopeResult, StaticResult};
+use crate::structural::{
+    AnchorReaction, LoadcaseEnvelopeResult, StaticResult, StressLinearizationResult,
+};
 use crate::thermal::ThermalResult;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,6 +85,7 @@ pub struct EngineeringAudit {
     pub equilibrium_force_residual_n: Option<f64>,
     pub equilibrium_moment_residual_nm: Option<f64>,
     pub governing_loadcase: Option<String>,
+    pub stress_linearization: Vec<StressLinearizationResult>,
     pub hotspots: Vec<HotspotInfo>,
     pub recommendations: Vec<RedesignAction>,
     pub material_alternatives: Vec<MaterialAlternative>,
@@ -223,6 +226,26 @@ impl EngineeringAudit {
         if let Some(ref gov) = self.governing_loadcase {
             m.insert("governing_loadcase".into(), JsonValue::String(gov.clone()));
         }
+        if !self.stress_linearization.is_empty() {
+            let scls: Vec<JsonValue> = self
+                .stress_linearization
+                .iter()
+                .map(|s| {
+                    let mut sm = BTreeMap::new();
+                    sm.insert("name".into(), JsonValue::String(s.name.clone()));
+                    sm.insert("membrane_pm_mpa".into(), JsonValue::Number(r4(s.membrane_vm_mpa)));
+                    sm.insert("bending_pb_mpa".into(), JsonValue::Number(r4(s.bending_vm_mpa)));
+                    sm.insert(
+                        "pm_plus_pb_max_mpa".into(),
+                        JsonValue::Number(r4(s.membrane_plus_bending_max_mpa)),
+                    );
+                    sm.insert("peak_f_mpa".into(), JsonValue::Number(r4(s.peak_vm_mpa)));
+                    sm.insert("asme_passes".into(), JsonValue::Bool(s.asme_passes));
+                    JsonValue::Object(sm)
+                })
+                .collect();
+            m.insert("stress_linearization".into(), JsonValue::Array(scls));
+        }
 
         let hs: Vec<JsonValue> = self
             .hotspots
@@ -342,6 +365,13 @@ pub fn audit_executed_simulation(exec: &ExecutedSimulation) -> EngineeringAudit 
             };
             audit_modal(&exec.spec.name, &exec.material, modal, ex)
         }
+        SimulationOutcome::PrestressedModal(pm) => {
+            let ex = match exec.spec.solve {
+                SolveSpec::PrestressedModal { excitation_hz, .. } => excitation_hz,
+                _ => None,
+            };
+            audit_prestressed_modal(&exec.spec.name, &exec.material, pm, ex)
+        }
         SimulationOutcome::Harmonic(hm) => audit_harmonic(&exec.spec.name, hm),
         SimulationOutcome::TransientDynamic(td) => {
             let target = match exec.spec.solve {
@@ -366,6 +396,29 @@ pub fn audit_executed_simulation(exec: &ExecutedSimulation) -> EngineeringAudit 
         ),
     };
     audit.adaptive_history = exec.adaptive_history.clone();
+    audit.stress_linearization = exec.scl_results.clone();
+    for s in &exec.scl_results {
+        if !s.asme_passes {
+            audit.verdict = AuditVerdict::Fail;
+            audit.score_0_100 = audit.score_0_100.min(35);
+            audit.recommendations.push(RedesignAction {
+                category: "ASME_SCL_FAIL".into(),
+                priority: "CRITICAL".into(),
+                summary: format!(
+                    "ASME VIII-2 SCL '{}' failed: Pm={:.1} MPa (<= {:.1}), Pm+Pb={:.1} MPa (<= {:.1})",
+                    s.name,
+                    s.membrane_vm_mpa,
+                    s.allowable_sm_mpa,
+                    s.membrane_plus_bending_max_mpa,
+                    1.5 * s.allowable_sm_mpa
+                ),
+                quantitative_detail: format!(
+                    "Through-thickness linearization ({:.1} mm wall) exceeds ASME VIII-2 primary stress limits. Increase wall thickness or reduce bending moment.",
+                    s.thickness_m * 1e3
+                ),
+            });
+        }
+    }
     if let Some(f_spec) = exec.spec.fatigue {
         if let Some(vm_mpa) = audit.max_von_mises_mpa {
             let fres = evaluate_fatigue(&exec.material, vm_mpa * 1e6, f_spec);
@@ -667,6 +720,7 @@ pub fn audit_static(
             (res.applied_moment_sum + res.reaction_moment_sum).norm(),
         ),
         governing_loadcase: None,
+        stress_linearization: Vec::new(),
         hotspots,
         recommendations: recs,
         material_alternatives: alts,
@@ -840,6 +894,7 @@ pub fn audit_thermal(
         equilibrium_moment_residual_nm: coupled_static
             .map(|s| (s.applied_moment_sum + s.reaction_moment_sum).norm()),
         governing_loadcase: None,
+        stress_linearization: Vec::new(),
         hotspots,
         recommendations: recs,
         material_alternatives: Vec::new(),
@@ -945,6 +1000,7 @@ pub fn audit_modal(
         equilibrium_force_residual_n: None,
         equilibrium_moment_residual_nm: None,
         governing_loadcase: None,
+        stress_linearization: Vec::new(),
         hotspots: Vec::new(),
         recommendations: recs,
         material_alternatives: Vec::new(),
@@ -1011,6 +1067,7 @@ pub fn audit_harmonic(model_name: &str, hm: &HarmonicResult) -> EngineeringAudit
         equilibrium_force_residual_n: None,
         equilibrium_moment_residual_nm: None,
         governing_loadcase: None,
+        stress_linearization: Vec::new(),
         hotspots: Vec::new(),
         recommendations: recs,
         material_alternatives: Vec::new(),
@@ -1085,6 +1142,7 @@ pub fn audit_transient_dynamic(
         equilibrium_force_residual_n: None,
         equilibrium_moment_residual_nm: None,
         governing_loadcase: None,
+        stress_linearization: Vec::new(),
         hotspots: vec![HotspotInfo {
             rank: 1,
             value: td.peak_von_mises_pa * 1e-6,
@@ -1176,6 +1234,7 @@ pub fn audit_random_vibration(
         equilibrium_force_residual_n: None,
         equilibrium_moment_residual_nm: None,
         governing_loadcase: None,
+        stress_linearization: Vec::new(),
         hotspots: vec![HotspotInfo {
             rank: 1,
             value: rv.max_vm_3sigma_pa * 1e-6,
@@ -1189,6 +1248,41 @@ pub fn audit_random_vibration(
         recommendations: recs,
         material_alternatives: Vec::new(),
     }
+}
+
+/// Deterministic Pre-Stressed / Stress-Stiffened Modal Engineering Audit.
+pub fn audit_prestressed_modal(
+    model_name: &str,
+    mat: &Material,
+    pm: &PrestressedModalResult,
+    excitation_hz: Option<f64>,
+) -> EngineeringAudit {
+    let mut a = audit_modal(model_name, mat, &pm.prestressed_modal, excitation_hz);
+    a.analysis = "prestressed_modal".into();
+    a.min_safety_factor = Some(pm.preload_static.min_safety_factor);
+    a.max_von_mises_mpa = Some(pm.preload_static.max_von_mises * 1e-6);
+    if let (Some(&fb), Some(&fp), Some(&sh)) = (
+        pm.base_frequencies_hz.first(),
+        pm.prestressed_frequencies_hz.first(),
+        pm.frequency_shift_pct.first(),
+    ) {
+        if sh < -15.0 {
+            if a.verdict == AuditVerdict::Pass {
+                a.verdict = AuditVerdict::Warning;
+                a.score_0_100 = a.score_0_100.min(72);
+            }
+            a.recommendations.push(RedesignAction {
+                category: "STRESS_SOFTENING".into(),
+                priority: "RECOMMENDED".into(),
+                summary: format!(
+                    "Compressive preload softened Mode 1 from {:.1} Hz to {:.1} Hz ({:+.1}% shift)",
+                    fb, fp, sh
+                ),
+                quantitative_detail: "Significant stress softening indicates proximity to Euler buckling. Increase section inertia or reduce compressive axial load.".into(),
+            });
+        }
+    }
+    a
 }
 
 /// Deterministic Multi-Loadcase Envelope Engineering Audit (evaluates governing loadcase).
