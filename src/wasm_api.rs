@@ -2,12 +2,12 @@
 //!
 //! All functions accept pure `&str` DSL inputs and return JSON or self-contained HTML5 strings
 //! without touching the host filesystem, compiling cleanly under both native targets and
-//! `wasm32-unknown-unknown` with `#![forbid(unsafe_code)]` and zero production `.unwrap()`.
+//! `wasm32-unknown-unknown` with `#![forbid(unsafe_code)]` and zero production unwraps/panics.
 
 use std::collections::BTreeMap;
 
 use crate::audit::{audit_executed_simulation, diff_simulations};
-use crate::dsl::{ExecutedSimulation, SimulationOutcome, execute_spec, parse_dsl};
+use crate::dsl::{ExecutedSimulation, SimulationOutcome, execute_spec, inspect_dsl, parse_dsl};
 use crate::error::Result;
 use crate::export::{
     attach_adaptive_history_json, attach_fatigue_json, attach_scl_json, format_html_for_executed,
@@ -91,6 +91,15 @@ fn executed_to_report_json(exec: &ExecutedSimulation) -> JsonValue {
         }
     }
     report
+}
+
+/// Inspect a `.vgt` DSL script in memory (instant pre-solve diagnostics without meshing/solving),
+/// returning `{"ok":true,"inspect":...}` or `{"ok":false,"error":"..."}`.
+pub fn inspect_dsl_json(dsl: &str) -> String {
+    match inspect_dsl(dsl, None) {
+        Ok(diag) => ok_envelope("inspect", diag.to_json()),
+        Err(e) => err_envelope(&e.to_string()),
+    }
 }
 
 /// Parse and solve a `.vgt` DSL script in memory, returning `{"ok":true,"report":...}` or

@@ -2237,6 +2237,7 @@ fn golden_hydrostatic_pressure_and_multi_loadcase_envelope() {
                 face_indices: right_faces.clone(),
                 total_force: Vec3::new(0.0, -400.0, 0.0),
             }],
+            prescribed_displacements: Vec::new(),
         },
         LoadcaseSpec {
             name: "gust".into(),
@@ -2244,6 +2245,7 @@ fn golden_hydrostatic_pressure_and_multi_loadcase_envelope() {
                 face_indices: right_faces.clone(),
                 total_force: Vec3::new(0.0, -1500.0, 0.0),
             }],
+            prescribed_displacements: Vec::new(),
         },
         LoadcaseSpec {
             name: "landing".into(),
@@ -2251,6 +2253,7 @@ fn golden_hydrostatic_pressure_and_multi_loadcase_envelope() {
                 face_indices: right_faces.clone(),
                 total_force: Vec3::new(0.0, -800.0, 350.0),
             }],
+            prescribed_displacements: Vec::new(),
         },
     ];
 
@@ -2865,4 +2868,281 @@ fn golden_stefan_boltzmann_radiation_and_wasm_api() {
 
     let mats = list_materials_json();
     assert!(mats.contains("\"ok\":true") && mats.contains("Ti_6Al_4V"));
+}
+
+#[test]
+fn golden_prescribed_displacement_and_vgt_inspect() {
+    use voigt::dsl::{SimulationOutcome, execute_spec, parse_dsl};
+    use voigt::nonlinear::{
+        NonlinearStaticConfig, NonlinearStaticProblem, solve_nonlinear_static,
+    };
+    use voigt::plastic::{PlasticConfig, PlasticProblem, solve_plastic};
+    use voigt::structural::{NodeConstraint, ReactionGroup};
+    use voigt::wasm_api::inspect_dsl_json;
+
+    // 1. Prescribed axial end-displacement u_bar = 1.0 mm on uniaxial bar (L = 0.50 m, A = 0.04 x 0.04 m^2)
+    //    Poisson-free roller constraints on x=0, y=0, z=0 symmetry planes so stress is EXACTLY uniaxial!
+    //    Exact: sigma_xx = E * u_bar / L, R_left = -E*A*u_bar/L, R_right = +E*A*u_bar/L!
+    let (l, w, h) = (0.50_f64, 0.04_f64, 0.04_f64);
+    let area = w * h;
+    let al = lookup_material("Al6061_T6").unwrap();
+    let u_bar = 1.0e-3_f64; // 1.0 mm
+    let sigma_exact = al.youngs_modulus * u_bar / l; // 137.80 MPa
+    let rx_exact = sigma_exact * area; // 220,480 N
+
+    let hex_bar = VolumeMesh::structured_hex8_box(Vec3::ZERO, Vec3::new(l, h, w), 5, 2, 2);
+    let tet10_bar = VolumeMesh::structured_tet10_box(Vec3::ZERO, Vec3::new(l, h, w), 3, 1, 1);
+
+    for (label, mesh) in [("HEX8", &hex_bar), ("TET10", &tet10_bar)] {
+        let left = mesh.select_nodes(|_, p| p.x.abs() < 1e-9);
+        let right = mesh.select_nodes(|_, p| (p.x - l).abs() < 1e-9);
+        let bottom = mesh.select_nodes(|_, p| p.y.abs() < 1e-9);
+        let back = mesh.select_nodes(|_, p| p.z.abs() < 1e-9);
+
+        let mut prob = StaticProblem::new(al.clone());
+        for &n in &left {
+            prob.constraints.push(NodeConstraint::roller_x(n));
+        }
+        for &n in &bottom {
+            prob.constraints.push(NodeConstraint::roller_y(n));
+        }
+        for &n in &back {
+            prob.constraints.push(NodeConstraint::roller_z(n));
+        }
+        for &n in &right {
+            prob.constraints.push(NodeConstraint::prescribed(
+                n,
+                [true, false, false],
+                [u_bar, 0.0, 0.0],
+            ));
+        }
+        prob.reaction_groups.push(ReactionGroup {
+            name: "left".into(),
+            nodes: left.clone(),
+        });
+        prob.reaction_groups.push(ReactionGroup {
+            name: "right".into(),
+            nodes: right.clone(),
+        });
+
+        let res = solve_static(mesh, &prob).unwrap();
+        let avg_sxx: f64 = res
+            .element_stresses
+            .iter()
+            .map(|s| s.voigt[0])
+            .sum::<f64>()
+            / res.element_stresses.len() as f64;
+        let err_s = (avg_sxx - sigma_exact).abs() / sigma_exact;
+
+        let r_left = res
+            .anchor_reactions
+            .iter()
+            .find(|a| a.anchor == "left")
+            .unwrap()
+            .force_n
+            .x;
+        let r_right = res
+            .anchor_reactions
+            .iter()
+            .find(|a| a.anchor == "right")
+            .unwrap()
+            .force_n
+            .x;
+        let err_rl = (r_left - (-rx_exact)).abs() / rx_exact;
+        let err_rr = (r_right - rx_exact).abs() / rx_exact;
+        let eq_err = (r_left + r_right).abs() / rx_exact;
+
+        println!(
+            "[Prescribed Disp Linear {label}] sxx={:.4} MPa (exact {:.4}, err={:.5}%) | R_left={:.2} N R_right={:.2} N (exact +-{:.2} N, err={:.5}%, eq={:.2e})",
+            avg_sxx * 1e-6,
+            sigma_exact * 1e-6,
+            err_s * 100.0,
+            r_left,
+            r_right,
+            rx_exact,
+            err_rl.max(err_rr) * 100.0,
+            eq_err
+        );
+        assert!(err_s < 1e-4, "{label} stress err {:.5}% >= 0.01%", err_s * 100.0);
+        assert!(err_rl < 1e-4, "{label} R_left err {:.5}% >= 0.01%", err_rl * 100.0);
+        assert!(err_rr < 1e-4, "{label} R_right err {:.5}% >= 0.01%", err_rr * 100.0);
+        assert!(eq_err < 1e-8, "{label} equilibrium err {eq_err:.2e}");
+    }
+
+    // 2. Displacement-Controlled J2 Elasto-Plastic Bar BEYOND Yield (pure displacement control, F_ext = 0!)
+    //    u_bar_pl = 5.0 mm -> eps_x = 0.010 >> eps_y = 276 / 68900 = 0.00400581!
+    //    Exact bilinear isotropic hardening (Et/E = 0.05):
+    //      sigma_exact = sigma_y0 + Et * (eps_x - eps_y)
+    //      eps_p_exact = eps_x - sigma_exact / E
+    let u_bar_pl = 5.0e-3_f64;
+    let eps_tot = u_bar_pl / l;
+    let et_ratio = 0.05_f64;
+    let et = al.youngs_modulus * et_ratio;
+    let eps_y = al.yield_strength / al.youngs_modulus;
+    let sigma_pl_exact = al.yield_strength + et * (eps_tot - eps_y);
+    let ep_exact = eps_tot - sigma_pl_exact / al.youngs_modulus;
+    let rx_pl_exact = sigma_pl_exact * area;
+
+    let left = hex_bar.select_nodes(|_, p| p.x.abs() < 1e-9);
+    let right = hex_bar.select_nodes(|_, p| (p.x - l).abs() < 1e-9);
+    let bottom = hex_bar.select_nodes(|_, p| p.y.abs() < 1e-9);
+    let back = hex_bar.select_nodes(|_, p| p.z.abs() < 1e-9);
+
+    let mut pl_prob = PlasticProblem::new(
+        al.clone(),
+        PlasticConfig::from_tangent_ratio(al.youngs_modulus, et_ratio, 10),
+    );
+    for &n in &left {
+        pl_prob.constraints.push(NodeConstraint::roller_x(n));
+    }
+    for &n in &bottom {
+        pl_prob.constraints.push(NodeConstraint::roller_y(n));
+    }
+    for &n in &back {
+        pl_prob.constraints.push(NodeConstraint::roller_z(n));
+    }
+    for &n in &right {
+        pl_prob.constraints.push(NodeConstraint::prescribed(
+            n,
+            [true, false, false],
+            [u_bar_pl, 0.0, 0.0],
+        ));
+    }
+    pl_prob.reaction_groups.push(ReactionGroup {
+        name: "left".into(),
+        nodes: left.clone(),
+    });
+    pl_prob.reaction_groups.push(ReactionGroup {
+        name: "right".into(),
+        nodes: right.clone(),
+    });
+
+    let pl_res = solve_plastic(&hex_bar, &pl_prob).unwrap();
+    let pl_sxx = pl_res.static_result.element_stresses[0].voigt[0];
+    let pl_ep = pl_res.max_eq_plastic_strain;
+    let pl_r_right = pl_res
+        .static_result
+        .anchor_reactions
+        .iter()
+        .find(|a| a.anchor == "right")
+        .unwrap()
+        .force_n
+        .x;
+    let pl_r_left = pl_res
+        .static_result
+        .anchor_reactions
+        .iter()
+        .find(|a| a.anchor == "left")
+        .unwrap()
+        .force_n
+        .x;
+    let err_pl_s = (pl_sxx - sigma_pl_exact).abs() / sigma_pl_exact;
+    let err_pl_ep = (pl_ep - ep_exact).abs() / ep_exact;
+    let err_pl_r = (pl_r_right - rx_pl_exact).abs() / rx_pl_exact;
+    println!(
+        "[Prescribed Disp J2 Plastic] sxx={:.3} MPa (exact {:.3}, err={:.4}%) | ep={:.6} (exact {:.6}, err={:.4}%) | R_left={:.1} N R_right={:.1} N (exact +-{:.1} N, err={:.4}%)",
+        pl_sxx * 1e-6,
+        sigma_pl_exact * 1e-6,
+        err_pl_s * 100.0,
+        pl_ep,
+        ep_exact,
+        err_pl_ep * 100.0,
+        pl_r_left,
+        pl_r_right,
+        rx_pl_exact,
+        err_pl_r * 100.0
+    );
+    assert!(err_pl_s < 5e-4, "Plastic disp-control stress err {:.4}% >= 0.05%", err_pl_s * 100.0);
+    assert!(err_pl_ep < 5e-4, "Plastic disp-control ep err {:.4}% >= 0.05%", err_pl_ep * 100.0);
+    assert!(err_pl_r < 5e-4, "Plastic disp-control reaction err {:.4}% >= 0.05%", err_pl_r * 100.0);
+    assert!(
+        (pl_r_left + pl_r_right).abs() / rx_pl_exact < 1e-6,
+        "Plastic disp-control equilibrium broken"
+    );
+
+    // 3. Displacement-Controlled Total Lagrangian Large Compression (-10% finite strain!)
+    let mut nl_prob = NonlinearStaticProblem::new(
+        al.clone(),
+        NonlinearStaticConfig {
+            num_steps: 5,
+            ..Default::default()
+        },
+    );
+    for &n in &left {
+        nl_prob.constraints.push(NodeConstraint::roller_x(n));
+    }
+    for &n in &bottom {
+        nl_prob.constraints.push(NodeConstraint::roller_y(n));
+    }
+    for &n in &back {
+        nl_prob.constraints.push(NodeConstraint::roller_z(n));
+    }
+    for &n in &right {
+        nl_prob.constraints.push(NodeConstraint::prescribed(
+            n,
+            [true, false, false],
+            [-0.05, 0.0, 0.0], // -10% compression on 0.5m bar!
+        ));
+    }
+    let nl_res = solve_nonlinear_static(&hex_bar, &nl_prob).unwrap();
+    assert!(nl_res.min_det_f > 0.8 && nl_res.min_det_f < 1.0);
+    assert!(nl_res.static_result.element_stresses[0].voigt[0] < -5.0e9);
+
+    // 4. DSL disp() + Multi-Loadcase Shared-K Prescribed Displacement + `voigt inspect <file.vgt> --json`
+    let dsl_lc_disp = r#"model "actuator_stroke_envelope" {
+  geometry: box(500mm, 40mm, 40mm)
+  mesh: hex8(size=20mm)
+  material: Al6061_T6
+  fix(face="left", axes="x")
+  fix(face="bottom", axes="y")
+  fix(face="back", axes="z")
+  disp(face="right", value=[1.0mm, free, free])
+  loadcase "stroke_1mm" { disp(face="right", value=[1.0mm, free, free]) }
+  loadcase "stroke_2mm" { disp(face="right", value=[2.0mm, free, free]) }
+  scl(name="mid_section", p0=[250mm, 0mm, 20mm], p1=[250mm, 40mm, 20mm])
+  fatigue(cycles=1e6, R=-1)
+  solve: static(safety_factor=1.5)
+}"#;
+    let exec_env = execute_spec(parse_dsl(dsl_lc_disp).unwrap(), None).unwrap();
+    match &exec_env.outcome {
+        SimulationOutcome::LoadcaseEnvelope(env) => {
+            assert_eq!(env.cases.len(), 2);
+            assert_eq!(env.governing_loadcase, "stroke_2mm");
+            let vm1 = env.cases[0].result.max_von_mises;
+            let vm2 = env.cases[1].result.max_von_mises;
+            let err1 = (vm1 - sigma_exact).abs() / sigma_exact;
+            let err2 = (vm2 - 2.0 * sigma_exact).abs() / (2.0 * sigma_exact);
+            assert!(err1 < 1e-4, "Loadcase disp 1mm VM err {:.5}%", err1 * 100.0);
+            assert!(err2 < 1e-4, "Loadcase disp 2mm VM err {:.5}%", err2 * 100.0);
+        }
+        _ => panic!("Expected LoadcaseEnvelope outcome"),
+    }
+
+    // Verify in-memory WASM inspect API & CLI `voigt inspect <file.vgt> --json` subprocess!
+    let wasm_insp = inspect_dsl_json(dsl_lc_disp);
+    assert!(wasm_insp.contains("\"ok\":true"));
+    assert!(wasm_insp.contains("\"voigt.inspect.v1\""));
+    assert!(wasm_insp.contains("\"actuator_stroke_envelope\""));
+    assert!(wasm_insp.contains("disp(right:x)"));
+    assert!(wasm_insp.contains("\"estimated_dofs\""));
+
+    let tmp_vgt = std::env::temp_dir().join("voigt_v366_inspect_test.vgt");
+    std::fs::write(&tmp_vgt, dsl_lc_disp).unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_voigt"))
+        .args(["inspect", tmp_vgt.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_file(&tmp_vgt);
+    assert!(
+        out.status.success(),
+        "voigt inspect .vgt failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("\"schema\": \"voigt.inspect.v1\""));
+    assert!(stdout.contains("\"name\": \"actuator_stroke_envelope\""));
+    assert!(stdout.contains("\"solver\": \"static_loadcase_envelope\""));
+    assert!(stdout.contains("\"scl_count\": 1"));
+    assert!(stdout.contains("\"fatigue\": true"));
+    assert!(stdout.contains("\"tokens\""));
 }

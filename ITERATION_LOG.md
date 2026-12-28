@@ -331,3 +331,18 @@
     - 航天器纯真空辐射平板（零固定温度、零对流，HEX8 与 TET4 全覆盖）：顶面平衡温度 `304.887°C` vs 解析解 $(T_{\infty,K}^4+q_{\text{in}}/(\varepsilon\sigma))^{1/4} - 273.15 = 304.887^\circ\text{C}$（误差 **0.0000%**）、底面温度 `304.938°C`（误差 **0.0000%**）、总辐射散热量 `50.0000 W` vs 输入 `50.0000 W`（误差 **0.0000%**）；
     - 验证带 `radiation()` 的热力耦合 DSL 及全部 `wasm_api` 纯内存调用链路（提高发射率 `0.50 -> 0.90` 时 `diff_dsl_json` 精准输出 `IMPROVED` 并返回完整零 CDN HTML5 查看器源码）。
   - 全量验收：`#![forbid(unsafe_code)]`、`PRODUCTION_UNWRAP_EXPECT_COUNT=0`、唯一依赖 `flate2`、`cargo clippy --all-targets -- -D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings` 零警告、`wasm32-unknown-unknown` 零警告、`cargo test` **64/64 全绿**、`release-lite` **995 KB**（`1,018,528 bytes` / `0.97 MB`，严格 `<= 1.12 MB` 且仅增长 `+48 bytes`）、`release` **1.49 MB**（`1,560,384 bytes`）。
+
+
+## v3.6.6 — 非零强制位移边界条件（`disp()`）与毫秒级 `.vgt` 模型预检（`voigt inspect <file.vgt>`）
+- **非齐次 Dirichlet 强制位移边界条件（`src/structural.rs`, `src/plastic.rs`, `src/nonlinear.rs`, `src/dsl.rs`）**：
+  - 在 `src/structural.rs` 新增 `NodeConstraint::prescribed` / `prescribed_all`，并修复与增强共享 $\mathbf{K}$ 多工况求解器 `solve_static_loadcases`（精确使用 `k_bc.diagonal()` 对齐对称消元缩放，且支持在 `loadcase` 块中按工况覆写强制位移同时复用已预分解的 `PreparedLinearSolver`）。
+  - 在 `src/plastic.rs` 与 `src/nonlinear.rs` 升级增量 Newton-Raphson 求解环为标准非齐次 Dirichlet 预测-校正格式（每步通过 `kt.apply_dirichlet(&mut residual, &bc_delta_pairs)` 精确执行右端项提举 $\mathbf{K}_{FD}\Delta\bar{\mathbf{u}}$，并以总内力/反力范数 `norm2(&f_int)` 归一化无外载纯位移控制残差，消除大压缩首迭代边界单元畸变并实现屈服后位移控制二次收敛）。
+  - 在 `.vgt` DSL 新增 `disp(face="...", value=[dx, dy, dz])`（支持 `free`/`_`/`null` 单轴自由释放、独立 `dx=/dy=/dz=`、`axes="..."`、`um` 微米单位及 `loadcase` 内声明），同步接入命名 6 自由度支反力审计。
+- **毫秒级 `.vgt` 模型静态诊断预检（`voigt inspect <file.vgt> [--json]`, `src/dsl.rs`, `src/main.rs`, `src/wasm_api.rs`）**：
+  - 新增 `DslDiagnostics`、`inspect_dsl`、`format_dsl_diagnostics_json`（schema `voigt.inspect.v1`）与 `wasm_api::inspect_dsl_json`：无需运行网格划分与求解器即可在毫秒级输出模型名称、几何来源与包围盒、单元类型/步长与预估单元数/节点数/自由度/内存占用、材料与多材料区域、求解器类型、约束与载荷列表、SCL/疲劳/AMR 配置及源码行数/Token 数/字节数。
+- **黄金解析基准与全红线验收**：
+  - 新增 `golden_prescribed_displacement_and_vgt_inspect`：
+    - 轴向端面强制位移 $\bar{u}_x=1.0\,\text{mm}$（HEX8 与 TET10 全覆盖）：均布轴应力 `137.8000 MPa`（误差 **0.00000%**）、两端支反力 `R_left = -220480.00 N` / `R_right = +220480.00 N`（误差 **0.00000%**，全局静力平衡残差 `1.33e-14 ~ 2.13e-14`）；
+    - 纯位移控制 J2 弹塑性屈服后拉伸（$\bar{u}_x=5.0\,\text{mm}, \varepsilon=0.010 > \varepsilon_y$）：轴应力 `296.650 MPa`（误差 **0.0000%**）、等效塑性应变 `0.005694`（误差 **0.0000%**）、端面反力 `±474640.0 N`（误差 **0.0000%**）；
+    - 验证 -10% 大压缩 Total Lagrangian 位移控制、共享 $\mathbf{K}$ 多工况 `stroke_1mm`/`stroke_2mm` 强制位移包络、`wasm_api::inspect_dsl_json` 与 `voigt inspect <file.vgt> --json` CLI 子进程。
+  - 全量验收：`#![forbid(unsafe_code)]`、`PRODUCTION_UNWRAP_EXPECT_COUNT=0`、唯一依赖 `flate2`、`cargo clippy --all-targets -- -D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings` 零警告、`wasm32-unknown-unknown` 零警告、`cargo test` **65/65 全绿**、`release-lite` **1,011 KB**（`1,035,104 bytes` / `0.99 MiB`，严格 `<= 1.12 MB`）、`release` **1.52 MiB**（`1,593,424 bytes`）。

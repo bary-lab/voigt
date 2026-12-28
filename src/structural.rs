@@ -57,6 +57,18 @@ impl NodeConstraint {
             values: [0.0, 0.0, 0.0],
         }
     }
+
+    pub fn prescribed(node: usize, mask: [bool; 3], values: [f64; 3]) -> Self {
+        Self { node, mask, values }
+    }
+
+    pub fn prescribed_all(node: usize, disp: Vec3) -> Self {
+        Self {
+            node,
+            mask: [true, true, true],
+            values: disp.to_array(),
+        }
+    }
 }
 
 /// Structural load definitions.
@@ -1089,6 +1101,8 @@ impl PreparedLinearSolver {
 pub struct LoadcaseSpec {
     pub name: String,
     pub loads: Vec<StructuralLoad>,
+    /// Optional per-loadcase prescribed displacement overrides/additions.
+    pub prescribed_displacements: Vec<NodeConstraint>,
 }
 
 /// Individual solved loadcase entry inside a multi-loadcase envelope result.
@@ -1741,6 +1755,8 @@ pub fn solve_static_loadcases(
         for lc in loadcases {
             let mut prob = base_problem.clone();
             prob.loads.extend(lc.loads.iter().cloned());
+            prob.constraints
+                .extend(lc.prescribed_displacements.iter().copied());
             let res = solve_static(mesh, &prob)?;
             cases.push(LoadcaseEntry {
                 name: lc.name.clone(),
@@ -1794,12 +1810,13 @@ pub fn solve_static_loadcases(
         let mut k_bc = k_orig.clone();
         let mut dummy_rhs = vec![0.0; n_dof];
         k_bc.apply_dirichlet(&mut dummy_rhs, &fixed_pairs);
+        let k_bc_diag = k_bc.diagonal();
         let prepared = PreparedLinearSolver::build(&k_bc, base_problem.solver)?;
         solver_name = prepared.name();
         shared_setup_time_ms = t_setup.elapsed_ms();
 
-        let has_nonzero_bc = fixed_pairs.iter().any(|&(_, v)| v != 0.0);
-        let nonzero_bc_shift = if has_nonzero_bc {
+        let base_has_nonzero_bc = fixed_pairs.iter().any(|&(_, v)| v != 0.0);
+        let base_nonzero_bc_shift = if base_has_nonzero_bc {
             let mut u_bc = vec![0.0; n_dof];
             for &(dof, v) in &fixed_pairs {
                 u_bc[dof] = v;
@@ -1810,6 +1827,34 @@ pub fn solve_static_loadcases(
         };
 
         for lc in loadcases {
+            // Check whether this loadcase introduces constrained DOFs outside the shared Dirichlet mask
+            let mut introduces_new_dof = false;
+            for c in &lc.prescribed_displacements {
+                if c.node >= n_nodes {
+                    return Err(VoigtError::InvalidInput(format!(
+                        "Loadcase '{}' constraint node {} out of range (num_nodes={n_nodes})",
+                        lc.name, c.node
+                    )));
+                }
+                for axis in 0..3 {
+                    if c.mask[axis] && fixed_map[3 * c.node + axis].is_none() {
+                        introduces_new_dof = true;
+                    }
+                }
+            }
+            if introduces_new_dof {
+                let mut prob = base_problem.clone();
+                prob.loads.extend(lc.loads.iter().cloned());
+                prob.constraints
+                    .extend(lc.prescribed_displacements.iter().copied());
+                let res = solve_static(mesh, &prob)?;
+                cases.push(LoadcaseEntry {
+                    name: lc.name.clone(),
+                    result: res,
+                });
+                continue;
+            }
+
             let t_case = Timer::now();
             let mut combined_loads = base_problem.loads.clone();
             combined_loads.extend(lc.loads.iter().cloned());
@@ -1820,18 +1865,62 @@ pub fn solve_static_loadcases(
                 base_problem.element_stiffness_scale.as_deref(),
             )?;
 
+            let (lc_fixed_map, lc_fixed_pairs, lc_shift_owned) =
+                if lc.prescribed_displacements.is_empty() {
+                    (None, None, None)
+                } else {
+                    let mut map = fixed_map.clone();
+                    for c in &lc.prescribed_displacements {
+                        for axis in 0..3 {
+                            if c.mask[axis] {
+                                map[3 * c.node + axis] = Some(c.values[axis]);
+                            }
+                        }
+                    }
+                    let mut pairs = Vec::with_capacity(fixed_pairs.len());
+                    let mut u_bc = vec![0.0; n_dof];
+                    let mut any_nz = false;
+                    for (dof, val) in map.iter().enumerate() {
+                        if let Some(v) = *val {
+                            pairs.push((dof, v));
+                            if v != 0.0 {
+                                u_bc[dof] = v;
+                                any_nz = true;
+                            }
+                        }
+                    }
+                    let shift = if any_nz {
+                        Some(k_orig.mul_vec(&u_bc))
+                    } else {
+                        None
+                    };
+                    (Some(map), Some(pairs), shift)
+                };
+
+            let eff_fixed_map = lc_fixed_map.as_deref().unwrap_or(&fixed_map);
+            let eff_fixed_pairs = lc_fixed_pairs.as_deref().unwrap_or(&fixed_pairs);
+            let eff_shift = if lc.prescribed_displacements.is_empty() {
+                if base_has_nonzero_bc {
+                    Some(base_nonzero_bc_shift.as_slice())
+                } else {
+                    None
+                }
+            } else {
+                lc_shift_owned.as_deref()
+            };
+
             let mut rhs = f_orig.clone();
-            if has_nonzero_bc {
-                for (r, &s) in rhs.iter_mut().zip(nonzero_bc_shift.iter()) {
+            if let Some(shift) = eff_shift {
+                for (r, &s) in rhs.iter_mut().zip(shift.iter()) {
                     *r -= s;
                 }
             }
-            for &(dof, v) in &fixed_pairs {
-                rhs[dof] = v;
+            for &(dof, v) in eff_fixed_pairs {
+                rhs[dof] = k_bc_diag[dof] * v;
             }
 
             let mut u = vec![0.0; n_dof];
-            for &(dof, v) in &fixed_pairs {
+            for &(dof, v) in eff_fixed_pairs {
                 u[dof] = v;
             }
             let (iters, rel, s_name) = prepared.solve(
@@ -1849,7 +1938,7 @@ pub fn solve_static_loadcases(
                 &k_struct,
                 &f_orig,
                 nodal_dt.as_deref(),
-                &fixed_map,
+                eff_fixed_map,
                 &is_found_node,
                 0,
                 0,

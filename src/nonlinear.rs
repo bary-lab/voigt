@@ -581,11 +581,9 @@ pub fn solve_nonlinear_static(
             }
         }
     }
-    let mut zero_fixed_pairs = Vec::new();
     let mut fixed_dofs = Vec::new();
     for (dof, val) in fixed_map.iter().enumerate() {
         if val.is_some() {
-            zero_fixed_pairs.push((dof, 0.0));
             fixed_dofs.push(dof);
         }
     }
@@ -620,14 +618,10 @@ pub fn solve_nonlinear_static(
     let mut final_min_j = 1.0_f64;
 
     let mut target_idx = 0usize;
+    let mut bc_delta_pairs: Vec<(usize, f64)> = Vec::with_capacity(fixed_dofs.len());
     while target_idx < targets.len() {
         let lam = targets[target_idx];
         let mut u_trial = u.clone();
-        for (dof, val) in fixed_map.iter().enumerate() {
-            if let Some(v) = *val {
-                u_trial[dof] = lam * v;
-            }
-        }
         let f_target: Vec<f64> = f_ext.iter().map(|&f| lam * f).collect();
         let f_norm_ref = {
             let mut sq = 0.0;
@@ -646,6 +640,15 @@ pub fn solve_nonlinear_static(
 
         for iter in 0..problem.config.max_nr_iters {
             step_iters = iter + 1;
+            bc_delta_pairs.clear();
+            let mut max_bc_gap = 0.0_f64;
+            for &dof in &fixed_dofs {
+                let target_u = lam * fixed_map[dof].unwrap_or(0.0);
+                let gap = target_u - u_trial[dof];
+                max_bc_gap = max_bc_gap.max(gap.abs());
+                bc_delta_pairs.push((dof, gap));
+            }
+
             let mut asm = assemble_tl_system(
                 mesh, &kin, &node_nbrs, &row_ptr, &col_idx, &u_trial, &d_table, total_gp,
             );
@@ -662,24 +665,23 @@ pub fn solve_nonlinear_static(
             }
 
             let mut residual = vec![0.0; n_dof];
-            let mut fint_free_sq = 0.0;
             for dof in 0..n_dof {
                 if fixed_map[dof].is_none() {
                     residual[dof] = f_target[dof] - asm.f_int[dof];
-                    fint_free_sq += asm.f_int[dof] * asm.f_int[dof];
                 }
             }
             let r_norm = norm2(&residual);
-            let denom = f_norm_ref.max(fint_free_sq.sqrt()).max(1.0);
+            let fint_norm = norm2(&asm.f_int);
+            let denom = f_norm_ref.max(fint_norm).max(1.0);
             step_rel = r_norm / denom;
 
-            if step_rel <= problem.config.nr_tol {
+            if max_bc_gap <= 1e-15 && step_rel <= problem.config.nr_tol {
                 converged = true;
                 step_asm_out = Some(asm);
                 break;
             }
 
-            asm.kt.apply_dirichlet(&mut residual, &zero_fixed_pairs);
+            asm.kt.apply_dirichlet(&mut residual, &bc_delta_pairs);
             let mut du = vec![0.0; n_dof];
             match solve_linear_system(
                 &asm.kt,
@@ -692,7 +694,9 @@ pub fn solve_nonlinear_static(
                 Ok((_, _, name)) => {
                     last_solver_name = format!("Total-Lagrangian NR ({name})");
                     for dof in 0..n_dof {
-                        if fixed_map[dof].is_none() {
+                        if let Some(v) = fixed_map[dof] {
+                            u_trial[dof] = lam * v;
+                        } else {
                             u_trial[dof] += du[dof];
                         }
                     }
@@ -704,9 +708,15 @@ pub fn solve_nonlinear_static(
             }
 
             if iter + 1 == problem.config.max_nr_iters {
-                let asm_end = assemble_tl_system(
+                let mut asm_end = assemble_tl_system(
                     mesh, &kin, &node_nbrs, &row_ptr, &col_idx, &u_trial, &d_table, total_gp,
                 );
+                if has_found {
+                    let f_sp = k_found.mul_vec(&u_trial);
+                    for (fi, &fs) in asm_end.f_int.iter_mut().zip(f_sp.iter()) {
+                        *fi += fs;
+                    }
+                }
                 let mut r_sq = 0.0;
                 for dof in 0..n_dof {
                     if fixed_map[dof].is_none() {
@@ -714,7 +724,8 @@ pub fn solve_nonlinear_static(
                         r_sq += diff * diff;
                     }
                 }
-                step_rel = r_sq.sqrt() / denom;
+                let end_denom = f_norm_ref.max(norm2(&asm_end.f_int)).max(1.0);
+                step_rel = r_sq.sqrt() / end_denom;
                 if step_rel <= problem.config.nr_tol * 10.0 && asm_end.min_det_f > 1e-6 {
                     converged = true;
                     step_asm_out = Some(asm_end);

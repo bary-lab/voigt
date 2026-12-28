@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 use std::process;
 
 use voigt::audit::{audit_executed_simulation, diff_simulations};
-use voigt::dsl::{SimulationOutcome, SolveSpec, execute_spec, parse_dsl};
+use voigt::dsl::{
+    SimulationOutcome, SolveSpec, execute_spec, format_dsl_diagnostics_json, inspect_dsl, parse_dsl,
+};
 use voigt::element::audit_mesh_quality;
 use voigt::error::Result;
 use voigt::export::{
@@ -71,7 +73,13 @@ fn run_cli() -> Result<()> {
             run_mcp_stdio()?;
         }
         "inspect" => {
-            let target = args.get(2).map(String::as_str).unwrap_or("cnc_servo_bracket");
+            let want_json = args.iter().any(|a| a == "--json");
+            let target = args
+                .iter()
+                .skip(2)
+                .find(|a| !a.starts_with('-'))
+                .map(String::as_str)
+                .unwrap_or("cnc_servo_bracket");
             let p = Path::new(target);
             if p.exists() {
                 let ext = p
@@ -79,6 +87,61 @@ fn run_cli() -> Result<()> {
                     .and_then(|s| s.to_str())
                     .unwrap_or("")
                     .to_ascii_lowercase();
+                if ext == "vgt" {
+                    let dsl_text = fs::read_to_string(p)?;
+                    let diag = inspect_dsl(&dsl_text, p.parent())?;
+                    if want_json {
+                        println!("{}", format_dsl_diagnostics_json(&diag));
+                    } else {
+                        println!("Model: {} (DSL: {})", diag.name, target);
+                        if let Some(bb) = diag.bbox_mm {
+                            println!(
+                                "  Geometry: {} ({}) | bbox={:.2}x{:.2}x{:.2} mm",
+                                diag.geometry_kind, diag.geometry_source, bb[0], bb[1], bb[2]
+                            );
+                        } else {
+                            println!(
+                                "  Geometry: {} ({})",
+                                diag.geometry_kind, diag.geometry_source
+                            );
+                        }
+                        println!(
+                            "  Mesh: {} (h={:.2} mm, snap={}) | est_elems={} est_nodes={} est_dofs={} est_ram={:.0} MB",
+                            diag.element_kind,
+                            diag.cell_size_mm,
+                            diag.surface_snap,
+                            diag.estimated_elements,
+                            diag.estimated_nodes,
+                            diag.estimated_dofs,
+                            diag.estimated_ram_mb
+                        );
+                        println!(
+                            "  Material: {} (ortho={}, regions={:?}) | Solver: {}",
+                            diag.material_id,
+                            diag.is_orthotropic,
+                            diag.region_materials,
+                            diag.solver_kind
+                        );
+                        println!(
+                            "  BCs ({}): {:?} | Loads ({}): {:?} | Loadcases: {:?}",
+                            diag.boundary_conditions.len(),
+                            diag.boundary_conditions,
+                            diag.loads.len(),
+                            diag.loads,
+                            diag.loadcases
+                        );
+                        println!(
+                            "  Options: scl={} fatigue={} adaptive={} | Source: {} lines, {} tokens, {} bytes",
+                            diag.scl_count,
+                            diag.has_fatigue,
+                            diag.has_adaptive,
+                            diag.line_count,
+                            diag.token_count,
+                            diag.byte_count
+                        );
+                    }
+                    return Ok(());
+                }
                 let (tri, step_holes) = match ext.as_str() {
                     "obj" => (TriMesh::from_obj_file(p)?, Vec::new()),
                     "json" => (TriMesh::from_bary_scene_json(&fs::read_to_string(p)?)?, Vec::new()),

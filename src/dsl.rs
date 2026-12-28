@@ -6,6 +6,7 @@ use crate::dynamics::{
 use crate::error::{Result, VoigtError};
 use crate::geometry::{NamedHole, ParametricPart, SdfNode, TriMesh, builtin_part};
 use crate::harmonic::{FatigueSpec, HarmonicProblem, HarmonicResult, solve_harmonic};
+use crate::json::JsonValue;
 use crate::material::{Material, lookup_material};
 use crate::math::Vec3;
 use crate::mesh::{BBox, ElementKind, VolumeMesh};
@@ -122,6 +123,11 @@ pub enum DslStatement {
     Fix {
         anchor: String,
         axes: [bool; 3],
+    },
+    PrescribedDisp {
+        anchor: String,
+        axes: [bool; 3],
+        values: [f64; 3],
     },
     CompressionSupport {
         anchor: String,
@@ -431,6 +437,54 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
                         [true, true, true]
                     };
                     statements.push(DslStatement::Fix { anchor, axes });
+                }
+                "disp" | "prescribed_disp" | "displacement" => {
+                    let anchor = get_anchor(&args, line_no + 1)?;
+                    let (mut axes, values) = if let Some(v_expr) = args
+                        .get("value")
+                        .or_else(|| args.get("disp"))
+                        .or_else(|| args.get("u"))
+                    {
+                        parse_optional_vec3_expr(v_expr, line_no + 1)?
+                    } else {
+                        let mut m = [false; 3];
+                        let mut v = [0.0; 3];
+                        for (ax_idx, keys) in [
+                            (0usize, ["dx", "x"]),
+                            (1usize, ["dy", "y"]),
+                            (2usize, ["dz", "z"]),
+                        ] {
+                            if let Some(raw) = args.get(keys[0]).or_else(|| args.get(keys[1])) {
+                                m[ax_idx] = true;
+                                v[ax_idx] = parse_value_with_unit(raw, line_no + 1)?;
+                            }
+                        }
+                        if !m.iter().any(|&b| b) {
+                            return Err(VoigtError::Parse(format!(
+                                "Line {}: disp() requires value=[dx, dy, dz] or dx=/dy=/dz=",
+                                line_no + 1
+                            )));
+                        }
+                        (m, v)
+                    };
+                    if let Some(ax) = args.get("axes") {
+                        let s = unquote(ax).unwrap_or_else(|| ax.clone()).to_ascii_lowercase();
+                        axes = [
+                            axes[0] && s.contains('x'),
+                            axes[1] && s.contains('y'),
+                            axes[2] && s.contains('z'),
+                        ];
+                    }
+                    let target = if let Some((_, ref mut lc_stmts)) = active_loadcase {
+                        lc_stmts
+                    } else {
+                        &mut statements
+                    };
+                    target.push(DslStatement::PrescribedDisp {
+                        anchor,
+                        axes,
+                        values,
+                    });
                 }
                 "support" => {
                     let anchor = get_anchor(&args, line_no + 1)?;
@@ -1113,6 +1167,24 @@ fn run_solve_on_mesh(
                     });
                 }
             }
+            DslStatement::PrescribedDisp {
+                anchor,
+                axes,
+                values,
+            } => {
+                let nodes = resolve_anchor_nodes(mesh, holes, anchor)?;
+                reaction_groups.push(ReactionGroup {
+                    name: anchor.clone(),
+                    nodes: nodes.clone(),
+                });
+                for n in nodes {
+                    constraints.push(NodeConstraint {
+                        node: n,
+                        mask: *axes,
+                        values: *values,
+                    });
+                }
+            }
             DslStatement::CompressionSupport {
                 anchor,
                 penalty_factor,
@@ -1274,8 +1346,23 @@ fn run_solve_on_mesh(
                 let mut lc_specs = Vec::with_capacity(spec.loadcases.len());
                 for lc in &spec.loadcases {
                     let mut lc_loads = Vec::new();
+                    let mut lc_disps = Vec::new();
                     for stmt in &lc.statements {
                         match stmt {
+                            DslStatement::PrescribedDisp {
+                                anchor,
+                                axes,
+                                values,
+                            } => {
+                                let nodes = resolve_anchor_nodes(mesh, holes, anchor)?;
+                                for n in nodes {
+                                    lc_disps.push(NodeConstraint {
+                                        node: n,
+                                        mask: *axes,
+                                        values: *values,
+                                    });
+                                }
+                            }
                             DslStatement::ForceLoad { anchor, force } => {
                                 let faces = resolve_anchor_faces(mesh, holes, anchor)?;
                                 if !faces.is_empty() {
@@ -1354,6 +1441,7 @@ fn run_solve_on_mesh(
                     lc_specs.push(LoadcaseSpec {
                         name: lc.name.clone(),
                         loads: lc_loads,
+                        prescribed_displacements: lc_disps,
                     });
                 }
                 SimulationOutcome::LoadcaseEnvelope(Box::new(solve_static_loadcases(
@@ -2301,6 +2389,387 @@ fn parse_vec3_expr(s: &str, line_no: usize) -> Result<Vec3> {
     ))
 }
 
+/// Parse a 3-component vector where any axis may be `_`, `free`, `null`, or `none` (unconstrained).
+fn parse_optional_vec3_expr(s: &str, line_no: usize) -> Result<([bool; 3], [f64; 3])> {
+    let t = s.trim();
+    let inner = t
+        .strip_prefix('[')
+        .and_then(|r| r.strip_suffix(']'))
+        .ok_or_else(|| {
+            VoigtError::Parse(format!(
+                "Line {line_no}: expected [dx, dy, dz] displacement vector, got '{s}'"
+            ))
+        })?;
+    let parts = split_top_level_commas(inner);
+    if parts.len() != 3 {
+        return Err(VoigtError::Parse(format!(
+            "Line {line_no}: displacement vector must have 3 components, got {}",
+            parts.len()
+        )));
+    }
+    let mut mask = [false; 3];
+    let mut vals = [0.0; 3];
+    for (ax, part) in parts.iter().enumerate() {
+        let p = part.trim();
+        let lower = p.to_ascii_lowercase();
+        if matches!(lower.as_str(), "_" | "free" | "null" | "none") {
+            mask[ax] = false;
+            vals[ax] = 0.0;
+        } else {
+            mask[ax] = true;
+            vals[ax] = parse_value_with_unit(p, line_no)?;
+        }
+    }
+    if !mask.iter().any(|&b| b) {
+        return Err(VoigtError::Parse(format!(
+            "Line {line_no}: disp() must constrain at least one axis"
+        )));
+    }
+    Ok((mask, vals))
+}
+
+/// Instant pre-solve diagnostics for a `.vgt` DSL model (no meshing or FEA solve executed).
+#[derive(Debug, Clone)]
+pub struct DslDiagnostics {
+    pub name: String,
+    pub geometry_kind: String,
+    pub geometry_source: String,
+    pub bbox_mm: Option<[f64; 3]>,
+    pub element_kind: String,
+    pub cell_size_mm: f64,
+    pub surface_snap: bool,
+    pub estimated_elements: usize,
+    pub estimated_nodes: usize,
+    pub estimated_dofs: usize,
+    pub estimated_ram_mb: f64,
+    pub material_id: String,
+    pub is_orthotropic: bool,
+    pub orientation_deg: [f64; 3],
+    pub region_materials: Vec<String>,
+    pub solver_kind: String,
+    pub boundary_conditions: Vec<String>,
+    pub loads: Vec<String>,
+    pub loadcases: Vec<String>,
+    pub scl_count: usize,
+    pub has_fatigue: bool,
+    pub has_adaptive: bool,
+    pub line_count: usize,
+    pub token_count: usize,
+    pub byte_count: usize,
+}
+
+impl DslDiagnostics {
+    pub fn to_json(&self) -> JsonValue {
+        use std::collections::BTreeMap;
+        let mut root = BTreeMap::new();
+        root.insert(
+            "schema".into(),
+            JsonValue::String("voigt.inspect.v1".into()),
+        );
+        root.insert("name".into(), JsonValue::String(self.name.clone()));
+
+        let mut geom = BTreeMap::new();
+        geom.insert("kind".into(), JsonValue::String(self.geometry_kind.clone()));
+        geom.insert(
+            "source".into(),
+            JsonValue::String(self.geometry_source.clone()),
+        );
+        if let Some(bb) = self.bbox_mm {
+            geom.insert(
+                "bbox_mm".into(),
+                JsonValue::Array(bb.iter().map(|&v| JsonValue::Number(v)).collect()),
+            );
+        }
+        root.insert("geometry".into(), JsonValue::Object(geom));
+
+        let mut mesh = BTreeMap::new();
+        mesh.insert(
+            "element_kind".into(),
+            JsonValue::String(self.element_kind.clone()),
+        );
+        mesh.insert("cell_size_mm".into(), JsonValue::Number(self.cell_size_mm));
+        mesh.insert("surface_snap".into(), JsonValue::Bool(self.surface_snap));
+        mesh.insert(
+            "estimated_elements".into(),
+            JsonValue::Number(self.estimated_elements as f64),
+        );
+        mesh.insert(
+            "estimated_nodes".into(),
+            JsonValue::Number(self.estimated_nodes as f64),
+        );
+        mesh.insert(
+            "estimated_dofs".into(),
+            JsonValue::Number(self.estimated_dofs as f64),
+        );
+        mesh.insert(
+            "estimated_ram_mb".into(),
+            JsonValue::Number(self.estimated_ram_mb),
+        );
+        root.insert("mesh".into(), JsonValue::Object(mesh));
+
+        let mut mat = BTreeMap::new();
+        mat.insert("id".into(), JsonValue::String(self.material_id.clone()));
+        mat.insert("orthotropic".into(), JsonValue::Bool(self.is_orthotropic));
+        mat.insert(
+            "orientation_deg".into(),
+            JsonValue::Array(
+                self.orientation_deg
+                    .iter()
+                    .map(|&v| JsonValue::Number(v))
+                    .collect(),
+            ),
+        );
+        mat.insert(
+            "region_materials".into(),
+            JsonValue::Array(
+                self.region_materials
+                    .iter()
+                    .map(|s| JsonValue::String(s.clone()))
+                    .collect(),
+            ),
+        );
+        root.insert("material".into(), JsonValue::Object(mat));
+
+        root.insert(
+            "solver".into(),
+            JsonValue::String(self.solver_kind.clone()),
+        );
+        root.insert(
+            "boundary_conditions".into(),
+            JsonValue::Array(
+                self.boundary_conditions
+                    .iter()
+                    .map(|s| JsonValue::String(s.clone()))
+                    .collect(),
+            ),
+        );
+        root.insert(
+            "loads".into(),
+            JsonValue::Array(
+                self.loads
+                    .iter()
+                    .map(|s| JsonValue::String(s.clone()))
+                    .collect(),
+            ),
+        );
+        root.insert(
+            "loadcases".into(),
+            JsonValue::Array(
+                self.loadcases
+                    .iter()
+                    .map(|s| JsonValue::String(s.clone()))
+                    .collect(),
+            ),
+        );
+
+        let mut cfg = BTreeMap::new();
+        cfg.insert("scl_count".into(), JsonValue::Number(self.scl_count as f64));
+        cfg.insert("fatigue".into(), JsonValue::Bool(self.has_fatigue));
+        cfg.insert("adaptive".into(), JsonValue::Bool(self.has_adaptive));
+        root.insert("analysis_options".into(), JsonValue::Object(cfg));
+
+        let mut src = BTreeMap::new();
+        src.insert("lines".into(), JsonValue::Number(self.line_count as f64));
+        src.insert("tokens".into(), JsonValue::Number(self.token_count as f64));
+        src.insert("bytes".into(), JsonValue::Number(self.byte_count as f64));
+        root.insert("source".into(), JsonValue::Object(src));
+
+        JsonValue::Object(root)
+    }
+}
+
+/// Inspect a `.vgt` DSL script in milliseconds without meshing or solving.
+pub fn inspect_dsl(dsl_text: &str, _base_dir: Option<&Path>) -> Result<DslDiagnostics> {
+    let spec = parse_dsl(dsl_text)?;
+    let mat = lookup_material(&spec.material_id)?;
+    let (geometry_kind, geometry_source, bbox_m) = match &spec.geometry {
+        GeometrySpec::BuiltinPart(p) => {
+            let sz = builtin_part(p).ok().map(|bp| bp.bbox.size());
+            ("builtin_part".to_string(), p.clone(), sz)
+        }
+        GeometrySpec::Box { size } => (
+            "box".to_string(),
+            format!(
+                "{:.2}x{:.2}x{:.2}mm",
+                size.x * 1e3,
+                size.y * 1e3,
+                size.z * 1e3
+            ),
+            Some(*size),
+        ),
+        GeometrySpec::StlFile(f) => ("stl".to_string(), f.clone(), None),
+        GeometrySpec::ObjFile(f) => ("obj".to_string(), f.clone(), None),
+        GeometrySpec::StepFile(f) => ("step".to_string(), f.clone(), None),
+        GeometrySpec::BaryScene(f) => ("bary".to_string(), f.clone(), None),
+    };
+
+    let cell_m = if spec.cell_size_m > 0.0 {
+        spec.cell_size_m
+    } else if let Some(sz) = bbox_m {
+        (sz.x.max(sz.y).max(sz.z) / 14.0).max(1e-4)
+    } else {
+        0.005
+    };
+    let (est_elems, est_nodes) = if let Some(sz) = bbox_m {
+        let nx = ((sz.x / cell_m).round() as usize).max(1);
+        let ny = ((sz.y / cell_m).round() as usize).max(1);
+        let nz = ((sz.z / cell_m).round() as usize).max(1);
+        let cells = nx.saturating_mul(ny).saturating_mul(nz);
+        let grid_nodes = (nx + 1).saturating_mul(ny + 1).saturating_mul(nz + 1);
+        match spec.element_kind {
+            ElementKind::Hex8 => (cells, grid_nodes),
+            ElementKind::Tet4 => (cells.saturating_mul(5), grid_nodes),
+            ElementKind::Tet10 => (cells.saturating_mul(5), grid_nodes.saturating_mul(4)),
+        }
+    } else {
+        (0, 0)
+    };
+    let dofs_per_node = match spec.solve {
+        SolveSpec::Thermal => 1usize,
+        _ => 3usize,
+    };
+    let est_dofs = est_nodes.saturating_mul(dofs_per_node);
+    // Empirical AMG-PCG / Skyline working set footprint (~4.5 KB/DOF + 8 MB base overhead)
+    let est_ram_mb = if est_dofs > 0 {
+        ((est_dofs as f64 * 4.5e-3) + 8.0).round()
+    } else {
+        0.0
+    };
+
+    let element_kind = match spec.element_kind {
+        ElementKind::Hex8 => "hex8",
+        ElementKind::Tet4 => "tet4",
+        ElementKind::Tet10 => "tet10",
+    }
+    .to_string();
+
+    let solver_kind = match &spec.solve {
+        SolveSpec::Static { .. } if !spec.loadcases.is_empty() => "static_loadcase_envelope",
+        SolveSpec::Static { .. } => "static",
+        SolveSpec::NonlinearStatic { .. } => "nonlinear_static",
+        SolveSpec::Plastic { .. } => "plastic",
+        SolveSpec::Thermal => "thermal",
+        SolveSpec::ThermoElastic { .. } => "thermo_elastic",
+        SolveSpec::Modal { .. } => "modal",
+        SolveSpec::PrestressedModal { .. } => "prestressed_modal",
+        SolveSpec::Harmonic { .. } => "harmonic",
+        SolveSpec::TransientDynamic { .. } => "transient_dynamic",
+        SolveSpec::RandomVibration { .. } => "random_vibration",
+        SolveSpec::TopOpt { .. } => "topopt",
+    }
+    .to_string();
+
+    let mut bcs = Vec::new();
+    let mut loads = Vec::new();
+    let classify = |stmt: &DslStatement, bcs: &mut Vec<String>, loads: &mut Vec<String>| match stmt
+    {
+        DslStatement::Fix { anchor, axes } => {
+            let mut ax = String::new();
+            if axes[0] {
+                ax.push('x');
+            }
+            if axes[1] {
+                ax.push('y');
+            }
+            if axes[2] {
+                ax.push('z');
+            }
+            bcs.push(format!("fix({anchor}:{ax})"));
+        }
+        DslStatement::PrescribedDisp { anchor, axes, .. } => {
+            let mut ax = String::new();
+            if axes[0] {
+                ax.push('x');
+            }
+            if axes[1] {
+                ax.push('y');
+            }
+            if axes[2] {
+                ax.push('z');
+            }
+            bcs.push(format!("disp({anchor}:{ax})"));
+        }
+        DslStatement::CompressionSupport { anchor, .. } => {
+            bcs.push(format!("compression_only({anchor})"));
+        }
+        DslStatement::Foundation { anchor, .. } => {
+            bcs.push(format!("foundation({anchor})"));
+        }
+        DslStatement::FixedTemp { anchor, temp_c } => {
+            bcs.push(format!("temp({anchor}={temp_c:.1}C)"));
+        }
+        DslStatement::Convection { anchor, h_w_m2k, .. } => {
+            bcs.push(format!("convection({anchor},h={h_w_m2k:.1})"));
+        }
+        DslStatement::Radiation {
+            anchor, emissivity, ..
+        } => {
+            bcs.push(format!("radiation({anchor},eps={emissivity:.2})"));
+        }
+        DslStatement::ForceLoad { anchor, .. } => loads.push(format!("force({anchor})")),
+        DslStatement::BearingLoad { anchor, .. } => loads.push(format!("bearing({anchor})")),
+        DslStatement::BoltPreload { anchor, .. } => loads.push(format!("bolt_preload({anchor})")),
+        DslStatement::PressureLoad { anchor, .. } => loads.push(format!("pressure({anchor})")),
+        DslStatement::HydrostaticLoad { anchor, .. } => {
+            loads.push(format!("hydrostatic({anchor})"))
+        }
+        DslStatement::Gravity(_) => loads.push("gravity".into()),
+        DslStatement::Centrifugal { .. } => loads.push("centrifugal_spin".into()),
+        DslStatement::HeatPower { anchor, power_w } => {
+            loads.push(format!("heat_power({anchor}={power_w:.1}W)"))
+        }
+        DslStatement::HeatFlux { anchor, .. } => loads.push(format!("heat_flux({anchor})")),
+        DslStatement::PointMass { anchor, mass_kg } => {
+            loads.push(format!("point_mass({anchor}={mass_kg:.3}kg)"))
+        }
+    };
+    for stmt in &spec.statements {
+        classify(stmt, &mut bcs, &mut loads);
+    }
+
+    let token_count = dsl_text
+        .split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | ':'))
+        .filter(|t| !t.is_empty())
+        .count();
+
+    Ok(DslDiagnostics {
+        name: spec.name,
+        geometry_kind,
+        geometry_source,
+        bbox_mm: bbox_m.map(|s| [s.x * 1e3, s.y * 1e3, s.z * 1e3]),
+        element_kind,
+        cell_size_mm: cell_m * 1e3,
+        surface_snap: spec.surface_snap,
+        estimated_elements: est_elems,
+        estimated_nodes: est_nodes,
+        estimated_dofs: est_dofs,
+        estimated_ram_mb: est_ram_mb,
+        material_id: spec.material_id,
+        is_orthotropic: mat.orthotropic.is_some(),
+        orientation_deg: spec.orientation_deg,
+        region_materials: spec
+            .material_regions
+            .iter()
+            .map(|r| r.material_id.clone())
+            .collect(),
+        solver_kind,
+        boundary_conditions: bcs,
+        loads,
+        loadcases: spec.loadcases.iter().map(|lc| lc.name.clone()).collect(),
+        scl_count: spec.scl_lines.len(),
+        has_fatigue: spec.fatigue.is_some(),
+        has_adaptive: spec.adaptive.is_some(),
+        line_count: dsl_text.lines().count(),
+        token_count,
+        byte_count: dsl_text.len(),
+    })
+}
+
+/// Format `DslDiagnostics` as pretty JSON string (`voigt.inspect.v1`).
+pub fn format_dsl_diagnostics_json(diag: &DslDiagnostics) -> String {
+    diag.to_json().to_json_pretty()
+}
+
 /// Parse a numeric literal with optional SI engineering unit suffix (mm, cm, m, N, kN, Pa, MPa, GPa, W, C, K, kg, g, Hz, W/m2, W/m2K).
 pub fn parse_value_with_unit(raw: &str, line_no: usize) -> Result<f64> {
     let s = raw.trim();
@@ -2331,6 +2800,7 @@ pub fn parse_value_with_unit(raw: &str, line_no: usize) -> Result<f64> {
     let mult = match unit {
         "" | "m" | "s" | "N" | "Pa" | "W" | "C" | "degC" | "K" | "kg" | "Hz" | "W/m2" | "W/m2K"
         | "deg" | "%" | "kg/m3" | "m/s2" | "rpm" | "rad/s" | "N/m3" | "Pa/m" => 1.0,
+        "um" => 1e-6,
         "mm" | "ms" | "mN" | "g" => 1e-3,
         "cm" => 1e-2,
         "kN" | "kPa" | "kW" | "kPa/m" => 1e3,

@@ -690,11 +690,9 @@ pub fn solve_plastic(mesh: &VolumeMesh, problem: &PlasticProblem) -> Result<Plas
             }
         }
     }
-    let mut zero_fixed_pairs = Vec::new();
     let mut fixed_dofs = Vec::new();
     for (dof, val) in fixed_map.iter().enumerate() {
         if val.is_some() {
-            zero_fixed_pairs.push((dof, 0.0));
             fixed_dofs.push(dof);
         }
     }
@@ -742,15 +740,10 @@ pub fn solve_plastic(mesh: &VolumeMesh, problem: &PlasticProblem) -> Result<Plas
     let mut step_counter = 0usize;
 
     let mut target_idx = 0usize;
+    let mut bc_delta_pairs: Vec<(usize, f64)> = Vec::with_capacity(fixed_dofs.len());
     while target_idx < targets.len() {
         let lam = targets[target_idx];
         let mut u_trial = u.clone();
-        // Enforce prescribed non-zero Dirichlet displacements scaled by current load factor
-        for (dof, val) in fixed_map.iter().enumerate() {
-            if let Some(v) = *val {
-                u_trial[dof] = lam * v;
-            }
-        }
 
         let f_target: Vec<f64> = f_ext.iter().map(|&f| lam * f).collect();
         let f_norm_ref = {
@@ -772,6 +765,15 @@ pub fn solve_plastic(mesh: &VolumeMesh, problem: &PlasticProblem) -> Result<Plas
 
         for iter in 0..problem.config.max_nr_iters {
             step_iters = iter + 1;
+            bc_delta_pairs.clear();
+            let mut max_bc_gap = 0.0_f64;
+            for &dof in &fixed_dofs {
+                let target_u = lam * fixed_map[dof].unwrap_or(0.0);
+                let gap = target_u - u_trial[dof];
+                max_bc_gap = max_bc_gap.max(gap.abs());
+                bc_delta_pairs.push((dof, gap));
+            }
+
             let (mut kt, mut f_int, trial_st, gp_sig) = assemble_tangent_and_fint(
                 mesh,
                 &kin,
@@ -798,20 +800,12 @@ pub fn solve_plastic(mesh: &VolumeMesh, problem: &PlasticProblem) -> Result<Plas
                 }
             }
             let r_norm = norm2(&residual);
-            // Reference norm also considers internal force for displacement-controlled loading
-            let fint_free_norm = {
-                let mut sq = 0.0;
-                for (dof, &fi) in f_int.iter().enumerate() {
-                    if fixed_map[dof].is_none() {
-                        sq += fi * fi;
-                    }
-                }
-                sq.sqrt()
-            };
-            let denom = f_norm_ref.max(fint_free_norm).max(1.0);
+            // Reference norm includes total internal/reaction force for displacement-controlled loading
+            let fint_norm = norm2(&f_int);
+            let denom = f_norm_ref.max(fint_norm).max(1.0);
             step_rel = r_norm / denom;
 
-            if step_rel <= problem.config.nr_tol {
+            if max_bc_gap <= 1e-15 && step_rel <= problem.config.nr_tol {
                 converged = true;
                 step_states = trial_st;
                 step_sigmas = gp_sig;
@@ -819,8 +813,8 @@ pub fn solve_plastic(mesh: &VolumeMesh, problem: &PlasticProblem) -> Result<Plas
                 break;
             }
 
-            // Apply homogeneous Dirichlet BCs on incremental correction du
-            kt.apply_dirichlet(&mut residual, &zero_fixed_pairs);
+            // Apply exact inhomogeneous Dirichlet BCs on incremental correction du (exact RHS lift K_FD * du_bc)
+            kt.apply_dirichlet(&mut residual, &bc_delta_pairs);
             let mut du = vec![0.0; n_dof];
             let solve_res = solve_linear_system(
                 &kt,
@@ -834,7 +828,9 @@ pub fn solve_plastic(mesh: &VolumeMesh, problem: &PlasticProblem) -> Result<Plas
                 Ok((_, _, name)) => {
                     last_solver_name = format!("Newton-Raphson J2 ({name})");
                     for dof in 0..n_dof {
-                        if fixed_map[dof].is_none() {
+                        if let Some(v) = fixed_map[dof] {
+                            u_trial[dof] = lam * v;
+                        } else {
                             u_trial[dof] += du[dof];
                         }
                     }
@@ -847,7 +843,7 @@ pub fn solve_plastic(mesh: &VolumeMesh, problem: &PlasticProblem) -> Result<Plas
 
             // Check convergence after final iteration update
             if iter + 1 == problem.config.max_nr_iters {
-                let (_, f_int_end, trial_end, gp_end) = assemble_tangent_and_fint(
+                let (_, mut f_int_end, trial_end, gp_end) = assemble_tangent_and_fint(
                     mesh,
                     &kin,
                     &node_nbrs,
@@ -858,6 +854,12 @@ pub fn solve_plastic(mesh: &VolumeMesh, problem: &PlasticProblem) -> Result<Plas
                     &problem.material,
                     h_mod,
                 );
+                if has_found {
+                    let f_sp = k_found.mul_vec(&u_trial);
+                    for (fi, &fs) in f_int_end.iter_mut().zip(f_sp.iter()) {
+                        *fi += fs;
+                    }
+                }
                 let mut r_sq = 0.0;
                 for dof in 0..n_dof {
                     if fixed_map[dof].is_none() {
@@ -865,7 +867,8 @@ pub fn solve_plastic(mesh: &VolumeMesh, problem: &PlasticProblem) -> Result<Plas
                         r_sq += d * d;
                     }
                 }
-                step_rel = r_sq.sqrt() / denom;
+                let end_denom = f_norm_ref.max(norm2(&f_int_end)).max(1.0);
+                step_rel = r_sq.sqrt() / end_denom;
                 if step_rel <= problem.config.nr_tol * 10.0 {
                     converged = true;
                     step_states = trial_end;
