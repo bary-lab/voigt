@@ -70,6 +70,10 @@ pub struct ModeShape {
     pub m_norm_scale: f64,
     /// Dominant motion axis ("X", "Y", "Z", or "Torsion/Coupled").
     pub dominant_axis: String,
+    /// Exact 3-axis modal participation factors [Gamma_x, Gamma_y, Gamma_z] [sqrt(kg)].
+    pub participation_factors: [f64; 3],
+    /// Exact 3-axis effective modal mass [M_eff_x, M_eff_y, M_eff_z] [kg].
+    pub effective_mass_kg: [f64; 3],
     /// Modal effective mass participation ratios [rx, ry, rz] (fraction of total mass).
     pub participation_ratios: [f64; 3],
 }
@@ -78,6 +82,12 @@ pub struct ModeShape {
 pub struct ModalResult {
     pub modes: Vec<ModeShape>,
     pub total_mass_kg: f64,
+    /// Cumulative 3-axis effective modal mass summed across extracted modes [kg].
+    pub cumulative_effective_mass_kg: [f64; 3],
+    /// Cumulative 3-axis effective modal mass ratio (sum M_eff / M_total).
+    pub cumulative_mass_ratios: [f64; 3],
+    /// NASA-STD-7002 / ASCE 7 90% cumulative modal mass sufficiency check per axis.
+    pub modal_mass_90pct_pass: [bool; 3],
     pub assembly_time_ms: f64,
     pub solve_time_ms: f64,
     pub subspace_iters: usize,
@@ -661,33 +671,40 @@ fn solve_modal_with_matrices(
     }
     let solve_time_ms = t1.elapsed_ms();
 
-    // Build rigid-body unit translation vectors (r_x, r_y, r_z) in free DOF space for modal participation
-    let mut rigid_vecs = [vec![0.0; n_free], vec![0.0; n_free], vec![0.0; n_free]];
-    for (fi, &dof) in free_to_dof.iter().enumerate() {
-        rigid_vecs[dof % 3][fi] = 1.0;
+    // Build rigid-body unit translation vectors (r_x, r_y, r_z) in full DOF space so consistent
+    // mass M_fd boundary coupling is captured exactly: Gamma_{k,d} = phi_k^T M_full r_d.
+    let mut m_rigid_full = [vec![0.0; n_dof], vec![0.0; n_dof], vec![0.0; n_dof]];
+    for dir in 0..3 {
+        let mut r_full = vec![0.0; n_dof];
+        for i in 0..n_nodes {
+            r_full[3 * i + dir] = 1.0;
+        }
+        m_full.spmv(&r_full, &mut m_rigid_full[dir]);
     }
-    let m_rigid: [Vec<f64>; 3] = [
-        m_ff.mul_vec(&rigid_vecs[0]),
-        m_ff.mul_vec(&rigid_vecs[1]),
-        m_ff.mul_vec(&rigid_vecs[2]),
-    ];
 
     let mut modes = Vec::with_capacity(req_modes);
+    let mut cum_eff_mass = [0.0; 3];
     for m_idx in 0..req_modes {
         let lam = evals[m_idx].max(0.0);
         let omega = lam.sqrt();
         let freq = omega / (2.0 * std::f64::consts::PI);
 
-        // Modal effective mass participation: (phi^T M r_dir)^2 / total_mass (since phi^T M phi = 1)
+        // Exact modal participation factor Gamma_{k,d} and effective modal mass M_eff = Gamma^2
         let phi = &q[m_idx];
+        let mut gammas = [0.0; 3];
+        let mut eff_mass = [0.0; 3];
         let mut ratios = [0.0; 3];
         for dir in 0..3 {
             let gamma: f64 = phi
                 .iter()
-                .zip(m_rigid[dir].iter())
-                .map(|(&a, &b)| a * b)
+                .zip(free_to_dof.iter())
+                .map(|(&a, &dof)| a * m_rigid_full[dir][dof])
                 .sum();
-            ratios[dir] = (gamma * gamma) / total_mass.max(1e-30);
+            let me = gamma * gamma;
+            gammas[dir] = gamma;
+            eff_mass[dir] = me;
+            ratios[dir] = me / total_mass.max(1e-30);
+            cum_eff_mass[dir] += me;
         }
 
         // Expand to nodal Vec3 and normalize max displacement magnitude to 1.0
@@ -751,13 +768,30 @@ fn solve_modal_with_matrices(
             displacements: disp,
             m_norm_scale: max_mag,
             dominant_axis,
+            participation_factors: gammas,
+            effective_mass_kg: eff_mass,
             participation_ratios: ratios,
         });
     }
 
+    let inv_m = 1.0 / total_mass.max(1e-30);
+    let cumulative_mass_ratios = [
+        cum_eff_mass[0] * inv_m,
+        cum_eff_mass[1] * inv_m,
+        cum_eff_mass[2] * inv_m,
+    ];
+    let modal_mass_90pct_pass = [
+        cumulative_mass_ratios[0] >= 0.90,
+        cumulative_mass_ratios[1] >= 0.90,
+        cumulative_mass_ratios[2] >= 0.90,
+    ];
+
     Ok(ModalResult {
         modes,
         total_mass_kg: total_mass,
+        cumulative_effective_mass_kg: cum_eff_mass,
+        cumulative_mass_ratios,
+        modal_mass_90pct_pass,
         assembly_time_ms,
         solve_time_ms,
         subspace_iters: iters_done,

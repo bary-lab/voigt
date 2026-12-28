@@ -15,7 +15,7 @@ use crate::mesh::{Element, VolumeMesh};
 use crate::modal::{ModalResult, PrestressedModalResult};
 use crate::nonlinear::NonlinearStaticResult;
 use crate::plastic::PlasticResult;
-use crate::random_vib::RandomVibResult;
+use crate::random_vib::{RandomVibResult, ResponseSpectrumResult};
 use crate::report_gfx::auto_deform_scale;
 use crate::structural::{
     LoadcaseEnvelopeResult, StaticResult, StressLinearizationResult, SubmodelResult,
@@ -976,6 +976,143 @@ pub fn random_vib_result_to_json(
     JsonValue::Object(m)
 }
 
+/// Build VTU visualization fields from a 3D Response Spectrum Analysis result.
+pub fn vtu_fields_from_spectrum(rs: &ResponseSpectrumResult) -> VtuFields {
+    let mut fs = VtuFields::default();
+    fs.point_scalars.push((
+        format!("spectral_von_mises_{}_mpa", rs.method.as_str().to_ascii_lowercase()),
+        rs.nodal_von_mises_pa.iter().map(|&v| v * 1e-6).collect(),
+    ));
+    fs.point_scalars.push((
+        "spectral_displacement_mm".into(),
+        rs.nodal_disp_mag_m.iter().map(|&v| v * 1e3).collect(),
+    ));
+    fs.point_vectors
+        .push(("spectral_displacement_m".into(), rs.nodal_disp_vec.clone()));
+    fs.cell_scalars.push((
+        "element_spectral_von_mises_mpa".into(),
+        rs.element_von_mises_pa.iter().map(|&v| v * 1e-6).collect(),
+    ));
+    fs
+}
+
+/// Serialize a 3D Response Spectrum Analysis (`SRSS` / `CQC`) summary payload into JSON.
+pub fn response_spectrum_summary_json(rs: &ResponseSpectrumResult) -> JsonValue {
+    let mut m = BTreeMap::new();
+    m.insert("method".into(), JsonValue::String(rs.method.as_str().into()));
+    m.insert(
+        "damping_ratio".into(),
+        JsonValue::Number(round4(rs.damping_ratio)),
+    );
+    m.insert(
+        "excitation_dir".into(),
+        JsonValue::Array(vec![
+            JsonValue::Number(round4(rs.excitation_dir.x)),
+            JsonValue::Number(round4(rs.excitation_dir.y)),
+            JsonValue::Number(round4(rs.excitation_dir.z)),
+        ]),
+    );
+    m.insert("base_shear_n".into(), JsonValue::Number(round4(rs.base_shear_n)));
+    m.insert(
+        "max_displacement_mm".into(),
+        JsonValue::Number(round6(rs.max_disp_m * 1e3)),
+    );
+    m.insert(
+        "max_von_mises_mpa".into(),
+        JsonValue::Number(round4(rs.max_von_mises_pa * 1e-6)),
+    );
+    m.insert(
+        "min_safety_factor".into(),
+        JsonValue::Number(round4(rs.min_safety_factor)),
+    );
+    m.insert(
+        "cumulative_dir_mass_ratio".into(),
+        JsonValue::Number(round4(rs.cumulative_dir_mass_ratio)),
+    );
+    m.insert(
+        "modal_mass_90pct_pass".into(),
+        JsonValue::Bool(rs.modal_mass_90pct_pass),
+    );
+    m.insert(
+        "cumulative_mass_ratios_xyz".into(),
+        JsonValue::Array(
+            rs.modal_result
+                .cumulative_mass_ratios
+                .iter()
+                .map(|&v| JsonValue::Number(round4(v)))
+                .collect(),
+        ),
+    );
+    let modes_arr: Vec<JsonValue> = rs
+        .mode_responses
+        .iter()
+        .map(|mr| {
+            let mut mm = BTreeMap::new();
+            mm.insert("mode".into(), JsonValue::Number(mr.mode_number as f64));
+            mm.insert("freq_hz".into(), JsonValue::Number(round4(mr.freq_hz)));
+            mm.insert("gamma".into(), JsonValue::Number(round6(mr.gamma)));
+            mm.insert(
+                "effective_mass_kg".into(),
+                JsonValue::Number(round6(mr.effective_mass_kg)),
+            );
+            mm.insert(
+                "mass_fraction".into(),
+                JsonValue::Number(round4(mr.mass_fraction)),
+            );
+            mm.insert(
+                "spectral_accel_g".into(),
+                JsonValue::Number(round4(mr.spectral_accel_g)),
+            );
+            mm.insert(
+                "modal_base_shear_n".into(),
+                JsonValue::Number(round4(mr.modal_base_shear_n)),
+            );
+            mm.insert(
+                "max_modal_disp_mm".into(),
+                JsonValue::Number(round6(mr.max_modal_disp_m * 1e3)),
+            );
+            JsonValue::Object(mm)
+        })
+        .collect();
+    m.insert("modes".into(), JsonValue::Array(modes_arr));
+    JsonValue::Object(m)
+}
+
+/// Serialize a 3D Response Spectrum Analysis (`SRSS` / `CQC`) full report to JSON.
+pub fn response_spectrum_result_to_json(
+    model_name: &str,
+    mesh: &VolumeMesh,
+    mat: &Material,
+    rs: &ResponseSpectrumResult,
+) -> JsonValue {
+    let mut m = BTreeMap::new();
+    m.insert("schema".into(), JsonValue::String("voigt.report.v1".into()));
+    m.insert(
+        "analysis".into(),
+        JsonValue::String("response_spectrum".into()),
+    );
+    m.insert("model".into(), JsonValue::String(model_name.into()));
+    m.insert("material".into(), JsonValue::String(mat.id.clone()));
+    m.insert("nodes".into(), JsonValue::Number(mesh.num_nodes() as f64));
+    m.insert(
+        "elements".into(),
+        JsonValue::Number(mesh.num_elements() as f64),
+    );
+    m.insert(
+        "total_mass_kg".into(),
+        JsonValue::Number(round6(rs.modal_result.total_mass_kg)),
+    );
+    m.insert(
+        "response_spectrum".into(),
+        response_spectrum_summary_json(rs),
+    );
+    m.insert(
+        "solve_time_ms".into(),
+        JsonValue::Number(round4(rs.total_time_ms)),
+    );
+    JsonValue::Object(m)
+}
+
 /// Attach ASME BPVC Section VIII Div 2 3D Stress Linearization (SCL) results to any JSON report.
 pub fn attach_scl_json(report: &mut JsonValue, scls: &[StressLinearizationResult]) {
     if scls.is_empty() {
@@ -1915,6 +2052,43 @@ pub fn format_html_for_executed(exec: &ExecutedSimulation) -> String {
                 &meta,
             )
         }
+        SimulationOutcome::ResponseSpectrum(rs) => {
+            let vm_mpa: Vec<f64> = rs.nodal_von_mises_pa.iter().map(|&v| v * 1e-6).collect();
+            let meta = HtmlViewerMeta {
+                title,
+                analysis: format!(
+                    "Response Spectrum ({}, Base Shear {:.1} N)",
+                    rs.method.as_str(),
+                    rs.base_shear_n
+                ),
+                material: mat_id,
+                field_name: format!("{} Von Mises", rs.method.as_str()),
+                unit: "MPa".into(),
+                min_val: 0.0,
+                max_val: (rs.max_von_mises_pa * 1e-6).max(1e-4),
+                fos: Some(rs.min_safety_factor),
+                zz_error_pct: None,
+                max_disp_mm: rs.max_disp_m * 1e3,
+                hotspot_mm: [
+                    rs.peak_vm_pos.x * 1e3,
+                    rs.peak_vm_pos.y * 1e3,
+                    rs.peak_vm_pos.z * 1e3,
+                ],
+                default_deform_scale: auto_deform_scale(&exec.mesh, rs.max_disp_m),
+                solver: format!(
+                    "Modal {} (zeta={:.3}, mass={:.1}%)",
+                    rs.method.as_str(),
+                    rs.damping_ratio,
+                    rs.cumulative_dir_mass_ratio * 100.0
+                ),
+                extra_kpi: Some((
+                    "Base Shear".into(),
+                    format!("{:.1} N", rs.base_shear_n),
+                )),
+                extra_svg: None,
+            };
+            format_html_viewer(&exec.mesh, &vm_mpa, Some(&rs.nodal_disp_vec), &meta)
+        }
         SimulationOutcome::TopOpt(tp) => {
             let r = &tp.optimized_static;
             let vm: Vec<f64> = r.nodal_von_mises.iter().map(|&v| v * 1e-6).collect();
@@ -2187,6 +2361,36 @@ pub fn modal_result_to_json(
     m.insert(
         "total_mass_kg".into(),
         JsonValue::Number(round6(modal.total_mass_kg)),
+    );
+    m.insert(
+        "cumulative_effective_mass_xyz_kg".into(),
+        JsonValue::Array(
+            modal
+                .cumulative_effective_mass_kg
+                .iter()
+                .map(|&v| JsonValue::Number(round6(v)))
+                .collect(),
+        ),
+    );
+    m.insert(
+        "cumulative_mass_ratios_xyz".into(),
+        JsonValue::Array(
+            modal
+                .cumulative_mass_ratios
+                .iter()
+                .map(|&v| JsonValue::Number(round4(v)))
+                .collect(),
+        ),
+    );
+    m.insert(
+        "modal_mass_90pct_pass_xyz".into(),
+        JsonValue::Array(
+            modal
+                .modal_mass_90pct_pass
+                .iter()
+                .map(|&b| JsonValue::Bool(b))
+                .collect(),
+        ),
     );
     m.insert(
         "solve_time_ms".into(),

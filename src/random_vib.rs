@@ -6,7 +6,7 @@ use crate::harmonic::material_endurance_limit_pa;
 use crate::material::Material;
 use crate::math::{StressTensor, Vec3};
 use crate::mesh::VolumeMesh;
-use crate::modal::{ModalProblem, PointMass, assemble_structural_mass, solve_modal};
+use crate::modal::{ModalProblem, ModalResult, PointMass, assemble_structural_mass, solve_modal};
 use crate::parallel::Timer;
 use crate::structural::{ElasticFoundation, NodeConstraint};
 
@@ -733,6 +733,448 @@ pub fn solve_random_vibration(
         excitation_dir: dir,
         total_mass_kg,
         solve_time_ms: t0.elapsed_ms(),
+    })
+}
+
+/// Modal combination rule for Seismic / Shock Response Spectrum Analysis.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpectrumCombination {
+    /// Square Root of Sum of Squares: R = sqrt(sum_k R_k^2).
+    Srss,
+    /// Complete Quadratic Combination (Der Kiureghian 1981): R = sqrt(sum_i sum_j rho_ij R_i R_j).
+    Cqc,
+}
+
+impl SpectrumCombination {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            SpectrumCombination::Srss => "SRSS",
+            SpectrumCombination::Cqc => "CQC",
+        }
+    }
+}
+
+/// Single breakpoint `(freq_hz, accel_g)` on a base-acceleration response spectrum curve.
+#[derive(Debug, Clone, Copy)]
+pub struct SpectrumPoint {
+    pub freq_hz: f64,
+    pub accel_g: f64,
+}
+
+/// Complete specification for 3D Seismic / Aerospace Shock Response Spectrum Analysis.
+#[derive(Debug, Clone)]
+pub struct ResponseSpectrumProblem {
+    pub material: Material,
+    pub constraints: Vec<NodeConstraint>,
+    pub foundations: Vec<ElasticFoundation>,
+    pub point_masses: Vec<PointMass>,
+    /// Log-log piecewise response spectrum curve `(freq_hz, accel_g)`.
+    pub spectrum: Vec<SpectrumPoint>,
+    /// Base excitation direction (automatically normalized).
+    pub excitation_dir: Vec3,
+    /// Uniform modal viscous damping ratio zeta (used in Der Kiureghian CQC rho_ij; default 0.05).
+    pub damping_ratio: f64,
+    /// Modal combination law (`Cqc` or `Srss`).
+    pub method: SpectrumCombination,
+    /// Number of lowest natural modes to extract and combine.
+    pub num_modes: usize,
+    pub incompatible_modes: bool,
+    pub lumped_mass: bool,
+}
+
+impl ResponseSpectrumProblem {
+    pub fn new(
+        material: Material,
+        spectrum: Vec<SpectrumPoint>,
+        excitation_dir: Vec3,
+        damping_ratio: f64,
+        method: SpectrumCombination,
+    ) -> Self {
+        Self {
+            material,
+            constraints: Vec::new(),
+            foundations: Vec::new(),
+            point_masses: Vec::new(),
+            spectrum,
+            excitation_dir,
+            damping_ratio: damping_ratio.clamp(1e-4, 0.99),
+            method,
+            num_modes: 8,
+            incompatible_modes: true,
+            lumped_mass: false,
+        }
+    }
+
+    pub fn fix_nodes(&mut self, nodes: &[usize]) {
+        for &n in nodes {
+            self.constraints.push(NodeConstraint::fixed_all(n));
+        }
+    }
+}
+
+/// Per-mode spectral response summary along the excitation direction.
+#[derive(Debug, Clone)]
+pub struct SpectrumModeResponse {
+    pub mode_number: usize,
+    pub freq_hz: f64,
+    /// M-orthonormal modal participation factor Gamma_k along excitation_dir [sqrt(kg)].
+    pub gamma: f64,
+    /// Effective modal mass M_eff_k = Gamma_k^2 along excitation_dir [kg].
+    pub effective_mass_kg: f64,
+    /// Effective modal mass fraction M_eff_k / M_total along excitation_dir.
+    pub mass_fraction: f64,
+    /// Interpolated spectral acceleration S_a(f_k) [g].
+    pub spectral_accel_g: f64,
+    /// Modal base shear V_{b,k} = M_eff_k * S_a(f_k) [N].
+    pub modal_base_shear_n: f64,
+    /// Peak nodal displacement amplitude of mode k alone [m].
+    pub max_modal_disp_m: f64,
+}
+
+/// Complete results of a 3D Response Spectrum Analysis (`SRSS` or `CQC`).
+#[derive(Debug, Clone)]
+pub struct ResponseSpectrumResult {
+    pub method: SpectrumCombination,
+    pub damping_ratio: f64,
+    pub excitation_dir: Vec3,
+    pub modal_result: ModalResult,
+    pub mode_responses: Vec<SpectrumModeResponse>,
+    /// Modal cross-correlation matrix rho_ij (identity for SRSS, Der Kiureghian 1981 for CQC).
+    pub correlation_matrix: Vec<Vec<f64>>,
+    /// Cumulative effective modal mass fraction along `excitation_dir`.
+    pub cumulative_dir_mass_ratio: f64,
+    /// NASA-STD-7002 / ASCE 7 90% effective modal mass sufficiency check along `excitation_dir`.
+    pub modal_mass_90pct_pass: bool,
+    /// Combined total base shear along `excitation_dir` [N].
+    pub base_shear_n: f64,
+    /// Combined nodal spectral displacement magnitude [m].
+    pub nodal_disp_mag_m: Vec<f64>,
+    /// Combined nodal spectral displacement vector (oriented along dominant modal shape) [m].
+    pub nodal_disp_vec: Vec<Vec3>,
+    pub max_disp_m: f64,
+    pub peak_disp_node: usize,
+    /// Combined nodal spectral Von Mises stress (rotationally invariant quadratic combination) [Pa].
+    pub nodal_von_mises_pa: Vec<f64>,
+    /// Combined element spectral Von Mises stress [Pa].
+    pub element_von_mises_pa: Vec<f64>,
+    pub max_von_mises_pa: f64,
+    pub peak_vm_node: usize,
+    pub peak_vm_pos: Vec3,
+    pub min_safety_factor: f64,
+    pub total_time_ms: f64,
+}
+
+/// Der Kiureghian (1981) CQC modal cross-correlation coefficient `rho_ij` for uniform damping `zeta`.
+pub fn cqc_correlation(omega_i: f64, omega_j: f64, zeta: f64) -> f64 {
+    if omega_i <= 0.0 || omega_j <= 0.0 {
+        return if (omega_i - omega_j).abs() < 1e-12 {
+            1.0
+        } else {
+            0.0
+        };
+    }
+    let r = if omega_i >= omega_j {
+        omega_j / omega_i
+    } else {
+        omega_i / omega_j
+    };
+    let num = 8.0 * zeta * zeta * (1.0 + r) * r * r.sqrt();
+    let den = (1.0 - r * r).powi(2) + 4.0 * zeta * zeta * r * (1.0 + r).powi(2);
+    if den > 1e-30 {
+        (num / den).clamp(0.0, 1.0)
+    } else {
+        1.0
+    }
+}
+
+/// Evaluate a piecewise log-log response spectrum curve `S_a(f)` [g] with constant end-clamping.
+pub fn eval_spectrum_log_log(curve: &[SpectrumPoint], freq_hz: f64) -> f64 {
+    if curve.is_empty() || freq_hz <= 0.0 {
+        return 0.0;
+    }
+    if curve.len() == 1 || freq_hz <= curve[0].freq_hz {
+        return curve[0].accel_g;
+    }
+    let last = curve.len() - 1;
+    if freq_hz >= curve[last].freq_hz {
+        return curve[last].accel_g;
+    }
+    for w in curve.windows(2) {
+        let a = w[0];
+        let b = w[1];
+        if freq_hz >= a.freq_hz && freq_hz <= b.freq_hz {
+            if a.accel_g <= 0.0 || b.accel_g <= 0.0 || b.freq_hz <= a.freq_hz {
+                let t = (freq_hz - a.freq_hz) / (b.freq_hz - a.freq_hz).max(1e-30);
+                return a.accel_g + t * (b.accel_g - a.accel_g);
+            }
+            let slope = (b.accel_g / a.accel_g).ln() / (b.freq_hz / a.freq_hz).ln();
+            return a.accel_g * (freq_hz / a.freq_hz).powf(slope);
+        }
+    }
+    curve[last].accel_g
+}
+
+/// Solve 3D Seismic / Aerospace Shock Response Spectrum Analysis using `SRSS` or
+/// Der Kiureghian (1981) `CQC` modal combination with exact 3-axis effective modal mass audit.
+pub fn solve_response_spectrum(
+    mesh: &VolumeMesh,
+    problem: &ResponseSpectrumProblem,
+) -> Result<ResponseSpectrumResult> {
+    if !(problem.damping_ratio.is_finite() && problem.damping_ratio > 0.0) {
+        return Err(VoigtError::InvalidInput(
+            "Response spectrum damping ratio must be positive finite".into(),
+        ));
+    }
+    if problem.spectrum.is_empty() {
+        return Err(VoigtError::InvalidInput(
+            "Response spectrum requires at least 1 (freq_hz, accel_g) point".into(),
+        ));
+    }
+    let dir = problem.excitation_dir.normalized();
+    if dir.norm() < 0.5 {
+        return Err(VoigtError::InvalidInput(
+            "Response spectrum excitation direction must be non-zero".into(),
+        ));
+    }
+
+    let mut curve = problem.spectrum.clone();
+    curve.sort_by(|a, b| a.freq_hz.total_cmp(&b.freq_hz));
+    for p in &curve {
+        if !(p.freq_hz.is_finite() && p.freq_hz > 0.0 && p.accel_g.is_finite() && p.accel_g >= 0.0) {
+            return Err(VoigtError::InvalidInput(
+                "Response spectrum points require finite freq_hz > 0 and accel_g >= 0".into(),
+            ));
+        }
+    }
+
+    let t0 = Timer::now();
+    let n_nodes = mesh.num_nodes();
+    let n_elem = mesh.num_elements();
+    let n_dof = 3 * n_nodes;
+
+    let mut modal_prob = ModalProblem::new(problem.material.clone(), problem.num_modes.max(1));
+    modal_prob.constraints = problem.constraints.clone();
+    modal_prob.foundations = problem.foundations.clone();
+    modal_prob.point_masses = problem.point_masses.clone();
+    modal_prob.incompatible_modes = problem.incompatible_modes;
+    modal_prob.lumped_mass = problem.lumped_mass;
+
+    let modal_result = solve_modal(mesh, &modal_prob)?;
+    let total_mass = modal_result.total_mass_kg.max(1e-30);
+    let m_count = modal_result.modes.len();
+
+    let d_mat = problem.material.elasticity_matrix_voigt();
+    let multi = mesh.is_multi_material();
+    let d_table: Vec<[[f64; 6]; 6]> = if multi {
+        mesh.materials
+            .iter()
+            .map(Material::elasticity_matrix_voigt)
+            .collect()
+    } else {
+        vec![d_mat]
+    };
+
+    let mut mode_responses = Vec::with_capacity(m_count);
+    let mut modal_u: Vec<Vec<Vec3>> = Vec::with_capacity(m_count);
+    let mut modal_nodal_s: Vec<Vec<[f64; 6]>> = Vec::with_capacity(m_count);
+    let mut modal_elem_s: Vec<Vec<[f64; 6]>> = Vec::with_capacity(m_count);
+    let mut cum_dir_mass = 0.0_f64;
+
+    for mode in &modal_result.modes {
+        let g3 = mode.participation_factors;
+        let gamma = dir.x * g3[0] + dir.y * g3[1] + dir.z * g3[2];
+        let m_eff = gamma * gamma;
+        cum_dir_mass += m_eff;
+        let sa_g = eval_spectrum_log_log(&curve, mode.frequency_hz);
+        let sa_ms2 = sa_g * STD_GRAVITY;
+        let omega2 = mode.omega_rad_s.powi(2).max(1e-24);
+        let q_k = gamma * sa_ms2 / omega2;
+        let scale_u = q_k * mode.m_norm_scale;
+
+        let mut u_raw = vec![0.0; n_dof];
+        let mut u_vec = Vec::with_capacity(n_nodes);
+        let mut max_uk = 0.0_f64;
+        for (ni, &d) in mode.displacements.iter().enumerate() {
+            let u = d * scale_u;
+            u_raw[3 * ni] = u.x;
+            u_raw[3 * ni + 1] = u.y;
+            u_raw[3 * ni + 2] = u.z;
+            max_uk = max_uk.max(u.norm());
+            u_vec.push(u);
+        }
+
+        let mut elem_s = Vec::with_capacity(n_elem);
+        let mut nodal_acc = vec![[0.0; 6]; n_nodes];
+        let mut nodal_wt = vec![0.0; n_nodes];
+        for (ei, elem) in mesh.elements.iter().enumerate() {
+            let mat_e = mesh.material_for_element(ei, &problem.material);
+            let d_e = if multi {
+                &d_table[mesh.material_index_for_element(ei)]
+            } else {
+                &d_table[0]
+            };
+            let (cs, ns_list, vol) = element_stress_recovery(
+                elem,
+                &mesh.nodes,
+                mat_e,
+                d_e,
+                &u_raw,
+                None,
+                problem.incompatible_modes,
+            )?;
+            elem_s.push(cs.voigt);
+            let w = vol.max(1e-24);
+            for (&ni, ns) in elem.nodes().iter().zip(ns_list.iter()) {
+                for (acc, &sv) in nodal_acc[ni].iter_mut().zip(ns.voigt.iter()) {
+                    *acc += sv * w;
+                }
+                nodal_wt[ni] += w;
+            }
+        }
+        let mut nodal_s = Vec::with_capacity(n_nodes);
+        for (acc, &wt) in nodal_acc.iter().zip(nodal_wt.iter()) {
+            let inv = if wt > 1e-30 { 1.0 / wt } else { 0.0 };
+            nodal_s.push(acc.map(|v| v * inv));
+        }
+
+        mode_responses.push(SpectrumModeResponse {
+            mode_number: mode.mode_index,
+            freq_hz: mode.frequency_hz,
+            gamma,
+            effective_mass_kg: m_eff,
+            mass_fraction: m_eff / total_mass,
+            spectral_accel_g: sa_g,
+            modal_base_shear_n: m_eff * sa_ms2,
+            max_modal_disp_m: max_uk,
+        });
+        modal_u.push(u_vec);
+        modal_elem_s.push(elem_s);
+        modal_nodal_s.push(nodal_s);
+    }
+
+    let mut rho = vec![vec![0.0; m_count]; m_count];
+    for (i, row_i) in rho.iter_mut().enumerate() {
+        let wi = modal_result.modes[i].omega_rad_s;
+        for (j, slot) in row_i.iter_mut().enumerate() {
+            if i == j {
+                *slot = 1.0;
+            } else if problem.method == SpectrumCombination::Cqc {
+                let wj = modal_result.modes[j].omega_rad_s;
+                *slot = cqc_correlation(wi, wj, problem.damping_ratio);
+            }
+        }
+    }
+
+    let mut vb_sq = 0.0_f64;
+    for (i, mr_i) in mode_responses.iter().enumerate() {
+        let vi = mr_i.modal_base_shear_n;
+        for (j, mr_j) in mode_responses.iter().enumerate() {
+            vb_sq += rho[i][j] * vi * mr_j.modal_base_shear_n;
+        }
+    }
+    let base_shear_n = vb_sq.max(0.0).sqrt();
+
+    let mut nodal_disp_mag_m = vec![0.0; n_nodes];
+    let mut nodal_vm_pa = vec![0.0; n_nodes];
+    let mut max_disp_m = 0.0_f64;
+    let mut peak_disp_node = 0usize;
+    let mut max_vm_pa = 0.0_f64;
+    let mut peak_vm_node = 0usize;
+
+    for ni in 0..n_nodes {
+        let mut u_sq = 0.0_f64;
+        let mut vm_sq = 0.0_f64;
+        for i in 0..m_count {
+            let ui = modal_u[i][ni];
+            let si = &modal_nodal_s[i][ni];
+            for j in 0..m_count {
+                let r = rho[i][j];
+                if r == 0.0 {
+                    continue;
+                }
+                u_sq += r * ui.dot(modal_u[j][ni]);
+                vm_sq += r * von_mises_bilinear(si, &modal_nodal_s[j][ni]);
+            }
+        }
+        let um = u_sq.max(0.0).sqrt();
+        let vm = vm_sq.max(0.0).sqrt();
+        nodal_disp_mag_m[ni] = um;
+        nodal_vm_pa[ni] = vm;
+        if um > max_disp_m {
+            max_disp_m = um;
+            peak_disp_node = ni;
+        }
+        if vm > max_vm_pa {
+            max_vm_pa = vm;
+            peak_vm_node = ni;
+        }
+    }
+
+    let mut element_vm_pa = vec![0.0; n_elem];
+    for (ei, slot) in element_vm_pa.iter_mut().enumerate() {
+        let mut vm_sq = 0.0_f64;
+        for i in 0..m_count {
+            let si = &modal_elem_s[i][ei];
+            for j in 0..m_count {
+                let r = rho[i][j];
+                if r == 0.0 {
+                    continue;
+                }
+                vm_sq += r * von_mises_bilinear(si, &modal_elem_s[j][ei]);
+            }
+        }
+        *slot = vm_sq.max(0.0).sqrt();
+    }
+
+    let dom_mode = mode_responses
+        .iter()
+        .enumerate()
+        .max_by(|(_, a), (_, b)| a.max_modal_disp_m.total_cmp(&b.max_modal_disp_m))
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    let mut nodal_disp_vec = Vec::with_capacity(n_nodes);
+    for (ni, &mag) in nodal_disp_mag_m.iter().enumerate() {
+        let v_dir = if dom_mode < m_count {
+            let p = modal_u[dom_mode][ni];
+            if p.norm() > 1e-24 {
+                p.normalized()
+            } else {
+                dir
+            }
+        } else {
+            dir
+        };
+        nodal_disp_vec.push(v_dir * mag);
+    }
+
+    let cum_dir_ratio = cum_dir_mass / total_mass;
+    let min_safety_factor = if max_vm_pa > 1e-6 {
+        (problem.material.yield_strength / max_vm_pa).min(999.0)
+    } else {
+        999.0
+    };
+
+    Ok(ResponseSpectrumResult {
+        method: problem.method,
+        damping_ratio: problem.damping_ratio,
+        excitation_dir: dir,
+        modal_result,
+        mode_responses,
+        correlation_matrix: rho,
+        cumulative_dir_mass_ratio: cum_dir_ratio,
+        modal_mass_90pct_pass: cum_dir_ratio >= 0.90,
+        base_shear_n,
+        nodal_disp_mag_m,
+        nodal_disp_vec,
+        max_disp_m,
+        peak_disp_node,
+        nodal_von_mises_pa: nodal_vm_pa,
+        element_von_mises_pa: element_vm_pa,
+        max_von_mises_pa: max_vm_pa,
+        peak_vm_node,
+        peak_vm_pos: mesh.nodes[peak_vm_node],
+        min_safety_factor,
+        total_time_ms: t0.elapsed_ms(),
     })
 }
 

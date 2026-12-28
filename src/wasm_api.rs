@@ -14,8 +14,8 @@ use crate::export::{
     attach_submodel_json, format_html_for_executed,
     harmonic_result_to_json, loadcase_envelope_result_to_json, modal_result_to_json,
     nonlinear_static_result_to_json, plastic_result_to_json, prestressed_modal_result_to_json,
-    random_vib_result_to_json, static_result_to_json, thermal_result_to_json,
-    topopt_result_to_json, transient_dynamic_result_to_json,
+    random_vib_result_to_json, response_spectrum_result_to_json, static_result_to_json,
+    thermal_result_to_json, topopt_result_to_json, transient_dynamic_result_to_json,
 };
 use crate::harmonic::evaluate_fatigue;
 use crate::json::JsonValue;
@@ -69,6 +69,9 @@ fn executed_to_report_json(exec: &ExecutedSimulation) -> JsonValue {
         }
         SimulationOutcome::RandomVibration(rv) => {
             random_vib_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, rv)
+        }
+        SimulationOutcome::ResponseSpectrum(rs) => {
+            response_spectrum_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, rs)
         }
         SimulationOutcome::TopOpt(tp) => {
             topopt_result_to_json(&exec.spec.name, &exec.material, tp)

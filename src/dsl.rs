@@ -23,7 +23,9 @@ use crate::nonlinear::{
 };
 use crate::plastic::{PlasticConfig, PlasticProblem, PlasticResult, solve_plastic};
 use crate::random_vib::{
-    PsdPoint, RandomVibProblem, RandomVibResult, nasa_gevs_psd, solve_random_vibration,
+    PsdPoint, RandomVibProblem, RandomVibResult, ResponseSpectrumProblem, ResponseSpectrumResult,
+    SpectrumCombination, SpectrumPoint, nasa_gevs_psd, solve_random_vibration,
+    solve_response_spectrum,
 };
 use crate::step_io::import_step_file;
 use crate::structural::{
@@ -93,6 +95,14 @@ pub enum SolveSpec {
         excitation_dir: Vec3,
         damping_ratio: f64,
         duration_s: f64,
+        num_modes: usize,
+        target_fos: f64,
+    },
+    ResponseSpectrum {
+        spectrum: Vec<SpectrumPoint>,
+        excitation_dir: Vec3,
+        damping_ratio: f64,
+        method: SpectrumCombination,
         num_modes: usize,
         target_fos: f64,
     },
@@ -249,6 +259,7 @@ pub enum SimulationOutcome {
     Harmonic(Box<HarmonicResult>),
     TransientDynamic(Box<TransientDynamicResult>),
     RandomVibration(Box<RandomVibResult>),
+    ResponseSpectrum(Box<ResponseSpectrumResult>),
     TopOpt(Box<TopOptResult>),
 }
 
@@ -727,6 +738,9 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
                     let lam = parse_laminate_spec(&args, line_no + 1)?;
                     material_id = lam.base_material_id.clone();
                     laminate = Some(lam);
+                }
+                "spectrum" | "response_spectrum" | "srs" => {
+                    solve = parse_spectrum_spec(&args, line_no + 1)?;
                 }
                 "region" => {
                     let box_str = args.get("box").ok_or_else(|| {
@@ -1806,6 +1820,27 @@ fn run_solve_on_mesh(
             prob.num_modes = *num_modes;
             SimulationOutcome::RandomVibration(Box::new(solve_random_vibration(mesh, &prob)?))
         }
+        SolveSpec::ResponseSpectrum {
+            spectrum,
+            excitation_dir,
+            damping_ratio,
+            method,
+            num_modes,
+            ..
+        } => {
+            let mut prob = ResponseSpectrumProblem::new(
+                material.clone(),
+                spectrum.clone(),
+                *excitation_dir,
+                *damping_ratio,
+                *method,
+            );
+            prob.constraints = constraints;
+            prob.foundations = foundations;
+            prob.point_masses = point_masses;
+            prob.num_modes = *num_modes;
+            SimulationOutcome::ResponseSpectrum(Box::new(solve_response_spectrum(mesh, &prob)?))
+        }
         SolveSpec::TopOpt {
             volume_fraction,
             max_iters,
@@ -2469,6 +2504,7 @@ fn parse_solve_expr(val: &str, line_no: usize) -> Result<SolveSpec> {
                     target_fos: fos,
                 })
             }
+            "spectrum" | "response_spectrum" | "srs" => parse_spectrum_spec(&map, line_no),
             "topopt" | "simp" => {
                 let vf = map
                     .get("volume")
@@ -2887,6 +2923,7 @@ pub fn inspect_dsl(dsl_text: &str, _base_dir: Option<&Path>) -> Result<DslDiagno
         SolveSpec::Harmonic { .. } => "harmonic",
         SolveSpec::TransientDynamic { .. } => "transient_dynamic",
         SolveSpec::RandomVibration { .. } => "random_vibration",
+        SolveSpec::ResponseSpectrum { .. } => "response_spectrum",
         SolveSpec::TopOpt { .. } => "topopt",
     }
     .to_string();
@@ -3077,6 +3114,137 @@ fn parse_laminate_spec(
         symmetric,
         ply_thickness_m,
     })
+}
+
+fn parse_spectrum_spec(
+    map: &std::collections::HashMap<String, String>,
+    line_no: usize,
+) -> Result<SolveSpec> {
+    let damping = map
+        .get("damping")
+        .or_else(|| map.get("zeta"))
+        .map(|s| parse_value_with_unit(s, line_no))
+        .transpose()?
+        .unwrap_or(0.05);
+    let modes = map
+        .get("modes")
+        .map(|s| parse_value_with_unit(s, line_no))
+        .transpose()?
+        .unwrap_or(8.0) as usize;
+    let fos = map
+        .get("safety_factor")
+        .or_else(|| map.get("fos"))
+        .map(|s| parse_value_with_unit(s, line_no))
+        .transpose()?
+        .unwrap_or(1.5);
+    let method = match map
+        .get("method")
+        .or_else(|| map.get("combine"))
+        .map(|s| unquote(s).unwrap_or_else(|| s.clone()).to_ascii_lowercase())
+        .unwrap_or_else(|| "cqc".into())
+        .as_str()
+    {
+        "srss" => SpectrumCombination::Srss,
+        "cqc" => SpectrumCombination::Cqc,
+        other => {
+            return Err(VoigtError::Parse(format!(
+                "Line {line_no}: unknown spectrum combination method '{other}' (expected cqc or srss)"
+            )));
+        }
+    };
+    let excitation_dir = if let Some(d_str) = map.get("dir").or_else(|| map.get("direction")) {
+        parse_vec3_expr(d_str, line_no)?
+    } else if let Some(ax_str) = map.get("axis") {
+        match unquote(ax_str)
+            .unwrap_or_else(|| ax_str.clone())
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "x" | "+x" => Vec3::new(1.0, 0.0, 0.0),
+            "-x" => Vec3::new(-1.0, 0.0, 0.0),
+            "y" | "+y" => Vec3::new(0.0, 1.0, 0.0),
+            "-y" => Vec3::new(0.0, -1.0, 0.0),
+            "-z" => Vec3::new(0.0, 0.0, -1.0),
+            _ => Vec3::new(0.0, 0.0, 1.0),
+        }
+    } else {
+        Vec3::new(0.0, 0.0, 1.0)
+    };
+
+    let spectrum = if let Some(pts_str) = map.get("points").or_else(|| map.get("curve")) {
+        parse_spectrum_points_expr(pts_str, line_no)?
+    } else {
+        // Default flat 1.0g seismic/shock spectrum if points omitted
+        vec![
+            SpectrumPoint {
+                freq_hz: 1.0,
+                accel_g: 1.0,
+            },
+            SpectrumPoint {
+                freq_hz: 1000.0,
+                accel_g: 1.0,
+            },
+        ]
+    };
+
+    Ok(SolveSpec::ResponseSpectrum {
+        spectrum,
+        excitation_dir,
+        damping_ratio: damping.clamp(1e-4, 0.99),
+        method,
+        num_modes: modes.max(1),
+        target_fos: fos,
+    })
+}
+
+fn parse_spectrum_points_expr(s: &str, line_no: usize) -> Result<Vec<SpectrumPoint>> {
+    let t = s.trim();
+    let inner = t
+        .strip_prefix('[')
+        .and_then(|r| r.strip_suffix(']'))
+        .ok_or_else(|| {
+            VoigtError::Parse(format!(
+                "Line {line_no}: spectrum points must be [[f1, a1], [f2, a2], ...], got '{s}'"
+            ))
+        })?;
+    let mut pts = Vec::new();
+    for item in split_top_level_commas(inner) {
+        let pair = item
+            .trim()
+            .strip_prefix('[')
+            .and_then(|r| r.strip_suffix(']'))
+            .or_else(|| {
+                item.trim()
+                    .strip_prefix('(')
+                    .and_then(|r| r.strip_suffix(')'))
+            })
+            .ok_or_else(|| {
+                VoigtError::Parse(format!(
+                    "Line {line_no}: expected [freq_hz, accel_g] pair, got '{item}'"
+                ))
+            })?;
+        let parts = split_top_level_commas(pair);
+        if parts.len() != 2 {
+            return Err(VoigtError::Parse(format!(
+                "Line {line_no}: spectrum point must have 2 values [freq_hz, accel_g], got '{item}'"
+            )));
+        }
+        let freq_hz = parse_value_with_unit(parts[0], line_no)?;
+        let a_raw = parts[1].trim();
+        let a_clean = a_raw
+            .strip_suffix("g")
+            .or_else(|| a_raw.strip_suffix("G"))
+            .unwrap_or(a_raw)
+            .trim();
+        let accel_g = parse_value_with_unit(a_clean, line_no)?;
+        pts.push(SpectrumPoint { freq_hz, accel_g });
+    }
+    if pts.is_empty() {
+        return Err(VoigtError::Parse(format!(
+            "Line {line_no}: spectrum points list cannot be empty"
+        )));
+    }
+    Ok(pts)
 }
 
 /// Parse a numeric literal with optional SI engineering unit suffix (mm, cm, m, N, kN, Pa, MPa, GPa, W, C, K, kg, g, Hz, W/m2, W/m2K).

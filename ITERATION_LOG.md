@@ -375,3 +375,17 @@
     - `[0/45/-45/90]s` 准各向同性 8 层板：$E_x = E_y = 52.3976\,\text{GPa}$（偏差 **0.00000%**）、$G_{xy} = 20.0268\,\text{GPa}$ vs $E_x/(2(1+\nu_{xy})) = 20.0268\,\text{GPa}$（误差 **0.00000%**）；
     - 3D 实体 `.vgt` 端到端单轴拉伸（`400 MPa`）`[0/90]s`：轴向伸长误差 **0.00000%**，首层失效精准锁定 **#2 铺层（`90°`）`matrix_tension`**，Tsai-Wu RF `0.90995`（误差 **0.00000%**）、Max-Stress RF `0.91479`（误差 **0.00000%**），并完整验证 `eval`/`solve` WASM API 与 MCP JSON 闭环。
   - 全量验收：`#![forbid(unsafe_code)]`、`PRODUCTION_UNWRAP_EXPECT_COUNT=0`、唯一依赖 `flate2`、`cargo clippy --all-targets -- -D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings` 零警告、`wasm32-unknown-unknown` 零警告、`cargo test` **67/67 全绿**、`release-lite` **1,043 KB**（`1,068,368 bytes` / `1.02 MiB`，严格 `<= 1.15 MB`）、`release` **1.60 MiB**（`1,676,048 bytes`）。
+
+
+## v3.6.9 — 抗震/航天冲击响应谱分析（SRSS & Der Kiureghian CQC）与有效模态质量 90% 充分性审计
+- **三轴精确模态参与系数与 90% 有效模态质量审计（`src/modal.rs`, `src/export.rs`, `src/audit.rs`）**：
+  - 升级 `solve_modal_with_matrices` 使用全质量矩阵 $\mathbf{M}_{\text{full}}\mathbf{r}_d$ 计算每阶模态三轴参与系数 $\Gamma_{k,d} = \boldsymbol{\phi}_k^T\mathbf{M}\mathbf{r}_d$（完整保留一致质量边界耦合项）、有效模态质量 $M_{\text{eff},k,d}=\Gamma_{k,d}^2$ 及三轴累计占比 `cumulative_mass_ratios` 与 NASA-STD-7002 / ASCE 7 90% 充分性判定 `modal_mass_90pct_pass`；当累计质量占比 `< 90%` 时在 `eval` 审计自动发出 `MODAL_MASS_INSUFFICIENT` 建议。
+- **基座激励响应谱组合求解器（`SRSS` & Der Kiureghian 1981 `CQC`, `src/random_vib.rs`, `src/dsl.rs`, `src/export.rs`, `src/audit.rs`, `src/main.rs`, `src/mcp.rs`, `src/wasm_api.rs`）**：
+  - 新增 `SpectrumCombination`（`Srss`/`Cqc`）、`SpectrumPoint`、`cqc_correlation`（精确实现 $\rho_{ij} = \frac{8\zeta^2(1+r)r^{3/2}}{(1-r^2)^2+4\zeta^2 r(1+r)^2}$）、`eval_spectrum_log_log`、`ResponseSpectrumProblem`、`ResponseSpectrumResult` 与 `solve_response_spectrum`：计算双对数插值谱加速度 $S_a(f_k)$、模态谱位移 $\mathbf{u}_k=\Gamma_k(S_a/\omega_k^2)\boldsymbol{\phi}_k$、二次组合旋转不变节点/单元 Von Mises 应力、安全系数与基底剪力（Base Shear）。
+  - 在 `.vgt` DSL 新增 `spectrum(dir=[0, 0, 1], damping=0.05, method=cqc, points=[[10, 2.0], [100, 10.0], [1000, 10.0]])` 与 `solve: response_spectrum(...)`，全链路贯通 JSON、VTU、零 CDN HTML5 查看器、CLI、MCP 与 `wasm_api`。
+- **黄金解析基准与全红线验收**：
+  - 新增 `golden_response_spectrum_srss_cqc_and_modal_mass`：
+    - 弹性地基自由钢块 6 阶模态三轴累计有效质量比 **`[1.0000, 1.0000, 1.0000]`**（90% 检查全通过）；
+    - 平坦 10g 加速度谱单阶主导模态：最大谱位移 `0.16138 mm`（误差 **0.00000%**）、基底剪力 `96.9226 N`（误差 **0.00000%**）；
+    - 对称/近对称方截面悬臂梁 45° 对角激励：退化双频 $\rho_{12}=\mathbf{1.000000}$ 且 CQC 基底剪力严格旋转不变；近退化方梁 CQC/SRSS 基底剪力比 `1.41421` vs $\sqrt{2}=1.41421$（误差 **0.0006%**）、角点 Von Mises 应力比 `1.41410`（误差 **0.0078%**），完整验证 `.vgt` DSL `spectrum()` + `MODAL_MASS_INSUFFICIENT` + WASM API + MCP。
+  - 全量验收：`#![forbid(unsafe_code)]`、`PRODUCTION_UNWRAP_EXPECT_COUNT=0`、唯一依赖 `flate2`、`cargo clippy --all-targets -- -D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings` 零警告、`wasm32-unknown-unknown` 零警告、`cargo test` **68/68 全绿**、`release-lite` **1,060 KB**（`1,085,024 bytes` / `1.03 MiB`，严格 `<= 1.15 MB`）、`release` **1.63 MiB**（`1,709,104 bytes`）。

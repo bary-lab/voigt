@@ -11,16 +11,17 @@ use crate::export::{
     attach_submodel_json, harmonic_result_to_json,
     loadcase_envelope_result_to_json, modal_result_to_json, nonlinear_static_result_to_json,
     plastic_result_to_json, prestressed_modal_result_to_json, random_vib_result_to_json,
-    static_result_to_json, thermal_result_to_json, topopt_result_to_json,
-    transient_dynamic_result_to_json, vtu_fields_from_dynamic, vtu_fields_from_envelope,
-    vtu_fields_from_harmonic, vtu_fields_from_modal, vtu_fields_from_plastic,
-    vtu_fields_from_random_vib, vtu_fields_from_static, vtu_fields_from_thermal,
-    write_html_for_executed, write_vtu,
+    response_spectrum_result_to_json, static_result_to_json, thermal_result_to_json,
+    topopt_result_to_json, transient_dynamic_result_to_json, vtu_fields_from_dynamic,
+    vtu_fields_from_envelope, vtu_fields_from_harmonic, vtu_fields_from_modal,
+    vtu_fields_from_plastic, vtu_fields_from_random_vib, vtu_fields_from_spectrum,
+    vtu_fields_from_static, vtu_fields_from_thermal, write_html_for_executed, write_vtu,
 };
 use crate::geometry::{TriMesh, builtin_part};
 use crate::harmonic::evaluate_fatigue;
 use crate::json::{JsonValue, parse_json};
 use crate::material::builtin_materials;
+use crate::math::Vec3;
 use crate::mesh::ElementKind;
 use crate::mesher::{MesherConfig, mesh_parametric_part, mesh_trimesh, volume_mesh_to_trimesh};
 use crate::render::Colormap;
@@ -491,6 +492,13 @@ fn tool_solve(args: &JsonValue) -> Result<JsonValue> {
                     &vtu_fields_from_random_vib(rv),
                 )?;
             }
+            SimulationOutcome::ResponseSpectrum(rs) => {
+                write_vtu(
+                    Path::new(vtu_path),
+                    &exec.mesh,
+                    &vtu_fields_from_spectrum(rs),
+                )?;
+            }
             SimulationOutcome::TopOpt(tp) => {
                 write_vtu(
                     Path::new(vtu_path),
@@ -546,6 +554,9 @@ fn tool_solve(args: &JsonValue) -> Result<JsonValue> {
         }
         SimulationOutcome::RandomVibration(rv) => {
             random_vib_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, rv)
+        }
+        SimulationOutcome::ResponseSpectrum(rs) => {
+            response_spectrum_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, rs)
         }
         SimulationOutcome::TopOpt(tp) => {
             topopt_result_to_json(&exec.spec.name, &exec.material, tp)
@@ -876,6 +887,65 @@ fn tool_render(args: &JsonValue) -> Result<JsonValue> {
                     "{} (PSD 3-SIGMA {:.1} GRMS)",
                     exec.spec.name.to_uppercase(),
                     rv.max_accel_1sigma_g
+                ),
+                &exec.mesh,
+                &exec.material,
+                &dummy,
+                view,
+                cm,
+                None,
+            )?;
+        }
+        SimulationOutcome::ResponseSpectrum(rs) => {
+            let dummy = crate::structural::StaticResult {
+                displacements: rs.nodal_disp_vec.clone(),
+                raw_u: Vec::new(),
+                nodal_stresses: Vec::new(),
+                nodal_von_mises: rs.nodal_von_mises_pa.clone(),
+                element_stresses: Vec::new(),
+                element_von_mises: rs.element_von_mises_pa.clone(),
+                max_displacement: rs.max_disp_m,
+                max_displacement_node: rs.peak_disp_node,
+                max_von_mises: rs.max_von_mises_pa,
+                max_von_mises_node: rs.peak_vm_node,
+                max_von_mises_pos: rs.peak_vm_pos,
+                max_principal_stress: 0.0,
+                min_principal_stress: 0.0,
+                min_safety_factor: rs.min_safety_factor,
+                yield_ratio: if rs.min_safety_factor > 1e-6 {
+                    1.0 / rs.min_safety_factor
+                } else {
+                    0.0
+                },
+                nodal_tsai_wu: None,
+                max_tsai_wu_index: None,
+                min_tsai_wu_fos: None,
+                zz_error_pct: 0.0,
+                element_zz_error_pct: Vec::new(),
+                contact_active_nodes: 0,
+                contact_detached_nodes: 0,
+                contact_iterations: 0,
+                compliance: 0.0,
+                total_volume: 0.0,
+                total_mass_kg: rs.modal_result.total_mass_kg,
+                applied_force_sum: Vec3::ZERO,
+                reaction_force_sum: Vec3::ZERO,
+                applied_moment_sum: Vec3::ZERO,
+                reaction_moment_sum: Vec3::ZERO,
+                anchor_reactions: Vec::new(),
+                assembly_time_ms: 0.0,
+                solve_time_ms: rs.total_time_ms,
+                iterations: rs.mode_responses.len(),
+                relative_residual: 0.0,
+                solver_name: format!("Response Spectrum {}", rs.method.as_str()),
+            };
+            render_static_report_png(
+                Path::new(out_png),
+                &format!(
+                    "{} ({} SPECTRUM, Vb={:.0}N)",
+                    exec.spec.name.to_uppercase(),
+                    rs.method.as_str(),
+                    rs.base_shear_n
                 ),
                 &exec.mesh,
                 &exec.material,

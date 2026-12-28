@@ -3541,3 +3541,209 @@ fn golden_clt_laminate_homogenization_and_fpf_audit() {
     assert!(!resp.contains("\"isError\":true"));
     assert!(resp.contains("laminate_audit") && resp.contains("matrix_tension"));
 }
+
+#[test]
+fn golden_response_spectrum_srss_cqc_and_modal_mass() {
+    use voigt::audit::audit_executed_simulation;
+    use voigt::dsl::{SimulationOutcome, execute_spec, parse_dsl};
+    use voigt::mcp::handle_mcp_message;
+    use voigt::modal::{ModalProblem, solve_modal};
+    use voigt::random_vib::{
+        ResponseSpectrumProblem, STD_GRAVITY, SpectrumCombination, SpectrumPoint, cqc_correlation,
+        solve_response_spectrum,
+    };
+    use voigt::structural::ElasticFoundation;
+    use voigt::wasm_api::{eval_dsl_json, solve_dsl_json};
+
+    // 1. 3-Axis Effective Modal Mass Conservation (Winkler-mounted steel block, 0 hard clamps => 100% free mass!)
+    let steel = lookup_material("Steel_304").unwrap();
+    let block = VolumeMesh::structured_hex8_box(Vec3::ZERO, Vec3::new(0.20, 0.10, 0.20), 2, 2, 2);
+    let bot_faces = block.select_faces(|f| f.centroid.y.abs() < 1e-6 && f.normal.y < -0.5);
+    let mut mp_block = ModalProblem::new(steel.clone(), 6);
+    mp_block
+        .foundations
+        .push(ElasticFoundation::new(bot_faces, 1.0e7, 2.0e6));
+    let mres_block = solve_modal(&block, &mp_block).unwrap();
+    for axis in 0..3 {
+        assert!(
+            mres_block.cumulative_mass_ratios[axis] > 0.99,
+            "Axis {axis} effective modal mass {:.4} should conserve > 99% of free block mass",
+            mres_block.cumulative_mass_ratios[axis]
+        );
+        assert!(mres_block.modal_mass_90pct_pass[axis]);
+    }
+    println!(
+        "[Modal Mass Conservation] 6 modes Winkler block cum_ratios=[{:.4}, {:.4}, {:.4}] (90%_pass={:?})",
+        mres_block.cumulative_mass_ratios[0],
+        mres_block.cumulative_mass_ratios[1],
+        mres_block.cumulative_mass_ratios[2],
+        mres_block.modal_mass_90pct_pass
+    );
+
+    // 2. Flat Acceleration Spectrum (Sa = 10.0 g) Single-Mode Closed-Form Displacement & Base Shear
+    let al = lookup_material("Al6061_T6").unwrap();
+    let beam = VolumeMesh::structured_hex8_box(Vec3::ZERO, Vec3::new(0.40, 0.03, 0.05), 10, 2, 2);
+    let left_nodes = beam.select_nodes(|_, p| p.x.abs() < 1e-9);
+    let flat_10g = vec![
+        SpectrumPoint {
+            freq_hz: 1.0,
+            accel_g: 10.0,
+        },
+        SpectrumPoint {
+            freq_hz: 5000.0,
+            accel_g: 10.0,
+        },
+    ];
+    let mut rs_1m = ResponseSpectrumProblem::new(
+        al.clone(),
+        flat_10g.clone(),
+        Vec3::new(0.0, 1.0, 0.0),
+        0.05,
+        SpectrumCombination::Cqc,
+    );
+    rs_1m.fix_nodes(&left_nodes);
+    rs_1m.num_modes = 1;
+    let res_1m = solve_response_spectrum(&beam, &rs_1m).unwrap();
+    let m1 = &res_1m.modal_result.modes[0];
+    let g1 = m1.participation_factors[1];
+    let sa_ms2 = 10.0 * STD_GRAVITY;
+    let u1_exact = (g1 * sa_ms2 / m1.omega_rad_s.powi(2) * m1.m_norm_scale).abs();
+    let vb1_exact = (g1 * g1) * sa_ms2;
+    let err_u1 = (res_1m.max_disp_m - u1_exact).abs() / u1_exact;
+    let err_vb1 = (res_1m.base_shear_n - vb1_exact).abs() / vb1_exact;
+    println!(
+        "[Spectrum 1-Mode Flat 10g] f1={:.2} Hz | max_u={:.5} mm (exact {:.5}, err={:.5}%) | Vb={:.4} N (exact {:.4}, err={:.5}%)",
+        m1.frequency_hz,
+        res_1m.max_disp_m * 1e3,
+        u1_exact * 1e3,
+        err_u1 * 100.0,
+        res_1m.base_shear_n,
+        vb1_exact,
+        err_vb1 * 100.0
+    );
+    assert!(err_u1 < 1e-3, "1-mode spectral disp err {:.5}% >= 0.1%", err_u1 * 100.0);
+    assert!(err_vb1 < 1e-3, "1-mode base shear err {:.5}% >= 0.1%", err_vb1 * 100.0);
+
+    // 3. Closely-Spaced Symmetric Square-Section Cantilever (45-deg Diagonal Excitation):
+    //    (a) Exact degenerate square 0.04 x 0.04 m -> omega_1 == omega_2 -> rho_12 = 1.00000 EXACT!
+    //        Verify CQC base shear is 100% rotationally invariant (equals Y-axis single-mode base shear)!
+    let sq = VolumeMesh::structured_hex8_box(Vec3::ZERO, Vec3::new(0.40, 0.04, 0.04), 8, 2, 2);
+    let sq_left = sq.select_nodes(|_, p| p.x.abs() < 1e-9);
+    let flat_5g = vec![
+        SpectrumPoint {
+            freq_hz: 1.0,
+            accel_g: 5.0,
+        },
+        SpectrumPoint {
+            freq_hz: 5000.0,
+            accel_g: 5.0,
+        },
+    ];
+    let mut sq_y = ResponseSpectrumProblem::new(
+        al.clone(),
+        flat_5g.clone(),
+        Vec3::new(0.0, 1.0, 0.0),
+        0.05,
+        SpectrumCombination::Cqc,
+    );
+    sq_y.fix_nodes(&sq_left);
+    sq_y.num_modes = 2;
+    let res_sq_y = solve_response_spectrum(&sq, &sq_y).unwrap();
+
+    let mut sq_diag = sq_y.clone();
+    sq_diag.excitation_dir = Vec3::new(0.0, 1.0, 1.0); // 45-deg diagonal
+    let res_sq_cqc = solve_response_spectrum(&sq, &sq_diag).unwrap();
+    let rho_12 = res_sq_cqc.correlation_matrix[0][1];
+    assert!(
+        (rho_12 - 1.0).abs() < 1e-5,
+        "Degenerate symmetric square modes must have CQC rho_12 == 1.00000, got {rho_12:.6}"
+    );
+    assert!((cqc_correlation(100.0, 100.0, 0.05) - 1.0).abs() < 1e-12);
+    let inv_err = (res_sq_cqc.base_shear_n - res_sq_y.base_shear_n).abs() / res_sq_y.base_shear_n;
+    assert!(
+        inv_err < 1e-4,
+        "CQC base shear must be rotationally invariant on degenerate square section (err={:.5}%)",
+        inv_err * 100.0
+    );
+
+    //    (b) Near-symmetric square 0.04000 x 0.04002 m (0.05% split locks pure Y & Z modes cleanly!)
+    //        Under 45-deg diagonal excitation, SRSS under-predicts base shear & corner stress by 1/sqrt(2),
+    //        whereas CQC recovers the exact sqrt(2) = 1.41421 amplification!
+    let near_sq =
+        VolumeMesh::structured_hex8_box(Vec3::ZERO, Vec3::new(0.40, 0.04000, 0.04002), 8, 2, 2);
+    let ns_left = near_sq.select_nodes(|_, p| p.x.abs() < 1e-9);
+    let mut ns_cqc_p = ResponseSpectrumProblem::new(
+        al.clone(),
+        flat_5g.clone(),
+        Vec3::new(0.0, 1.0, 1.0),
+        0.05,
+        SpectrumCombination::Cqc,
+    );
+    ns_cqc_p.fix_nodes(&ns_left);
+    ns_cqc_p.num_modes = 2;
+    let ns_cqc = solve_response_spectrum(&near_sq, &ns_cqc_p).unwrap();
+
+    let mut ns_srss_p = ns_cqc_p.clone();
+    ns_srss_p.method = SpectrumCombination::Srss;
+    let ns_srss = solve_response_spectrum(&near_sq, &ns_srss_p).unwrap();
+
+    let ratio_vb = ns_cqc.base_shear_n / ns_srss.base_shear_n;
+    let ratio_vm = ns_cqc.max_von_mises_pa / ns_srss.max_von_mises_pa;
+    let sqrt2 = std::f64::consts::SQRT_2;
+    let err_ratio_vb = (ratio_vb - sqrt2).abs() / sqrt2;
+    let err_ratio_vm = (ratio_vm - sqrt2).abs() / sqrt2;
+    println!(
+        "[Spectrum CQC vs SRSS 45-deg] rho_12={:.6} | Vb_CQC/Vb_SRSS={:.5} (exact sqrt(2)={:.5}, err={:.4}%) | VM_CQC/VM_SRSS={:.5} (err={:.4}%)",
+        ns_cqc.correlation_matrix[0][1],
+        ratio_vb,
+        sqrt2,
+        err_ratio_vb * 100.0,
+        ratio_vm,
+        err_ratio_vm * 100.0
+    );
+    assert!(err_ratio_vb < 2e-3, "CQC/SRSS base shear ratio err {:.4}%", err_ratio_vb * 100.0);
+    assert!(err_ratio_vm < 5e-3, "CQC/SRSS corner stress ratio err {:.4}%", err_ratio_vm * 100.0);
+
+    // 4. End-to-End `.vgt` DSL `spectrum(...)` + JSON + WASM API + MCP + 90% modal mass audit!
+    let dsl_spec = r#"model "seismic_cantilever_cqc" {
+  geometry: box(400mm, 30mm, 40mm)
+  mesh: hex8(size=20mm)
+  material: Al6061_T6
+  fix(face="left")
+  spectrum(dir=[0, 0, 1], damping=0.05, method=cqc, modes=4, points=[[10, 2.0], [100, 10.0], [1000, 10.0]])
+}"#;
+    let exec = execute_spec(parse_dsl(dsl_spec).unwrap(), None).unwrap();
+    match &exec.outcome {
+        SimulationOutcome::ResponseSpectrum(rs) => {
+            assert_eq!(rs.method, SpectrumCombination::Cqc);
+            assert!(rs.base_shear_n > 0.0 && rs.max_von_mises_pa > 0.0);
+            assert!(rs.cumulative_dir_mass_ratio > 0.60);
+        }
+        _ => panic!("Expected ResponseSpectrum outcome"),
+    }
+    let audit = audit_executed_simulation(&exec);
+    // 4 modes on a cantilever captures ~80% < 90% => MODAL_MASS_INSUFFICIENT should trigger!
+    assert!(
+        audit
+            .recommendations
+            .iter()
+            .any(|r| r.category == "MODAL_MASS_INSUFFICIENT")
+    );
+
+    let s_json = solve_dsl_json(dsl_spec);
+    assert!(s_json.contains("\"ok\":true") && s_json.contains("\"response_spectrum\""));
+    assert!(s_json.contains("\"base_shear_n\"") && s_json.contains("\"CQC\""));
+    let e_json = eval_dsl_json(dsl_spec);
+    assert!(e_json.contains("\"ok\":true") && e_json.contains("\"MODAL_MASS_INSUFFICIENT\""));
+
+    let escaped = dsl_spec
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n");
+    let req = format!(
+        r#"{{"jsonrpc":"2.0","id":99,"method":"tools/call","params":{{"name":"voigt_eval","arguments":{{"dsl":"{escaped}"}}}}}}"#
+    );
+    let resp = handle_mcp_message(&req).unwrap().to_json_string();
+    assert!(!resp.contains("\"isError\":true"));
+    assert!(resp.contains("response_spectrum") && resp.contains("base_shear_n"));
+}

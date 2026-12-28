@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use crate::dsl::{AdaptiveStep, DslStatement, ExecutedSimulation, SimulationOutcome, SolveSpec};
 use crate::dynamics::TransientDynamicResult;
-use crate::export::laminate_audit_to_json;
+use crate::export::{laminate_audit_to_json, response_spectrum_summary_json};
 use crate::geometry::NamedHole;
 use crate::harmonic::{FatigueResult, HarmonicResult, evaluate_fatigue};
 use crate::json::JsonValue;
@@ -11,7 +11,7 @@ use crate::math::Vec3;
 use crate::mesh::VolumeMesh;
 use crate::modal::{ModalResult, PrestressedModalResult};
 use crate::plastic::PlasticResult;
-use crate::random_vib::RandomVibResult;
+use crate::random_vib::{RandomVibResult, ResponseSpectrumResult};
 use crate::structural::{
     AnchorReaction, LoadcaseEnvelopeResult, StaticResult, StressLinearizationResult,
 };
@@ -106,6 +106,8 @@ pub struct EngineeringAudit {
     pub stress_linearization: Vec<StressLinearizationResult>,
     pub bolt_joints: Vec<BoltJointAudit>,
     pub laminate_audit: Option<LaminateAudit>,
+    pub modal_mass_ratios_xyz: Option<[f64; 3]>,
+    pub response_spectrum: Option<Box<ResponseSpectrumResult>>,
     pub hotspots: Vec<HotspotInfo>,
     pub recommendations: Vec<RedesignAction>,
     pub material_alternatives: Vec<MaterialAlternative>,
@@ -303,6 +305,18 @@ impl EngineeringAudit {
         if let Some(ref la) = self.laminate_audit {
             m.insert("laminate_audit".into(), laminate_audit_to_json(la));
         }
+        if let Some(mr) = self.modal_mass_ratios_xyz {
+            m.insert(
+                "cumulative_modal_mass_ratios_xyz".into(),
+                JsonValue::Array(mr.iter().map(|&v| JsonValue::Number(r4(v))).collect()),
+            );
+        }
+        if let Some(ref rs) = self.response_spectrum {
+            m.insert(
+                "response_spectrum".into(),
+                response_spectrum_summary_json(rs),
+            );
+        }
 
         let hs: Vec<JsonValue> = self
             .hotspots
@@ -443,6 +457,13 @@ pub fn audit_executed_simulation(exec: &ExecutedSimulation) -> EngineeringAudit 
                 _ => 1.5,
             };
             audit_random_vibration(&exec.spec.name, rv, target)
+        }
+        SimulationOutcome::ResponseSpectrum(rs) => {
+            let target = match exec.spec.solve {
+                SolveSpec::ResponseSpectrum { target_fos, .. } => target_fos,
+                _ => 1.5,
+            };
+            audit_response_spectrum(&exec.spec.name, rs, target)
         }
         SimulationOutcome::TopOpt(top) => audit_static(
             &format!("{}_topopt", exec.spec.name),
@@ -910,6 +931,8 @@ pub fn audit_static(
         stress_linearization: Vec::new(),
         bolt_joints: Vec::new(),
         laminate_audit: None,
+        modal_mass_ratios_xyz: None,
+        response_spectrum: None,
         hotspots,
         recommendations: recs,
         material_alternatives: alts,
@@ -1086,6 +1109,8 @@ pub fn audit_thermal(
         stress_linearization: Vec::new(),
         bolt_joints: Vec::new(),
         laminate_audit: None,
+        modal_mass_ratios_xyz: None,
+        response_spectrum: None,
         hotspots,
         recommendations: recs,
         material_alternatives: Vec::new(),
@@ -1164,6 +1189,29 @@ pub fn audit_modal(
         }
     }
 
+    let max_cum_mass = modal
+        .cumulative_mass_ratios
+        .iter()
+        .copied()
+        .fold(0.0_f64, f64::max);
+    if max_cum_mass < 0.90 {
+        recs.push(RedesignAction {
+            category: "MODAL_MASS_INSUFFICIENT".into(),
+            priority: "RECOMMENDED".into(),
+            summary: format!(
+                "Cumulative effective modal mass ({:.1}% X / {:.1}% Y / {:.1}% Z) is below 90% NASA-STD-7002 / ASCE 7 threshold",
+                modal.cumulative_mass_ratios[0] * 100.0,
+                modal.cumulative_mass_ratios[1] * 100.0,
+                modal.cumulative_mass_ratios[2] * 100.0
+            ),
+            quantitative_detail: format!(
+                "Increase extracted mode count beyond {} (e.g. modes={}) to capture >= 90% effective modal mass along active excitation axes.",
+                modal.modes.len(),
+                (modal.modes.len() * 2).max(12)
+            ),
+        });
+    }
+
     EngineeringAudit {
         model_name: model_name.into(),
         analysis: "modal".into(),
@@ -1194,6 +1242,8 @@ pub fn audit_modal(
         stress_linearization: Vec::new(),
         bolt_joints: Vec::new(),
         laminate_audit: None,
+        modal_mass_ratios_xyz: Some(modal.cumulative_mass_ratios),
+        response_spectrum: None,
         hotspots: Vec::new(),
         recommendations: recs,
         material_alternatives: Vec::new(),
@@ -1263,6 +1313,8 @@ pub fn audit_harmonic(model_name: &str, hm: &HarmonicResult) -> EngineeringAudit
         stress_linearization: Vec::new(),
         bolt_joints: Vec::new(),
         laminate_audit: None,
+        modal_mass_ratios_xyz: None,
+        response_spectrum: None,
         hotspots: Vec::new(),
         recommendations: recs,
         material_alternatives: Vec::new(),
@@ -1340,6 +1392,8 @@ pub fn audit_transient_dynamic(
         stress_linearization: Vec::new(),
         bolt_joints: Vec::new(),
         laminate_audit: None,
+        modal_mass_ratios_xyz: None,
+        response_spectrum: None,
         hotspots: vec![HotspotInfo {
             rank: 1,
             value: td.peak_von_mises_pa * 1e-6,
@@ -1434,6 +1488,8 @@ pub fn audit_random_vibration(
         stress_linearization: Vec::new(),
         bolt_joints: Vec::new(),
         laminate_audit: None,
+        modal_mass_ratios_xyz: None,
+        response_spectrum: None,
         hotspots: vec![HotspotInfo {
             rank: 1,
             value: rv.max_vm_3sigma_pa * 1e-6,
@@ -1500,6 +1556,119 @@ pub fn audit_loadcase_envelope(
     a.max_displacement_mm = Some(env.envelope_max_displacement * 1e3);
     a.governing_loadcase = Some(env.governing_loadcase.clone());
     a
+}
+
+/// Deterministic Seismic / Aerospace Shock Response Spectrum (`SRSS` / `CQC`) Engineering Audit.
+pub fn audit_response_spectrum(
+    model_name: &str,
+    rs: &ResponseSpectrumResult,
+    target_fos: f64,
+) -> EngineeringAudit {
+    let fos = rs.min_safety_factor;
+    let f1 = rs
+        .modal_result
+        .modes
+        .first()
+        .map(|m| m.frequency_hz)
+        .unwrap_or(0.0);
+    let mut verdict = if fos >= target_fos {
+        AuditVerdict::Pass
+    } else if fos >= 1.0 {
+        AuditVerdict::Warning
+    } else {
+        AuditVerdict::Fail
+    };
+    let mut score = match verdict {
+        AuditVerdict::Pass => 95,
+        AuditVerdict::Warning => 72,
+        AuditVerdict::Fail => 30,
+    };
+    let mut recs = Vec::new();
+    if !rs.modal_mass_90pct_pass {
+        if verdict == AuditVerdict::Pass {
+            verdict = AuditVerdict::Warning;
+            score = score.min(78);
+        }
+        recs.push(RedesignAction {
+            category: "MODAL_MASS_INSUFFICIENT".into(),
+            priority: "RECOMMENDED".into(),
+            summary: format!(
+                "Directional cumulative effective modal mass is {:.1}% (< 90% NASA-STD-7002 / ASCE 7 requirement)",
+                rs.cumulative_dir_mass_ratio * 100.0
+            ),
+            quantitative_detail: format!(
+                "Increase modes beyond {} (e.g. modes={}) so >= 90% of structural mass participates along excitation direction.",
+                rs.mode_responses.len(),
+                (rs.mode_responses.len() * 2).max(12)
+            ),
+        });
+    }
+    if fos < target_fos {
+        recs.push(RedesignAction {
+            category: "RESPONSE_SPECTRUM".into(),
+            priority: if fos < 1.0 { "CRITICAL" } else { "RECOMMENDED" }.into(),
+            summary: format!(
+                "{} spectral peak Von Mises {:.1} MPa (FoS {:.2}x < {:.1}x), base shear {:.1} N",
+                rs.method.as_str(),
+                rs.max_von_mises_pa * 1e-6,
+                fos,
+                target_fos,
+                rs.base_shear_n
+            ),
+            quantitative_detail: format!(
+                "Peak response displacement {:.3} mm (f1={:.1} Hz, zeta={:.3}). Stiffen primary load path or add structural damping.",
+                rs.max_disp_m * 1e3,
+                f1,
+                rs.damping_ratio
+            ),
+        });
+    }
+
+    EngineeringAudit {
+        model_name: model_name.into(),
+        analysis: "response_spectrum".into(),
+        verdict,
+        score_0_100: score,
+        target_safety_factor: target_fos,
+        min_safety_factor: Some(fos),
+        yield_ratio: if fos > 1e-6 { Some(1.0 / fos) } else { None },
+        max_von_mises_mpa: Some(rs.max_von_mises_pa * 1e-6),
+        max_displacement_mm: Some(rs.max_disp_m * 1e3),
+        stress_concentration_est: None,
+        zz_error_pct: None,
+        max_tsai_wu_index: None,
+        max_eq_plastic_strain: None,
+        plastic_zone_pct: None,
+        max_green_strain: None,
+        harmonic_peak_freq_hz: None,
+        harmonic_peak_q: None,
+        fatigue: None,
+        adaptive_history: Vec::new(),
+        max_temp_c: None,
+        thermal_margin_c: None,
+        first_natural_freq_hz: Some(f1),
+        reactions: Vec::new(),
+        equilibrium_force_residual_n: None,
+        equilibrium_moment_residual_nm: None,
+        governing_loadcase: None,
+        stress_linearization: Vec::new(),
+        bolt_joints: Vec::new(),
+        laminate_audit: None,
+        modal_mass_ratios_xyz: Some(rs.modal_result.cumulative_mass_ratios),
+        response_spectrum: Some(Box::new(rs.clone())),
+        hotspots: vec![HotspotInfo {
+            rank: 1,
+            value: rs.max_von_mises_pa * 1e-6,
+            unit: "MPa".into(),
+            position_mm: [
+                rs.peak_vm_pos.x * 1e3,
+                rs.peak_vm_pos.y * 1e3,
+                rs.peak_vm_pos.z * 1e3,
+            ],
+        }],
+        recommendations: recs,
+        material_alternatives: Vec::new(),
+    }
 }
 
 /// Evaluate cylindrical bolt/pin holes for bearing stress (`sigma_b = F / (D * t)`) and
@@ -1793,6 +1962,7 @@ fn outcome_mass_kg(exec: &ExecutedSimulation) -> f64 {
         SimulationOutcome::Harmonic(hm) => hm.total_mass_kg,
         SimulationOutcome::TransientDynamic(td) => td.total_mass_kg,
         SimulationOutcome::RandomVibration(rv) => rv.total_mass_kg,
+        SimulationOutcome::ResponseSpectrum(rs) => rs.modal_result.total_mass_kg,
         SimulationOutcome::TopOpt(tp) => tp.optimized_static.total_mass_kg,
         SimulationOutcome::Thermal(_) => {
             crate::element::audit_mesh_quality(&exec.mesh).total_volume * exec.material.density

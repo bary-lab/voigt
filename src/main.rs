@@ -16,11 +16,11 @@ use voigt::export::{
     attach_submodel_json, harmonic_result_to_json,
     loadcase_envelope_result_to_json, modal_result_to_json, nonlinear_static_result_to_json,
     plastic_result_to_json, prestressed_modal_result_to_json, random_vib_result_to_json,
-    static_result_to_json, thermal_result_to_json, topopt_result_to_json,
-    transient_dynamic_result_to_json, vtu_fields_from_dynamic, vtu_fields_from_envelope,
-    vtu_fields_from_harmonic, vtu_fields_from_modal, vtu_fields_from_plastic,
-    vtu_fields_from_random_vib, vtu_fields_from_static, vtu_fields_from_thermal,
-    write_html_for_executed, write_vtu,
+    response_spectrum_result_to_json, static_result_to_json, thermal_result_to_json,
+    topopt_result_to_json, transient_dynamic_result_to_json, vtu_fields_from_dynamic,
+    vtu_fields_from_envelope, vtu_fields_from_harmonic, vtu_fields_from_modal,
+    vtu_fields_from_plastic, vtu_fields_from_random_vib, vtu_fields_from_spectrum,
+    vtu_fields_from_static, vtu_fields_from_thermal, write_html_for_executed, write_vtu,
 };
 use voigt::geometry::{TriMesh, builtin_part};
 use voigt::harmonic::evaluate_fatigue;
@@ -522,6 +522,23 @@ fn run_cli() -> Result<()> {
                         write_vtu(Path::new(p), &exec.mesh, &vtu_fields_from_random_vib(rv))?;
                     }
                     random_vib_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, rv)
+                }
+                SimulationOutcome::ResponseSpectrum(rs) => {
+                    println!(
+                        "  [Response Spectrum {}] base_shear={:.1} N | max_disp={:.3} mm | max_VM={:.2} MPa | FoS={:.2}x | modal_mass={:.1}% (90%={}) ({:.1} ms)",
+                        rs.method.as_str(),
+                        rs.base_shear_n,
+                        rs.max_disp_m * 1e3,
+                        rs.max_von_mises_pa * 1e-6,
+                        rs.min_safety_factor,
+                        rs.cumulative_dir_mass_ratio * 100.0,
+                        rs.modal_mass_90pct_pass,
+                        rs.total_time_ms
+                    );
+                    if let Some(ref p) = out_vtu {
+                        write_vtu(Path::new(p), &exec.mesh, &vtu_fields_from_spectrum(rs))?;
+                    }
+                    response_spectrum_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, rs)
                 }
                 SimulationOutcome::TopOpt(tp) => {
                     println!(
