@@ -435,6 +435,25 @@ fn tool_solve(args: &JsonValue) -> Result<JsonValue> {
     Ok(executed_simulation_to_json(&exec))
 }
 
+#[inline(never)]
+fn render_thermal_fallback(
+    path: &Path,
+    title: &str,
+    mesh: &crate::mesh::VolumeMesh,
+    mat: &crate::material::Material,
+    th: &crate::thermal::ThermalResult,
+    view: ViewAngle,
+) -> Result<()> {
+    let mut dummy = crate::structural::StaticProblem::new(mat.clone());
+    dummy.fix_nodes(&mesh.select_nodes(|_, p| (p.y - mesh.bbox().min.y).abs() < 1e-4));
+    dummy.loads.push(crate::structural::StructuralLoad::ThermalField {
+        nodal_temp_c: th.temperatures_c.clone(),
+        ref_temp_c: th.min_temp_c,
+    });
+    let st = crate::structural::solve_static(mesh, &dummy)?;
+    render_thermal_coupled_png(path, title, mesh, mat, th, &st, view)
+}
+
 fn tool_render(args: &JsonValue) -> Result<JsonValue> {
     let dsl = args
         .get("dsl")
@@ -554,44 +573,23 @@ fn tool_render(args: &JsonValue) -> Result<JsonValue> {
                     view,
                 )?;
             } else {
-                let mut dummy = crate::structural::StaticProblem::new(exec.material.clone());
-                dummy.fix_nodes(&exec.mesh.select_nodes(|_, p| {
-                    (p.y - exec.mesh.bbox().min.y).abs() < 1e-4
-                }));
-                dummy.loads.push(crate::structural::StructuralLoad::ThermalField {
-                    nodal_temp_c: et.thermal_result.temperatures_c.clone(),
-                    ref_temp_c: et.thermal_result.min_temp_c,
-                });
-                let st = crate::structural::solve_static(&exec.mesh, &dummy)?;
-                render_thermal_coupled_png(
+                render_thermal_fallback(
                     path,
                     &exec.spec.name.to_uppercase(),
                     &exec.mesh,
                     &exec.material,
                     &et.thermal_result,
-                    &st,
                     view,
                 )?;
             }
         }
         SimulationOutcome::Thermal(th) => {
-            // Render pure thermal by reusing static zero-stress wrapper or direct thermal contour
-            let mut dummy = crate::structural::StaticProblem::new(exec.material.clone());
-            dummy.fix_nodes(&exec.mesh.select_nodes(|_, p| {
-                (p.y - exec.mesh.bbox().min.y).abs() < 1e-4
-            }));
-            dummy.loads.push(crate::structural::StructuralLoad::ThermalField {
-                nodal_temp_c: th.temperatures_c.clone(),
-                ref_temp_c: 25.0,
-            });
-            let st = crate::structural::solve_static(&exec.mesh, &dummy)?;
-            render_thermal_coupled_png(
+            render_thermal_fallback(
                 path,
                 &exec.spec.name.to_uppercase(),
                 &exec.mesh,
                 &exec.material,
                 th,
-                &st,
                 view,
             )?;
         }
@@ -646,18 +644,39 @@ fn tool_render(args: &JsonValue) -> Result<JsonValue> {
                 iterations: ac.subspace_iters,
                 relative_residual: 0.0,
             };
-            let mut dummy = crate::structural::StaticProblem::new(exec.material.clone());
-            dummy.fix_nodes(&exec.mesh.select_nodes(|_, p| {
-                (p.y - exec.mesh.bbox().min.y).abs() < 1e-4
-            }));
-            let st = crate::structural::solve_static(&exec.mesh, &dummy)?;
-            render_thermal_coupled_png(
+            render_thermal_fallback(
                 path,
                 &format!("{} (ACOUSTIC MODE 1)", exec.spec.name.to_uppercase()),
                 &exec.mesh,
                 &exec.material,
                 &th_dummy,
-                &st,
+                view,
+            )?;
+        }
+        SimulationOutcome::PortStiffness(ps) => {
+            let mag: Vec<f64> = ps.unit_displacements[2].iter().map(|d| d.norm()).collect();
+            let max_m = mag.iter().copied().fold(0.0_f64, f64::max).max(1e-12);
+            let th_dummy = crate::thermal::ThermalResult {
+                temperatures_c: mag,
+                min_temp_c: 0.0,
+                max_temp_c: max_m,
+                avg_temp_c: 0.5 * max_m,
+                max_temp_node: 0,
+                max_temp_pos: ps.port_centroid_m,
+                total_heat_in_w: 0.0,
+                total_heat_convected_w: 0.0,
+                total_heat_radiated_w: 0.0,
+                assembly_time_ms: ps.assembly_time_ms,
+                solve_time_ms: ps.solve_time_ms,
+                iterations: 6,
+                relative_residual: 0.0,
+            };
+            render_thermal_fallback(
+                path,
+                &format!("{} (6-DOF PORT)", exec.spec.name.to_uppercase()),
+                &exec.mesh,
+                &exec.material,
+                &th_dummy,
                 view,
             )?;
         }

@@ -4850,3 +4850,138 @@ fn golden_3d_acoustic_helmholtz_cavity_modes() {
     assert!(!resp.contains("\"isError\":true"));
     assert!(resp.contains("acoustic_helmholtz") && resp.contains("wavelength_m"));
 }
+
+/// Golden Benchmark 36 (v3.6.16): 6-DOF Superelement Port Compliance & Stiffness Matrix
+/// (`C_6x6`, `K_6x6 = C^-1`, Maxwell-Betti Reciprocity, Timoshenko Cantilever + DSL/WASM/MCP).
+///
+/// Exact Timoshenko cantilever analytical port compliances (L=0.40m, W=0.04m, H=0.03m, Al6061_T6):
+/// - Axial stiffness: K_xx = E * A / L (< 0.5% error)
+/// - Transverse bending compliance: C_zz = L^3 / (3 * E * I_y) + L / (kappa * G * A) (< 1.5% error)
+/// - Tip moment rotation compliance: C_{ry, My} = L / (E * I_y) (< 1.5% error)
+/// - Bending-shear coupling: |C_{z, My}| = |C_{ry, Fz}| = L^2 / (2 * E * I_y) (< 1.5% error)
+/// - Maxwell-Betti symmetry ||C - C^T||_F / ||C||_F < 1e-8 and ||K * C - I_6||_F < 1e-10!
+#[test]
+fn golden_6dof_superelement_compliance_matrix() {
+    use voigt::dsl::{SimulationOutcome, execute_spec, parse_dsl};
+    use voigt::mcp::handle_mcp_message;
+    use voigt::structural::{PortStiffnessProblem, solve_port_stiffness};
+    use voigt::wasm_api::{eval_dsl_json, export_html_viewer, solve_dsl_json};
+
+    let mat = lookup_material("Al6061_T6").unwrap();
+    let e = mat.youngs_modulus;
+    let nu = mat.poissons_ratio;
+    let g = e / (2.0 * (1.0 + nu));
+    let (l, w, h) = (0.72_f64, 0.03_f64, 0.03_f64);
+    let area = w * h;
+    let iy = w * h.powi(3) / 12.0; // bending in X-Z plane (about Y axis)
+    let kappa = 10.0 * (1.0 + nu) / (12.0 + 11.0 * nu); // Cowper shear correction factor (~0.850)
+
+    let k_xx_ex = e * area / l;
+    let c_zz_ex = l.powi(3) / (3.0 * e * iy) + l / (kappa * g * area);
+    let c_ry_ex = l / (e * iy);
+    let c_z_my_ex = l * l / (2.0 * e * iy);
+
+    for (label, mesh) in [
+        (
+            "HEX8",
+            VolumeMesh::structured_hex8_box(Vec3::ZERO, Vec3::new(l, w, h), 24, 2, 2),
+        ),
+        (
+            "TET10",
+            VolumeMesh::structured_tet10_box(Vec3::ZERO, Vec3::new(l, w, h), 18, 2, 2),
+        ),
+    ] {
+        let fixed = mesh.select_nodes(|_, p| p.x.abs() < 1e-9);
+        let right_faces = mesh.select_faces(|f| (f.centroid.x - l).abs() < 1e-6 && f.normal.x > 0.5);
+        let mut prob = PortStiffnessProblem::new(mat.clone(), "right", right_faces);
+        prob.fix_nodes(&fixed);
+        let res = solve_port_stiffness(&mesh, &prob).unwrap();
+
+        let c = &res.compliance_6x6;
+        let k_xx_fem = 1.0 / c[0][0];
+        let c_zz_fem = c[2][2];
+        let c_ry_fem = c[4][4];
+        let c_z_my_fem = c[2][4].abs();
+        let c_ry_fz_fem = c[4][2].abs();
+
+        let err_kxx = (k_xx_fem - k_xx_ex).abs() / k_xx_ex;
+        let err_czz = (c_zz_fem - c_zz_ex).abs() / c_zz_ex;
+        let err_cry = (c_ry_fem - c_ry_ex).abs() / c_ry_ex;
+        let err_coup = (c_z_my_fem - c_z_my_ex).abs() / c_z_my_ex;
+
+        println!(
+            "[6-DOF Port {label}] K_xx={:.3e} N/m (ex {:.3e}, err={:.3}%) | C_zz={:.4e} (ex {:.4e}, err={:.3}%) | C_ry={:.4e} (ex {:.4e}, err={:.3}%) | |C_zMy|={:.4e} (ex {:.4e}, err={:.3}%) | recip={:.2e} | inv={:.2e}",
+            k_xx_fem,
+            k_xx_ex,
+            err_kxx * 100.0,
+            c_zz_fem,
+            c_zz_ex,
+            err_czz * 100.0,
+            c_ry_fem,
+            c_ry_ex,
+            err_cry * 100.0,
+            c_z_my_fem,
+            c_z_my_ex,
+            err_coup * 100.0,
+            res.reciprocity_rel_err,
+            res.inversion_residual
+        );
+
+        assert!(err_kxx < 0.005, "{label} K_xx err {:.3}% >= 0.5%", err_kxx * 100.0);
+        assert!(err_czz < 0.015, "{label} C_zz err {:.3}% >= 1.5%", err_czz * 100.0);
+        assert!(err_cry < 0.015, "{label} C_ry err {:.3}% >= 1.5%", err_cry * 100.0);
+        assert!(err_coup < 0.015, "{label} C_zMy err {:.3}% >= 1.5%", err_coup * 100.0);
+        assert!((c_z_my_fem - c_ry_fz_fem).abs() / c_z_my_ex < 1e-12);
+        assert!(
+            res.reciprocity_rel_err < 1e-8,
+            "{label} Maxwell-Betti reciprocity {:.2e} >= 1e-8",
+            res.reciprocity_rel_err
+        );
+        assert!(
+            res.inversion_residual < 1e-10,
+            "{label} K*C - I residual {:.2e} >= 1e-10",
+            res.inversion_residual
+        );
+    }
+
+    // End-to-End `.vgt` DSL (`solve: stiffness(face="right")`) + WASM API + Zero-CDN HTML5 + MCP!
+    let dsl_ps = r#"model "robot_wrist_superelement" {
+  geometry: box(400mm, 40mm, 30mm)
+  mesh: hex8(size=20mm)
+  material: Al6061_T6
+  fix(face="left")
+  solve: stiffness(face="right")
+}"#;
+    let exec = execute_spec(parse_dsl(dsl_ps).unwrap(), None).unwrap();
+    match &exec.outcome {
+        SimulationOutcome::PortStiffness(ps) => {
+            assert_eq!(ps.port_name, "right");
+            assert!(ps.reciprocity_rel_err < 1e-8);
+            assert!(ps.direct_stiffness_n_per_mm[0] > ps.direct_stiffness_n_per_mm[2]);
+        }
+        _ => panic!("Expected SimulationOutcome::PortStiffness"),
+    }
+
+    let s_json = solve_dsl_json(dsl_ps);
+    assert!(s_json.contains("\"ok\":true") && s_json.contains("\"port_stiffness_6dof\""));
+    assert!(s_json.contains("\"compliance_6x6\"") && s_json.contains("\"stiffness_6x6\""));
+    assert!(s_json.contains("\"direct_stiffness_n_per_mm\"") && s_json.contains("\"reciprocity_error\""));
+
+    let e_json = eval_dsl_json(dsl_ps);
+    assert!(e_json.contains("\"ok\":true") && e_json.contains("\"port_stiffness\""));
+
+    let html = export_html_viewer(dsl_ps).unwrap();
+    assert!(html.contains("6-DOF Superelement Port") && html.contains("K_direct"));
+    assert!(!html.contains("https://") && !html.contains("http://"));
+
+    let escaped = dsl_ps
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n");
+    let req = format!(
+        r#"{{"jsonrpc":"2.0","id":160,"method":"tools/call","params":{{"name":"voigt_eval","arguments":{{"dsl":"{escaped}"}}}}}}"#
+    );
+    let resp = handle_mcp_message(&req).unwrap().to_json_string();
+    assert!(!resp.contains("\"isError\":true"));
+    assert!(resp.contains("port_stiffness") && resp.contains("rotational_stiffness_nm_per_deg"));
+}

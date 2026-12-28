@@ -18,7 +18,8 @@ use crate::plastic::{CreepResult, PlasticResult};
 use crate::random_vib::{RandomVibResult, ResponseSpectrumResult};
 use crate::report_gfx::auto_deform_scale;
 use crate::structural::{
-    LoadcaseEnvelopeResult, StaticResult, StressLinearizationResult, SubmodelResult,
+    LoadcaseEnvelopeResult, PortStiffnessResult, StaticResult, StressLinearizationResult,
+    SubmodelResult,
 };
 use crate::thermal::{ElectroThermalResult, ThermalResult};
 use crate::topopt::TopOptResult;
@@ -356,6 +357,19 @@ pub fn vtu_fields_from_acoustic(ac: &AcousticResult) -> VtuFields {
             format!("AcousticPressure_Mode{}", m.mode_index),
             m.pressures.clone(),
         ));
+    }
+    f
+}
+
+/// Build VTU field bundle from a 6-DOF Superelement Port Stiffness solve (6 unit-load fields).
+pub fn vtu_fields_from_port_stiffness(ps: &PortStiffnessResult) -> VtuFields {
+    const LABELS: [&str; 6] = ["Fx", "Fy", "Fz", "Mx", "My", "Mz"];
+    let mut f = VtuFields::default();
+    for (lbl, u_vec) in LABELS.iter().zip(ps.unit_displacements.iter()) {
+        let mag: Vec<f64> = u_vec.iter().map(|d| d.norm()).collect();
+        f.point_scalars.push((format!("Unit_{lbl}_DispMag"), mag));
+        f.point_vectors
+            .push((format!("Unit_{lbl}_DispVec"), u_vec.clone()));
     }
     f
 }
@@ -1798,6 +1812,42 @@ pub fn format_html_for_executed(exec: &ExecutedSimulation) -> String {
             };
             format_html_viewer(&exec.mesh, &p_field, None, &meta)
         }
+        SimulationOutcome::PortStiffness(ps) => {
+            // Show unit Fz (or weakest axis) bending deformation mode in the 3D viewer!
+            let u_show = &ps.unit_displacements[2];
+            let mag_mm: Vec<f64> = u_show.iter().map(|d| d.norm() * 1e3).collect();
+            let max_d = u_show.iter().map(|d| d.norm()).fold(0.0_f64, f64::max);
+            let meta = HtmlViewerMeta {
+                title,
+                analysis: format!("6-DOF Superelement Port '{}'", ps.port_name),
+                material: mat_id,
+                field_name: "Unit Fz Compliance".into(),
+                unit: "mm/N".into(),
+                min_val: 0.0,
+                max_val: (max_d * 1e3).max(1e-9),
+                fos: None,
+                zz_error_pct: None,
+                max_disp_mm: max_d * 1e3,
+                hotspot_mm: [
+                    ps.port_centroid_m.x * 1e3,
+                    ps.port_centroid_m.y * 1e3,
+                    ps.port_centroid_m.z * 1e3,
+                ],
+                default_deform_scale: auto_deform_scale(&exec.mesh, max_d),
+                solver: ps.solver_name.clone(),
+                extra_kpi: Some((
+                    "K_direct [N/mm]".into(),
+                    format!(
+                        "{:.0} / {:.0} / {:.0}",
+                        ps.direct_stiffness_n_per_mm[0],
+                        ps.direct_stiffness_n_per_mm[1],
+                        ps.direct_stiffness_n_per_mm[2]
+                    ),
+                )),
+                extra_svg: None,
+            };
+            format_html_viewer(&exec.mesh, &mag_mm, Some(u_show), &meta)
+        }
         SimulationOutcome::PrestressedModal(pm) => {
             let m1 = &pm.prestressed_modal.modes[0];
             let mag: Vec<f64> = m1.displacements.iter().map(|d| d.norm()).collect();
@@ -2313,6 +2363,80 @@ pub fn acoustic_result_to_json(
     JsonValue::Object(m)
 }
 
+/// Compact structured JSON summary for a 6-DOF Superelement Port Compliance & Stiffness solve.
+pub fn port_stiffness_summary_json(ps: &PortStiffnessResult) -> JsonValue {
+    let mat6 = |a: &[[f64; 6]; 6]| -> JsonValue {
+        JsonValue::Array(
+            a.iter()
+                .map(|row| JsonValue::Array(row.iter().map(|&v| JsonValue::Number(v)).collect()))
+                .collect(),
+        )
+    };
+    let arr3 = |v: [f64; 3]| -> JsonValue {
+        JsonValue::Array(v.iter().map(|&x| JsonValue::Number(round4(x))).collect())
+    };
+    let mut m = BTreeMap::new();
+    j_str(&mut m, "port", &ps.port_name);
+    j_val(
+        &mut m,
+        "port_centroid_mm",
+        arr3([
+            ps.port_centroid_m.x * 1e3,
+            ps.port_centroid_m.y * 1e3,
+            ps.port_centroid_m.z * 1e3,
+        ]),
+    );
+    j_r6(&mut m, "port_area_m2", ps.port_area_m2);
+    j_num(&mut m, "port_nodes", ps.port_node_count as f64);
+    j_val(&mut m, "compliance_6x6", mat6(&ps.compliance_6x6));
+    j_val(&mut m, "stiffness_6x6", mat6(&ps.stiffness_6x6));
+    j_val(
+        &mut m,
+        "direct_stiffness_n_per_mm",
+        arr3(ps.direct_stiffness_n_per_mm),
+    );
+    j_val(
+        &mut m,
+        "rotational_stiffness_nm_per_deg",
+        arr3(ps.rotational_stiffness_nm_per_deg),
+    );
+    j_r4(
+        &mut m,
+        "min_trans_stiffness_n_per_mm",
+        ps.min_trans_stiffness_n_per_mm,
+    );
+    j_val(
+        &mut m,
+        "min_trans_stiffness_dir",
+        arr3(ps.min_trans_stiffness_dir),
+    );
+    j_num(&mut m, "reciprocity_error", ps.reciprocity_rel_err);
+    j_num(&mut m, "inversion_residual", ps.inversion_residual);
+    JsonValue::Object(m)
+}
+
+/// Full JSON report for a 6-DOF Superelement Port Stiffness solve.
+pub fn port_stiffness_result_to_json(
+    model_name: &str,
+    mesh: &VolumeMesh,
+    mat: &Material,
+    ps: &PortStiffnessResult,
+) -> JsonValue {
+    let mut m = BTreeMap::new();
+    j_str(&mut m, "schema", "voigt.report.v1");
+    j_str(&mut m, "analysis", "port_stiffness_6dof");
+    j_str(&mut m, "model", model_name);
+    j_str(&mut m, "material", &mat.id);
+    j_num(&mut m, "nodes", mesh.num_nodes() as f64);
+    j_num(&mut m, "elements", mesh.num_elements() as f64);
+    j_r6(&mut m, "total_mass_kg", ps.total_mass_kg);
+    j_val(&mut m, "port_stiffness", port_stiffness_summary_json(ps));
+    j_str(&mut m, "solver", &ps.solver_name);
+    j_r4(&mut m, "assembly_time_ms", ps.assembly_time_ms);
+    j_r4(&mut m, "solve_time_ms", ps.solve_time_ms);
+    JsonValue::Object(m)
+}
+
 pub fn modal_result_to_json(
     model_name: &str,
     mesh: &VolumeMesh,
@@ -2421,6 +2545,9 @@ pub fn write_vtu_for_executed(path: &Path, exec: &ExecutedSimulation) -> Result<
         SimulationOutcome::Acoustic(ac) => {
             write_vtu(path, &exec.mesh, &vtu_fields_from_acoustic(ac))
         }
+        SimulationOutcome::PortStiffness(ps) => {
+            write_vtu(path, &exec.mesh, &vtu_fields_from_port_stiffness(ps))
+        }
         SimulationOutcome::Harmonic(hm) => {
             write_vtu(path, &exec.mesh, &vtu_fields_from_harmonic(hm))
         }
@@ -2477,6 +2604,9 @@ pub fn executed_simulation_to_json(exec: &ExecutedSimulation) -> JsonValue {
             prestressed_modal_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, pm)
         }
         SimulationOutcome::Acoustic(ac) => acoustic_result_to_json(&exec.spec.name, &exec.mesh, ac),
+        SimulationOutcome::PortStiffness(ps) => {
+            port_stiffness_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, ps)
+        }
         SimulationOutcome::Harmonic(hm) => {
             harmonic_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, hm)
         }

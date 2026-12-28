@@ -2898,3 +2898,404 @@ pub fn linearize_stress_line(
         asme_passes,
     })
 }
+
+/// Specification for 6-DOF Superelement Port Compliance & Stiffness Matrix extraction
+/// (`C_6x6` and `K_6x6 = C^-1`) at a named interface face using a single pre-factored `K`.
+#[derive(Debug, Clone)]
+pub struct PortStiffnessProblem {
+    pub material: Material,
+    pub constraints: Vec<NodeConstraint>,
+    pub foundations: Vec<ElasticFoundation>,
+    pub port_name: String,
+    pub port_face_indices: Vec<usize>,
+    pub incompatible_modes: bool,
+    pub solver: LinearSolverChoice,
+    pub pcg_tol: f64,
+    pub pcg_max_iters: usize,
+}
+
+impl PortStiffnessProblem {
+    pub fn new(material: Material, port_name: impl Into<String>, port_face_indices: Vec<usize>) -> Self {
+        Self {
+            material,
+            constraints: Vec::new(),
+            foundations: Vec::new(),
+            port_name: port_name.into(),
+            port_face_indices,
+            incompatible_modes: true,
+            solver: LinearSolverChoice::Auto,
+            pcg_tol: 1e-11,
+            pcg_max_iters: 12_000,
+        }
+    }
+
+    pub fn fix_nodes(&mut self, nodes: &[usize]) {
+        for &n in nodes {
+            self.constraints.push(NodeConstraint::fixed_all(n));
+        }
+    }
+}
+
+/// Complete 6-DOF Superelement Port Compliance (`C_6x6`) & Stiffness (`K_6x6 = C^-1`) result
+/// in generalized order `[Fx, Fy, Fz, Mx, My, Mz]` <-> `[ux, uy, uz, rx, ry, rz]` (SI: m, rad, N, N*m).
+#[derive(Debug, Clone)]
+pub struct PortStiffnessResult {
+    pub port_name: String,
+    pub port_centroid_m: Vec3,
+    pub port_area_m2: f64,
+    pub port_node_count: usize,
+    /// Symmetrized 6x6 compliance matrix C [m/N, m/(N*m), rad/N, rad/(N*m)].
+    pub compliance_6x6: [[f64; 6]; 6],
+    /// Exact inverse 6x6 superelement stiffness matrix K = C^-1 [N/m, N/rad, N*m/m, N*m/rad].
+    pub stiffness_6x6: [[f64; 6]; 6],
+    /// Direct unconstrained translational stiffnesses `[1/C_xx, 1/C_yy, 1/C_zz]` in [N/mm].
+    pub direct_stiffness_n_per_mm: [f64; 3],
+    /// Direct unconstrained rotational stiffnesses `[(pi/180)/C_rx, ...]` in [N*m/deg].
+    pub rotational_stiffness_nm_per_deg: [f64; 3],
+    /// Minimum principal translational stiffness [N/mm] and unit direction vector.
+    pub min_trans_stiffness_n_per_mm: f64,
+    pub min_trans_stiffness_dir: [f64; 3],
+    /// Maxwell-Betti reciprocity relative asymmetry `||C_raw - C_raw^T||_F / ||C_raw||_F`.
+    pub reciprocity_rel_err: f64,
+    /// Inversion accuracy residual `||K * C - I_6||_F`.
+    pub inversion_residual: f64,
+    /// Unit-load displacement fields for each of the 6 generalized unit loads (for VTU / HTML5).
+    pub unit_displacements: [Vec<Vec3>; 6],
+    pub total_mass_kg: f64,
+    pub solver_name: String,
+    pub assembly_time_ms: f64,
+    pub solve_time_ms: f64,
+}
+
+/// Invert a symmetric 6x6 matrix with diagonal equilibration (handles mixed m/N vs rad/(N*m) scaling!).
+fn invert_6x6_scaled(a: &[[f64; 6]; 6]) -> Result<[[f64; 6]; 6]> {
+    let mut scale = [1.0; 6];
+    for i in 0..6 {
+        let d = a[i][i].abs();
+        if !(d.is_finite() && d > 1e-30) {
+            return Err(VoigtError::SingularMatrix(
+                "6x6 port compliance matrix has zero/non-finite diagonal".into(),
+            ));
+        }
+        scale[i] = d.sqrt();
+    }
+    let mut aug = [[0.0; 12]; 6];
+    for i in 0..6 {
+        for j in 0..6 {
+            aug[i][j] = a[i][j] / (scale[i] * scale[j]);
+        }
+        aug[i][6 + i] = 1.0;
+    }
+    // Gauss-Jordan elimination with partial pivoting
+    for col in 0..6 {
+        let mut piv = col;
+        let mut best = aug[col][col].abs();
+        for (r, row) in aug.iter().enumerate().skip(col + 1) {
+            let v = row[col].abs();
+            if v > best {
+                best = v;
+                piv = r;
+            }
+        }
+        if best < 1e-14 {
+            return Err(VoigtError::SingularMatrix(
+                "6x6 port compliance matrix is singular (port may be collinear or constrained)".into(),
+            ));
+        }
+        if piv != col {
+            aug.swap(col, piv);
+        }
+        let diag = aug[col][col];
+        for cell in aug[col].iter_mut().skip(col) {
+            *cell /= diag;
+        }
+        let piv_row = aug[col];
+        for (r, row) in aug.iter_mut().enumerate() {
+            if r == col {
+                continue;
+            }
+            let f = row[col];
+            if f != 0.0 {
+                for (dst, &pv) in row.iter_mut().zip(piv_row.iter()).skip(col) {
+                    *dst -= f * pv;
+                }
+            }
+        }
+    }
+    let mut inv = [[0.0; 6]; 6];
+    for i in 0..6 {
+        for j in 0..6 {
+            inv[i][j] = aug[i][6 + j] / (scale[i] * scale[j]);
+        }
+    }
+    Ok(inv)
+}
+
+/// Extract exact 6-DOF Superelement Compliance (`C_6x6`) & Stiffness (`K_6x6 = C^-1`) matrix at a
+/// port interface using a variational RBE3 coupling operator `W = M_w H G^-1` and ONE pre-factored `K`.
+pub fn solve_port_stiffness(
+    mesh: &VolumeMesh,
+    problem: &PortStiffnessProblem,
+) -> Result<PortStiffnessResult> {
+    mesh.validate_materials(&problem.material)?;
+    let n_nodes = mesh.num_nodes();
+    let n_dof = 3 * n_nodes;
+    if n_nodes == 0 || mesh.num_elements() == 0 {
+        return Err(VoigtError::Mesh(
+            "Cannot extract port stiffness on empty mesh".into(),
+        ));
+    }
+    if problem.port_face_indices.is_empty() {
+        return Err(VoigtError::InvalidInput(format!(
+            "Port '{}' selected zero surface faces",
+            problem.port_name
+        )));
+    }
+
+    // 1. Build consistent positive nodal area weights on the port surface (HEX8, TET4, TET10)
+    let mut node_w = vec![0.0_f64; n_nodes];
+    let mut total_area = 0.0;
+    for &fi in &problem.port_face_indices {
+        let face = mesh.surface_faces.get(fi).ok_or_else(|| {
+            VoigtError::InvalidInput(format!("Port face index {fi} out of range"))
+        })?;
+        total_area += face.area;
+        if face.nodes.len() == 3 {
+            if let Element::Tet10(en) = mesh.elements[face.element_idx] {
+                let c0 = face.nodes[0];
+                let c1 = face.nodes[1];
+                let c2 = face.nodes[2];
+                let edges = [
+                    (0usize, 1usize, 4usize),
+                    (1, 2, 5),
+                    (2, 0, 6),
+                    (0, 3, 7),
+                    (1, 3, 8),
+                    (2, 3, 9),
+                ];
+                let find_mid = |u: usize, v: usize| -> Option<usize> {
+                    for (ea, eb, ms) in edges {
+                        let na = en[ea];
+                        let nb = en[eb];
+                        if (na == u && nb == v) || (na == v && nb == u) {
+                            return Some(en[ms]);
+                        }
+                    }
+                    None
+                };
+                if let (Some(m01), Some(m12), Some(m20)) =
+                    (find_mid(c0, c1), find_mid(c1, c2), find_mid(c2, c0))
+                {
+                    let wc = face.area / 12.0;
+                    let wm = face.area * 0.25;
+                    for ni in [c0, c1, c2] {
+                        node_w[ni] += wc;
+                    }
+                    for ni in [m01, m12, m20] {
+                        node_w[ni] += wm;
+                    }
+                    continue;
+                }
+            }
+        }
+        let w_each = face.area / face.nodes.len().max(1) as f64;
+        for &ni in &face.nodes {
+            node_w[ni] += w_each;
+        }
+    }
+    if total_area <= 1e-20 {
+        return Err(VoigtError::InvalidInput(format!(
+            "Port '{}' has zero total area",
+            problem.port_name
+        )));
+    }
+
+    let mut port_nodes = Vec::new();
+    let mut centroid = Vec3::ZERO;
+    for (ni, &w) in node_w.iter().enumerate() {
+        if w > 0.0 {
+            port_nodes.push((ni, w));
+            centroid += mesh.nodes[ni] * w;
+        }
+    }
+    centroid = centroid * (1.0 / total_area);
+
+    // 2. Assemble 6x6 port area-inertia Gram matrix G = sum_i w_i H_i^T H_i and invert G
+    let h_block = |r: Vec3| -> [[f64; 6]; 3] {
+        [
+            [1.0, 0.0, 0.0, 0.0, r.z, -r.y],
+            [0.0, 1.0, 0.0, -r.z, 0.0, r.x],
+            [0.0, 0.0, 1.0, r.y, -r.x, 0.0],
+        ]
+    };
+    let mut gram = [[0.0; 6]; 6];
+    for &(ni, w) in &port_nodes {
+        let hi = h_block(mesh.nodes[ni] - centroid);
+        for (p, grow) in gram.iter_mut().enumerate() {
+            for (q, cell) in grow.iter_mut().enumerate() {
+                let dot = hi[0][p] * hi[0][q] + hi[1][p] * hi[1][q] + hi[2][p] * hi[2][q];
+                *cell += w * dot;
+            }
+        }
+    }
+    let gram_inv = invert_6x6_scaled(&gram)?;
+
+    // Build variational RBE3 operator W (6 load vectors in R^{3N}): W_i = w_i * H_i * G^{-1}
+    let mut w_cols = vec![vec![0.0; n_dof]; 6];
+    for &(ni, w) in &port_nodes {
+        let hi = h_block(mesh.nodes[ni] - centroid);
+        for col in 0..6 {
+            for axis in 0..3 {
+                let mut val = 0.0;
+                for k in 0..6 {
+                    val += hi[axis][k] * gram_inv[k][col];
+                }
+                w_cols[col][3 * ni + axis] = w * val;
+            }
+        }
+    }
+
+    // 3. Assemble K (+ elastic foundations) & pre-factor ONCE via PreparedLinearSolver
+    let t_asm = Timer::now();
+    let (k_struct, total_volume) =
+        assemble_structural_stiffness(mesh, &problem.material, problem.incompatible_modes, None)?;
+    let (k_found, found_dofs, _) = assemble_foundation_stiffness(mesh, &problem.foundations)?;
+    let mut k_bc = if problem.foundations.is_empty() {
+        k_struct
+    } else {
+        k_struct.add_scaled(1.0, &k_found, 1.0)
+    };
+
+    let mut fixed_dofs = Vec::new();
+    let mut fixed_pairs = Vec::new();
+    let mut is_fixed = vec![false; n_dof];
+    for c in &problem.constraints {
+        if c.node >= n_nodes {
+            return Err(VoigtError::InvalidInput("Constraint node out of range".into()));
+        }
+        for axis in 0..3 {
+            if c.mask[axis] {
+                let dof = 3 * c.node + axis;
+                if !is_fixed[dof] {
+                    is_fixed[dof] = true;
+                    fixed_dofs.push(dof);
+                    fixed_pairs.push((dof, 0.0));
+                }
+            }
+        }
+    }
+    let mut check_dofs = fixed_dofs.clone();
+    check_dofs.extend_from_slice(&found_dofs);
+    k_bc.check_constraint_sufficiency(3, &check_dofs)?;
+
+    let mut dummy_rhs = vec![0.0; n_dof];
+    k_bc.apply_dirichlet(&mut dummy_rhs, &fixed_pairs);
+    let prepared = PreparedLinearSolver::build(&k_bc, problem.solver)?;
+    let solver_name = format!("6-DOF Superelement ({})", prepared.name());
+    let assembly_time_ms = t_asm.elapsed_ms();
+
+    // 4. Solve K * U^{(j)} = W^{(j)} for all 6 generalized unit loads reusing ONE factorization!
+    let t_solve = Timer::now();
+    let mut u_cols = Vec::with_capacity(6);
+    for w_col in &w_cols {
+        let mut rhs = w_col.clone();
+        for &dof in &fixed_dofs {
+            rhs[dof] = 0.0;
+        }
+        let mut u = vec![0.0; n_dof];
+        prepared.solve(&k_bc, &rhs, &mut u, problem.pcg_tol, problem.pcg_max_iters)?;
+        u_cols.push(u);
+    }
+    let solve_time_ms = t_solve.elapsed_ms();
+
+    // 5. Compute raw compliance C_raw[i][j] = W^{(i)T} * U^{(j)} and audit Maxwell-Betti reciprocity!
+    let mut c_raw = [[0.0; 6]; 6];
+    for i in 0..6 {
+        for j in 0..6 {
+            let mut s = 0.0;
+            for (&wi, &uj) in w_cols[i].iter().zip(u_cols[j].iter()) {
+                if wi != 0.0 {
+                    s += wi * uj;
+                }
+            }
+            c_raw[i][j] = s;
+        }
+    }
+    let mut asym_sq = 0.0;
+    let mut norm_sq = 0.0;
+    let mut c_sym = [[0.0; 6]; 6];
+    for i in 0..6 {
+        for j in 0..6 {
+            let diff = c_raw[i][j] - c_raw[j][i];
+            asym_sq += diff * diff;
+            norm_sq += c_raw[i][j] * c_raw[i][j];
+            c_sym[i][j] = 0.5 * (c_raw[i][j] + c_raw[j][i]);
+        }
+    }
+    let reciprocity_rel_err = (asym_sq / norm_sq.max(1e-30)).sqrt();
+
+    let k_6x6 = invert_6x6_scaled(&c_sym)?;
+    let mut inv_res_sq = 0.0;
+    for (i, k_row) in k_6x6.iter().enumerate() {
+        for j in 0..6 {
+            let prod: f64 = k_row
+                .iter()
+                .zip(c_sym.iter())
+                .map(|(&kik, c_row)| kik * c_row[j])
+                .sum();
+            let target = if i == j { 1.0 } else { 0.0 };
+            inv_res_sq += (prod - target).powi(2);
+        }
+    }
+    let inversion_residual = inv_res_sq.sqrt();
+
+    let direct_stiffness_n_per_mm = [
+        1.0 / (c_sym[0][0].abs().max(1e-30) * 1e3),
+        1.0 / (c_sym[1][1].abs().max(1e-30) * 1e3),
+        1.0 / (c_sym[2][2].abs().max(1e-30) * 1e3),
+    ];
+    let deg_to_rad = std::f64::consts::PI / 180.0;
+    let rotational_stiffness_nm_per_deg = [
+        deg_to_rad / c_sym[3][3].abs().max(1e-30),
+        deg_to_rad / c_sym[4][4].abs().max(1e-30),
+        deg_to_rad / c_sym[5][5].abs().max(1e-30),
+    ];
+
+    // Principal minimum translational stiffness from 3x3 translational compliance block C[0..3, 0..3]
+    let c_trans = vec![
+        c_sym[0][0], c_sym[0][1], c_sym[0][2],
+        c_sym[1][0], c_sym[1][1], c_sym[1][2],
+        c_sym[2][0], c_sym[2][1], c_sym[2][2],
+    ];
+    let (evals_t, evecs_t) = crate::math::dense_symmetric_eigen(3, c_trans);
+    // Largest compliance eigenvalue (index 2, ascending) -> minimum stiffness direction!
+    let max_c_t = evals_t[2].abs().max(1e-30);
+    let min_trans_stiffness_n_per_mm = 1.0 / (max_c_t * 1e3);
+    let min_trans_stiffness_dir = [evecs_t[2], evecs_t[5], evecs_t[8]];
+
+    let unit_displacements: [Vec<Vec3>; 6] = std::array::from_fn(|j| {
+        (0..n_nodes)
+            .map(|ni| Vec3::new(u_cols[j][3 * ni], u_cols[j][3 * ni + 1], u_cols[j][3 * ni + 2]))
+            .collect()
+    });
+
+    Ok(PortStiffnessResult {
+        port_name: problem.port_name.clone(),
+        port_centroid_m: centroid,
+        port_area_m2: total_area,
+        port_node_count: port_nodes.len(),
+        compliance_6x6: c_sym,
+        stiffness_6x6: k_6x6,
+        direct_stiffness_n_per_mm,
+        rotational_stiffness_nm_per_deg,
+        min_trans_stiffness_n_per_mm,
+        min_trans_stiffness_dir,
+        reciprocity_rel_err,
+        inversion_residual,
+        unit_displacements,
+        total_mass_kg: total_volume * problem.material.density,
+        solver_name,
+        assembly_time_ms,
+        solve_time_ms,
+    })
+}

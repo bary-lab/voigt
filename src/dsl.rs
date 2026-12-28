@@ -38,8 +38,9 @@ use crate::random_vib::{
 use crate::step_io::import_step_file;
 use crate::structural::{
     CompressionSupport, ElasticFoundation, LoadcaseEnvelopeResult, LoadcaseSpec, NodeConstraint,
-    ReactionGroup, SclSpec, StaticProblem, StaticResult, StressLinearizationResult, StructuralLoad,
-    SubmodelResult, SubmodelSpec, detect_submodel_cut_faces, linearize_stress_line, solve_static,
+    PortStiffnessProblem, PortStiffnessResult, ReactionGroup, SclSpec, StaticProblem, StaticResult,
+    StressLinearizationResult, StructuralLoad, SubmodelResult, SubmodelSpec,
+    detect_submodel_cut_faces, linearize_stress_line, solve_port_stiffness, solve_static,
     solve_static_loadcases, solve_submodel,
 };
 use crate::thermal::{
@@ -98,6 +99,9 @@ pub enum SolveSpec {
         num_modes: usize,
         speed_of_sound_m_s: f64,
         medium: String,
+    },
+    PortStiffness {
+        port_anchor: String,
     },
     Harmonic {
         freq_min_hz: f64,
@@ -297,6 +301,7 @@ pub enum SimulationOutcome {
     Modal(ModalResult),
     PrestressedModal(Box<PrestressedModalResult>),
     Acoustic(Box<AcousticResult>),
+    PortStiffness(Box<PortStiffnessResult>),
     Harmonic(Box<HarmonicResult>),
     TransientDynamic(Box<TransientDynamicResult>),
     RandomVibration(Box<RandomVibResult>),
@@ -749,6 +754,11 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
                 "pressure_release" | "open_port" | "open_end" => {
                     let anchor = get_anchor(&args, line_no + 1)?;
                     statements.push(DslStatement::PressureRelease { anchor });
+                }
+                "stiffness" | "compliance" | "superelement" | "port" => {
+                    let port_anchor = get_anchor(&args, line_no + 1)?;
+                    solve = SolveSpec::PortStiffness { port_anchor };
+                    explicit_solve = true;
                 }
                 "joule_heating" | "electro_thermal" | "joule" => {
                     let ref_t = opt_arg_f64(&args, &["ref_temp", "t_ref"], line_no + 1)?
@@ -1915,6 +1925,13 @@ fn run_solve_on_mesh(
             prob.pressure_release_nodes = pressure_release_nodes;
             SimulationOutcome::Acoustic(Box::new(solve_acoustic_modes(mesh, &prob)?))
         }
+        SolveSpec::PortStiffness { port_anchor } => {
+            let faces = resolve_anchor_faces(mesh, holes, port_anchor)?;
+            let mut prob = PortStiffnessProblem::new(material.clone(), port_anchor.clone(), faces);
+            prob.constraints = constraints;
+            prob.foundations = foundations;
+            SimulationOutcome::PortStiffness(Box::new(solve_port_stiffness(mesh, &prob)?))
+        }
         SolveSpec::Harmonic {
             freq_min_hz,
             freq_max_hz,
@@ -2549,6 +2566,10 @@ fn parse_solve_expr(val: &str, line_no: usize) -> Result<SolveSpec> {
             "acoustic" | "helmholtz" | "cavity" | "cavity_modes" => {
                 parse_acoustic_spec(&map, line_no)
             }
+            "stiffness" | "compliance" | "superelement" | "port_stiffness" => {
+                let port_anchor = get_anchor(&map, line_no)?;
+                Ok(SolveSpec::PortStiffness { port_anchor })
+            }
             "topopt" | "simp" => {
                 let vf = opt_arg_f64(&map, &["volume", "volume_fraction"], line_no)?
                     .unwrap_or(0.55);
@@ -3045,6 +3066,7 @@ pub fn inspect_dsl(dsl_text: &str, _base_dir: Option<&Path>) -> Result<DslDiagno
         SolveSpec::Modal { .. } => "modal",
         SolveSpec::PrestressedModal { .. } => "prestressed_modal",
         SolveSpec::Acoustic { .. } => "acoustic",
+        SolveSpec::PortStiffness { .. } => "port_stiffness",
         SolveSpec::Harmonic { .. } => "harmonic",
         SolveSpec::TransientDynamic { .. } => "transient_dynamic",
         SolveSpec::RandomVibration { .. } => "random_vibration",

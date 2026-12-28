@@ -481,3 +481,18 @@
     - 一端开口四分之一波长声管（`L=1.0 m`, `pressure_release(x_max)`）：$f_1 = 85.765\,\text{Hz}$（精确 `85.750`, 误差 **0.018%**）、$f_2 = 257.663\,\text{Hz}$（精确 `257.250`, 误差 **0.161%**）；
     - 同步验证 `.vgt` DSL `pressure_release` + `solve: acoustic` + `wasm_api` + 零 CDN HTML5 + MCP `voigt_eval` 全链路贯通。
   - 全量验收：`#![forbid(unsafe_code)]`、`PRODUCTION_UNWRAP_EXPECT_COUNT=0`、唯一依赖 `flate2`、`cargo clippy --all-targets -- -D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings` 零警告、`wasm32-unknown-unknown` 零警告、`cargo test` **74/74 全绿**（**35 项黄金解析基准**）、`release-lite` **1,124 KB**（`1,151,440 bytes` / `1.10 MiB`，严格 `<= 1.15 MiB`）、`release` **1.71 MiB**（`1,791,808 bytes`）。
+
+
+## v3.6.16 — 6 自由度接口超单元等效柔度与刚度矩阵提取器（`solve: stiffness`，第 36 项黄金解析基准）+ 体积整理
+- **单次预分解变分 RBE3 6 自由度端口超单元求解器（`src/structural.rs`）**：
+  - 新增 `PortStiffnessProblem`、`PortStiffnessResult`、`invert_6x6_scaled` 与 `solve_port_stiffness`：在目标接口面构建面积一致节点权重（兼容 `HEX8`/`TET4`/`TET10`）与精确 6×6 面积惯性 Gram 矩阵 $\mathbf{G}=\sum_i w_i\mathbf{H}_i^T\mathbf{H}_i$，构造变分一致分布载荷算子 $\mathbf{W}=\mathbf{M}_w\mathbf{H}\mathbf{G}^{-1}$（严格满足静力等效 $\mathbf{H}^T\mathbf{W}=\mathbf{I}_6$ 且无局部集中奇异）。
+  - 复用一次预分解 `PreparedLinearSolver` 求解 6 组单位广义载荷（$F_x,F_y,F_z,M_x,M_y,M_z$），组装 $\mathbf{C}_{6\times 6}=\mathbf{W}^T\mathbf{K}^{-1}\mathbf{W}$ 并实时校核 Maxwell-Betti 互等对称误差，经对角平衡缩放精确求逆得 $\mathbf{K}_{6\times 6}=\mathbf{C}^{-1}$，同步输出平动直读刚度（`N/mm`）、转动角刚度（`N·m/deg`）与最小主平动刚度方向。
+- **全栈贯通与体积整理（`src/dsl.rs`, `src/export.rs`, `src/audit.rs`, `src/main.rs`, `src/mcp.rs`）**：
+  - `.vgt` DSL 新增 `solve: stiffness(face=...)` / `compliance(face=...)` / `port(face=...)`，将 `port_stiffness` 报告接入 JSON、VTU（6 组单位载荷位移场）、零 CDN HTML5 查看器、CLI、MCP 与 `wasm_api`。
+  - 新增 `EngineeringAudit::empty` 折叠 6 处冗余 40 行结构体字面量，并提炼 `render_thermal_fallback` 消除 `src/mcp.rs` 多处重复虚拟静力渲染，使新增整套 6-DOF 超单元求解器后 `release-lite` 仅增长 **`+96 bytes`**（维持 **`1,125 KB` / `1.10 MiB`**）。
+- **第 36 项黄金解析基准与全红线验收**：
+  - 新增 `golden_6dof_superelement_compliance_matrix`（`Al6061_T6` 悬臂梁 `HEX8` & `TET10` 双单元验证）：
+    - **`HEX8`**：$K_{xx}$ 误差 **0.417%**、Timoshenko $C_{zz}$ 误差 **1.140%**、$C_{\theta y, My}$ 误差 **0.364%**、弯-剪耦合 $|C_{z,My}|$ 误差 **0.719%**、Maxwell-Betti 互等误差 **`7.81e-15`**、$\|\mathbf{K}\mathbf{C}-\mathbf{I}_6\|_F = \mathbf{2.00\times 10^{-15}}$；
+    - **`TET10`**：$K_{xx}$ 误差 **0.244%**、$C_{zz}$ 误差 **1.174%**、$C_{\theta y, My}$ 误差 **0.301%**、$|C_{z,My}|$ 误差 **0.766%**、互等误差 **`2.02e-11`**、求逆残差 **`2.63e-15`**；
+    - 同步验证 `.vgt` DSL `solve: stiffness(face="right")` + `wasm_api` + 零 CDN HTML5 + MCP `voigt_eval` 全闭环。
+  - 全量验收：`#![forbid(unsafe_code)]`、`PRODUCTION_UNWRAP_EXPECT_COUNT=0`、唯一依赖 `flate2`、`cargo clippy --all-targets -- -D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings` 零警告、`wasm32-unknown-unknown` 零警告、`cargo test` **75/75 全绿**（**36 项黄金解析基准**）、`release-lite` **1,125 KB**（`1,151,536 bytes` / `1.10 MiB`，仅 `+96 bytes`，严格 `<= 1.15 MiB`）、`release` **1.72 MiB**（`1,808,336 bytes`）。

@@ -519,6 +519,20 @@ fn run_cli() -> Result<()> {
                         );
                     }
                 }
+                SimulationOutcome::PortStiffness(ps) => {
+                    println!(
+                        "  [6-DOF Superelement '{}'] K_direct=[{:.1}, {:.1}, {:.1}] N/mm | K_rot=[{:.2}, {:.2}, {:.2}] N*m/deg | recip={:.2e} ({:.1} ms)",
+                        ps.port_name,
+                        ps.direct_stiffness_n_per_mm[0],
+                        ps.direct_stiffness_n_per_mm[1],
+                        ps.direct_stiffness_n_per_mm[2],
+                        ps.rotational_stiffness_nm_per_deg[0],
+                        ps.rotational_stiffness_nm_per_deg[1],
+                        ps.rotational_stiffness_nm_per_deg[2],
+                        ps.reciprocity_rel_err,
+                        ps.solve_time_ms
+                    );
+                }
                 SimulationOutcome::Harmonic(hm) => {
                     println!(
                         "  [Harmonic FRF] peak={:.2} Hz | peak_amp={:.4} mm | static={:.4} mm | Q={:.1}x (zeta={:.3}, {} pts, {:.1} ms)",
