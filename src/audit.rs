@@ -3,8 +3,8 @@ use std::collections::BTreeMap;
 use crate::dsl::{AdaptiveStep, DslStatement, ExecutedSimulation, SimulationOutcome, SolveSpec};
 use crate::dynamics::TransientDynamicResult;
 use crate::export::{
-    creep_summary_json, fracture_result_to_json, laminate_audit_to_json,
-    response_spectrum_summary_json,
+    creep_summary_json, electro_thermal_summary_json, fracture_result_to_json,
+    laminate_audit_to_json, response_spectrum_summary_json,
 };
 use crate::geometry::NamedHole;
 use crate::harmonic::{FatigueResult, FractureResult, HarmonicResult, evaluate_fatigue};
@@ -18,7 +18,7 @@ use crate::random_vib::{RandomVibResult, ResponseSpectrumResult};
 use crate::structural::{
     AnchorReaction, LoadcaseEnvelopeResult, StaticResult, StressLinearizationResult,
 };
-use crate::thermal::ThermalResult;
+use crate::thermal::{ElectroThermalResult, ThermalResult};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuditVerdict {
@@ -112,6 +112,7 @@ pub struct EngineeringAudit {
     pub laminate_audit: Option<LaminateAudit>,
     pub fracture_audit: Option<FractureResult>,
     pub creep_audit: Option<Box<CreepResult>>,
+    pub electro_thermal: Option<Box<ElectroThermalResult>>,
     pub modal_mass_ratios_xyz: Option<[f64; 3]>,
     pub response_spectrum: Option<Box<ResponseSpectrumResult>>,
     pub hotspots: Vec<HotspotInfo>,
@@ -320,6 +321,9 @@ impl EngineeringAudit {
         if let Some(ref cr) = self.creep_audit {
             m.insert("creep_audit".into(), creep_summary_json(cr));
         }
+        if let Some(ref et) = self.electro_thermal {
+            m.insert("electro_thermal".into(), electro_thermal_summary_json(et));
+        }
         if let Some(mr) = self.modal_mass_ratios_xyz {
             m.insert(
                 "cumulative_modal_mass_ratios_xyz".into(),
@@ -450,6 +454,13 @@ pub fn audit_executed_simulation(exec: &ExecutedSimulation) -> EngineeringAudit 
                 _ => 2.0,
             };
             audit_thermal(&exec.spec.name, &exec.mesh, &exec.material, th, Some(st), target)
+        }
+        SimulationOutcome::ElectroThermal(et) => {
+            let target = match exec.spec.solve {
+                SolveSpec::JouleHeating { target_fos, .. } => target_fos,
+                _ => 2.0,
+            };
+            audit_electro_thermal(&exec.spec.name, &exec.mesh, &exec.material, et, target)
         }
         SimulationOutcome::Modal(modal) => {
             let ex = match exec.spec.solve {
@@ -1011,6 +1022,7 @@ pub fn audit_static(
         laminate_audit: None,
         fracture_audit: None,
         creep_audit: None,
+        electro_thermal: None,
         modal_mass_ratios_xyz: None,
         response_spectrum: None,
         hotspots,
@@ -1158,6 +1170,83 @@ pub fn audit_creep(
     base
 }
 
+/// Deterministic AI Engineering Audit for 3D Electro-Thermal / Electro-Thermal-Mechanical Joule Heating.
+pub fn audit_electro_thermal(
+    model_name: &str,
+    mesh: &VolumeMesh,
+    mat: &Material,
+    et: &ElectroThermalResult,
+    target_fos: f64,
+) -> EngineeringAudit {
+    let mut base = audit_thermal(
+        model_name,
+        mesh,
+        mat,
+        &et.thermal_result,
+        et.static_result.as_ref(),
+        target_fos,
+    );
+    base.analysis = if et.static_result.is_some() {
+        "electro_thermal_mechanical".into()
+    } else {
+        "electro_thermal".into()
+    };
+    base.electro_thermal = Some(Box::new(et.clone()));
+
+    let margin_c = mat.max_service_temp_c - et.thermal_result.max_temp_c;
+    if margin_c < 0.0 {
+        base.verdict = AuditVerdict::Fail;
+        base.score_0_100 = base.score_0_100.min(30);
+        base.recommendations.insert(
+            0,
+            RedesignAction {
+                category: "JOULE_OVERHEAT".into(),
+                priority: "CRITICAL".into(),
+                summary: format!(
+                    "Joule heating peak {:.1} C exceeds {} limit {:.0} C (P={:.1} W, I={:.1} A)",
+                    et.thermal_result.max_temp_c,
+                    mat.id,
+                    mat.max_service_temp_c,
+                    et.joule_power_w,
+                    et.total_current_a
+                ),
+                quantitative_detail: format!(
+                    "Resistance R={:.3e} Ohm carrying {:.1} A (J_max={:.2} A/mm^2) produces {:.1} W Joule heat. Increase conductor cross-section, upgrade to Copper_C110, or add convective cooling.",
+                    et.resistance_ohm,
+                    et.total_current_a,
+                    et.max_current_density_a_mm2,
+                    et.joule_power_w
+                ),
+            },
+        );
+    } else if et.max_current_density_a_mm2 > 20.0 {
+        if base.verdict == AuditVerdict::Pass {
+            base.verdict = AuditVerdict::Warning;
+            base.score_0_100 = base.score_0_100.min(76);
+        }
+        base.recommendations.insert(
+            0,
+            RedesignAction {
+                category: "JOULE_OVERHEAT".into(),
+                priority: "RECOMMENDED".into(),
+                summary: format!(
+                    "High busbar current density J_max = {:.2} A/mm^2 (> 20 A/mm^2 continuous rating)",
+                    et.max_current_density_a_mm2
+                ),
+                quantitative_detail: format!(
+                    "Total current {:.1} A (R={:.3e} Ohm, P={:.1} W, T_max={:.1} C). Widen current-carrying cross-section to reduce Joule heating and voltage drop ({:.4} V).",
+                    et.total_current_a,
+                    et.resistance_ohm,
+                    et.joule_power_w,
+                    et.thermal_result.max_temp_c,
+                    et.voltage_drop_v
+                ),
+            },
+        );
+    }
+    base
+}
+
 /// Deterministic Thermal & Thermo-Elastic Engineering Audit.
 pub fn audit_thermal(
     model_name: &str,
@@ -1273,6 +1362,7 @@ pub fn audit_thermal(
         laminate_audit: None,
         fracture_audit: None,
         creep_audit: None,
+        electro_thermal: None,
         modal_mass_ratios_xyz: None,
         response_spectrum: None,
         hotspots,
@@ -1409,6 +1499,7 @@ pub fn audit_modal(
         laminate_audit: None,
         fracture_audit: None,
         creep_audit: None,
+        electro_thermal: None,
         modal_mass_ratios_xyz: Some(modal.cumulative_mass_ratios),
         response_spectrum: None,
         hotspots: Vec::new(),
@@ -1483,6 +1574,7 @@ pub fn audit_harmonic(model_name: &str, hm: &HarmonicResult) -> EngineeringAudit
         laminate_audit: None,
         fracture_audit: None,
         creep_audit: None,
+        electro_thermal: None,
         modal_mass_ratios_xyz: None,
         response_spectrum: None,
         hotspots: Vec::new(),
@@ -1565,6 +1657,7 @@ pub fn audit_transient_dynamic(
         laminate_audit: None,
         fracture_audit: None,
         creep_audit: None,
+        electro_thermal: None,
         modal_mass_ratios_xyz: None,
         response_spectrum: None,
         hotspots: vec![HotspotInfo {
@@ -1664,6 +1757,7 @@ pub fn audit_random_vibration(
         laminate_audit: None,
         fracture_audit: None,
         creep_audit: None,
+        electro_thermal: None,
         modal_mass_ratios_xyz: None,
         response_spectrum: None,
         hotspots: vec![HotspotInfo {
@@ -1833,6 +1927,7 @@ pub fn audit_response_spectrum(
         laminate_audit: None,
         fracture_audit: None,
         creep_audit: None,
+        electro_thermal: None,
         modal_mass_ratios_xyz: Some(rs.modal_result.cumulative_mass_ratios),
         response_spectrum: Some(Box::new(rs.clone())),
         hotspots: vec![HotspotInfo {
@@ -2137,6 +2232,13 @@ fn outcome_mass_kg(exec: &ExecutedSimulation) -> f64 {
         SimulationOutcome::Plastic(pl) => pl.static_result.total_mass_kg,
         SimulationOutcome::Creep(cr) => cr.static_result.total_mass_kg,
         SimulationOutcome::ThermoElastic(_, st) => st.total_mass_kg,
+        SimulationOutcome::ElectroThermal(et) => et
+            .static_result
+            .as_ref()
+            .map(|st| st.total_mass_kg)
+            .unwrap_or_else(|| {
+                crate::element::audit_mesh_quality(&exec.mesh).total_volume * exec.material.density
+            }),
         SimulationOutcome::Modal(md) => md.total_mass_kg,
         SimulationOutcome::PrestressedModal(pm) => pm.prestressed_modal.total_mass_kg,
         SimulationOutcome::Harmonic(hm) => hm.total_mass_kg,

@@ -11,7 +11,8 @@ use crate::dsl::{ExecutedSimulation, SimulationOutcome, execute_spec, inspect_ds
 use crate::error::Result;
 use crate::export::{
     attach_adaptive_history_json, attach_fatigue_json, attach_fracture_json, attach_laminate_json,
-    attach_scl_json, attach_submodel_json, creep_result_to_json, format_html_for_executed,
+    attach_scl_json, attach_submodel_json, creep_result_to_json, electro_thermal_result_to_json,
+    format_html_for_executed,
     harmonic_result_to_json, loadcase_envelope_result_to_json, modal_result_to_json,
     nonlinear_static_result_to_json, plastic_result_to_json, prestressed_modal_result_to_json,
     random_vib_result_to_json, response_spectrum_result_to_json, static_result_to_json,
@@ -58,6 +59,9 @@ fn executed_to_report_json(exec: &ExecutedSimulation) -> JsonValue {
         SimulationOutcome::ThermoElastic(th, st) => {
             thermal_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, th, Some(st))
         }
+        SimulationOutcome::ElectroThermal(et) => {
+            electro_thermal_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, et)
+        }
         SimulationOutcome::Modal(md) => {
             modal_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, md)
         }
@@ -92,6 +96,9 @@ fn executed_to_report_json(exec: &ExecutedSimulation) -> JsonValue {
             SimulationOutcome::NonlinearStatic(nl) => Some(nl.static_result.max_von_mises),
             SimulationOutcome::Plastic(pl) => Some(pl.static_result.max_von_mises),
             SimulationOutcome::ThermoElastic(_, st) => Some(st.max_von_mises),
+            SimulationOutcome::ElectroThermal(et) => {
+                et.static_result.as_ref().map(|st| st.max_von_mises)
+            }
             SimulationOutcome::TopOpt(tp) => Some(tp.optimized_static.max_von_mises),
             _ => None,
         };

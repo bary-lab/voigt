@@ -1,7 +1,9 @@
 use crate::parallel::Timer;
 
 use crate::amg::AmgPreconditioner;
-use crate::element::element_thermal_matrices;
+use crate::element::{
+    element_electric_field_and_joule, element_scalar_volumetric_load, element_thermal_matrices,
+};
 use crate::error::{Result, VoigtError};
 use crate::material::Material;
 use crate::math::{GAUSS_2_PTS, Vec3};
@@ -48,6 +50,8 @@ pub enum ThermalBC {
     },
     /// Uniform internal volumetric heat generation [W/m^3].
     VolumetricHeatGen { watts_per_m3: f64 },
+    /// Spatially varying per-element volumetric heat generation [W/m^3] (e.g. Joule heating).
+    ElementVolumetricHeatGen { watts_per_m3_per_elem: Vec<f64> },
 }
 
 #[derive(Debug, Clone)]
@@ -162,12 +166,10 @@ fn assemble_thermal_system(
 
     let mut k_builder = TripletBuilder::with_capacity(n, n, n_elem * 64);
     let mut c_builder = TripletBuilder::with_capacity(n, n, n_elem * 64);
-    let mut elem_vols = Vec::with_capacity(n_elem);
     for ch in chunks {
-        let (kt, ct, vs) = ch?;
+        let (kt, ct, _vs) = ch?;
         k_builder.extend_from(kt);
         c_builder.extend_from(ct);
-        elem_vols.extend(vs);
     }
 
     let mut rhs = vec![0.0; n];
@@ -314,12 +316,37 @@ fn assemble_thermal_system(
                     return Err(VoigtError::InvalidInput("Non-finite volumetric heat".into()));
                 }
                 for (ei, elem) in mesh.elements.iter().enumerate() {
-                    let q_elem = *watts_per_m3 * elem_vols[ei];
-                    total_heat_in += q_elem;
-                    let en = elem.nodes();
-                    let w = q_elem / en.len() as f64;
-                    for &ni in en {
-                        rhs[ni] += w;
+                    let (q_loc, vol) = element_scalar_volumetric_load(elem, &mesh.nodes, *watts_per_m3)?;
+                    total_heat_in += *watts_per_m3 * vol;
+                    for (&ni, &qv) in elem.nodes().iter().zip(q_loc.iter()) {
+                        rhs[ni] += qv;
+                    }
+                    let _ = ei;
+                }
+            }
+            ThermalBC::ElementVolumetricHeatGen {
+                watts_per_m3_per_elem,
+            } => {
+                if watts_per_m3_per_elem.len() != mesh.num_elements() {
+                    return Err(VoigtError::InvalidInput(format!(
+                        "ElementVolumetricHeatGen length {} != num_elements {}",
+                        watts_per_m3_per_elem.len(),
+                        mesh.num_elements()
+                    )));
+                }
+                for (elem, &q_e) in mesh.elements.iter().zip(watts_per_m3_per_elem.iter()) {
+                    if !q_e.is_finite() {
+                        return Err(VoigtError::InvalidInput(
+                            "Non-finite element volumetric heat".into(),
+                        ));
+                    }
+                    if q_e == 0.0 {
+                        continue;
+                    }
+                    let (q_loc, vol) = element_scalar_volumetric_load(elem, &mesh.nodes, q_e)?;
+                    total_heat_in += q_e * vol;
+                    for (&ni, &qv) in elem.nodes().iter().zip(q_loc.iter()) {
+                        rhs[ni] += qv;
                     }
                 }
             }
@@ -965,4 +992,277 @@ pub fn solve_thermo_elastic(
     });
     let static_res = solve_static(mesh, &structural_problem)?;
     Ok((thermal_res, static_res))
+}
+
+/// Electrical boundary conditions for 3D steady DC conduction `-div(sigma_e * grad(V)) = 0`.
+#[derive(Debug, Clone)]
+pub enum ElectricalBC {
+    /// Prescribed Dirichlet electric potential V [Volts] on listed nodes.
+    FixedVoltage { nodes: Vec<usize>, volts: f64 },
+    /// Prescribed inward total electric current I [Amperes] uniformly distributed on listed faces.
+    CurrentIn { face_indices: Vec<usize>, amps: f64 },
+}
+
+/// Complete specification for 3D Electro-Thermal or Electro-Thermal-Mechanical Joule Heating.
+#[derive(Debug, Clone)]
+pub struct ElectroThermalProblem {
+    pub material: Material,
+    pub electrical_bcs: Vec<ElectricalBC>,
+    pub thermal_bcs: Vec<ThermalBC>,
+    /// Optional 3D structural subproblem for full 3-field electro-thermal-mechanical coupling.
+    pub structural_problem: Option<StaticProblem>,
+    pub ref_temp_c: f64,
+    pub pcg_tol: f64,
+    pub pcg_max_iters: usize,
+}
+
+impl ElectroThermalProblem {
+    pub fn new(material: Material) -> Self {
+        Self {
+            material,
+            electrical_bcs: Vec::new(),
+            thermal_bcs: Vec::new(),
+            structural_problem: None,
+            ref_temp_c: 22.0,
+            pcg_tol: 1e-10,
+            pcg_max_iters: 8000,
+        }
+    }
+}
+
+/// Complete results of 3D Electro-Thermal / Electro-Thermal-Mechanical Joule Heating solve.
+#[derive(Debug, Clone)]
+pub struct ElectroThermalResult {
+    pub voltages_v: Vec<f64>,
+    pub element_current_density_a_m2: Vec<f64>,
+    pub nodal_current_density_a_m2: Vec<f64>,
+    pub element_joule_heat_w_m3: Vec<f64>,
+    pub min_voltage_v: f64,
+    pub max_voltage_v: f64,
+    pub voltage_drop_v: f64,
+    pub total_current_a: f64,
+    pub resistance_ohm: f64,
+    pub joule_power_w: f64,
+    pub max_current_density_a_mm2: f64,
+    pub thermal_result: ThermalResult,
+    pub static_result: Option<StaticResult>,
+    pub electrical_solve_time_ms: f64,
+    pub total_time_ms: f64,
+}
+
+/// Solve 3D steady DC electrical conduction -> exact volumetric Joule heat `q = sigma_e ||grad V||^2`
+/// -> steady 3D heat transfer (convection/radiation/Dirichlet) -> optional 3D thermo-elastic stress!
+pub fn solve_electro_thermal(
+    mesh: &VolumeMesh,
+    problem: &ElectroThermalProblem,
+) -> Result<ElectroThermalResult> {
+    mesh.validate_materials(&problem.material)?;
+    let t_total = Timer::now();
+    let n = mesh.num_nodes();
+    let n_elem = mesh.num_elements();
+    if n == 0 || n_elem == 0 {
+        return Err(VoigtError::Mesh(
+            "Cannot solve electro-thermal on empty mesh".into(),
+        ));
+    }
+
+    // 1. Assemble 3D electrical conductance matrix K_e = int grad(N)^T sigma_e grad(N) dV
+    let t_elec = Timer::now();
+    type ElChunk = Result<Vec<(usize, usize, f64)>>;
+    let chunks: Vec<ElChunk> = parallel_range_map(n_elem, 128, |lo, hi| {
+        let mut kt = Vec::with_capacity((hi - lo) * 64);
+        for ei in lo..hi {
+            let elem = &mesh.elements[ei];
+            let mat_e = mesh.material_for_element(ei, &problem.material);
+            let sigma_e = mat_e.electrical_conductivity;
+            if !(sigma_e.is_finite() && sigma_e > 0.0) {
+                return Err(VoigtError::InvalidInput(format!(
+                    "Material '{}' electrical_conductivity must be positive finite, got {sigma_e}",
+                    mat_e.id
+                )));
+            }
+            let (ke, _, _) = element_thermal_matrices(elem, &mesh.nodes, sigma_e, 0.0)?;
+            let en = elem.nodes();
+            let m = en.len();
+            for (a, &na) in en.iter().enumerate() {
+                for (b, &nb) in en.iter().enumerate() {
+                    let kv = ke[a * m + b];
+                    if kv != 0.0 {
+                        kt.push((na, nb, kv));
+                    }
+                }
+            }
+        }
+        Ok(kt)
+    });
+
+    let mut k_builder = TripletBuilder::with_capacity(n, n, n_elem * 64);
+    for ch in chunks {
+        k_builder.extend_from(ch?);
+    }
+    let k_orig = k_builder.build_csr();
+
+    let mut rhs = vec![0.0; n];
+    let mut fixed_map = vec![None::<f64>; n];
+    for bc in &problem.electrical_bcs {
+        match bc {
+            ElectricalBC::FixedVoltage { nodes, volts } => {
+                if !volts.is_finite() {
+                    return Err(VoigtError::InvalidInput(
+                        "Non-finite fixed voltage".into(),
+                    ));
+                }
+                for &ni in nodes {
+                    if ni >= n {
+                        return Err(VoigtError::InvalidInput(format!(
+                            "FixedVoltage node {ni} out of range"
+                        )));
+                    }
+                    fixed_map[ni] = Some(*volts);
+                }
+            }
+            ElectricalBC::CurrentIn { face_indices, amps } => {
+                if !amps.is_finite() {
+                    return Err(VoigtError::InvalidInput(
+                        "Non-finite injected current".into(),
+                    ));
+                }
+                let area_sum: f64 = face_indices
+                    .iter()
+                    .filter_map(|&fi| mesh.surface_faces.get(fi))
+                    .map(|f| f.area)
+                    .sum();
+                if area_sum <= 1e-20 {
+                    return Err(VoigtError::InvalidInput(
+                        "CurrentIn applied to zero-area face selection".into(),
+                    ));
+                }
+                let j_in = *amps / area_sum;
+                for &fi in face_indices {
+                    let face = &mesh.surface_faces[fi];
+                    let w = j_in * face.area / face.nodes.len() as f64;
+                    for &ni in &face.nodes {
+                        rhs[ni] += w;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut fixed_pairs = Vec::new();
+    let mut fixed_dofs = Vec::new();
+    for (ni, v) in fixed_map.into_iter().enumerate() {
+        if let Some(volts) = v {
+            fixed_pairs.push((ni, volts));
+            fixed_dofs.push(ni);
+        }
+    }
+    if fixed_pairs.is_empty() {
+        return Err(VoigtError::SingularMatrix(
+            "Electrical conduction requires at least one fixed voltage (ground/reference) boundary"
+                .into(),
+        ));
+    }
+    k_orig.check_constraint_sufficiency(1, &fixed_dofs)?;
+
+    let mut k_bc = k_orig.clone();
+    k_bc.apply_dirichlet(&mut rhs, &fixed_pairs);
+    let mut voltages = vec![0.0; n];
+    for &(dof, val) in &fixed_pairs {
+        voltages[dof] = val;
+    }
+    let _ = solve_scalar_spd(&k_bc, &rhs, &mut voltages, problem.pcg_tol, problem.pcg_max_iters)?;
+
+    // Exact nodal net current vector r_I = K_orig * V: sum of positive entries equals total terminal current!
+    let mut nodal_curr = vec![0.0; n];
+    k_orig.spmv(&voltages, &mut nodal_curr);
+    let total_current_a: f64 = nodal_curr.iter().copied().filter(|&v| v > 0.0).sum();
+
+    let mut min_v = f64::INFINITY;
+    let mut max_v = f64::NEG_INFINITY;
+    for &v in &voltages {
+        min_v = min_v.min(v);
+        max_v = max_v.max(v);
+    }
+    let voltage_drop_v = (max_v - min_v).max(0.0);
+
+    // 2. Recover per-element electric field E = -grad(V), J = sigma_e * E, and exact Joule heat q_e [W/m^3]
+    let mut elem_j = vec![0.0; n_elem];
+    let mut elem_q = vec![0.0; n_elem];
+    let mut nodal_j_num = vec![0.0; n];
+    let mut nodal_j_den = vec![0.0; n];
+    let mut joule_power_w = 0.0;
+    let mut max_j = 0.0_f64;
+
+    for (ei, elem) in mesh.elements.iter().enumerate() {
+        let mat_e = mesh.material_for_element(ei, &problem.material);
+        let sigma_e = mat_e.electrical_conductivity;
+        let (e_vec, p_e, vol_e) =
+            element_electric_field_and_joule(elem, &mesh.nodes, &voltages, sigma_e)?;
+        let j_mag = sigma_e * e_vec.norm();
+        let q_e = p_e / vol_e.max(1e-30);
+        elem_j[ei] = j_mag;
+        elem_q[ei] = q_e;
+        joule_power_w += p_e;
+        max_j = max_j.max(j_mag);
+        for &ni in elem.nodes() {
+            nodal_j_num[ni] += j_mag * vol_e;
+            nodal_j_den[ni] += vol_e;
+        }
+    }
+    let nodal_j: Vec<f64> = nodal_j_num
+        .iter()
+        .zip(nodal_j_den.iter())
+        .map(|(&num, &den)| if den > 1e-30 { num / den } else { 0.0 })
+        .collect();
+
+    let resistance_ohm = if total_current_a > 1e-18 {
+        if voltage_drop_v > 0.0 {
+            voltage_drop_v / total_current_a
+        } else {
+            joule_power_w / (total_current_a * total_current_a)
+        }
+    } else {
+        0.0
+    };
+    let electrical_solve_time_ms = t_elec.elapsed_ms();
+
+    // 3. Couple Joule volumetric heat generation into steady 3D thermal solver
+    let mut th_prob = ThermalProblem::new(problem.material.clone());
+    th_prob.pcg_tol = problem.pcg_tol;
+    th_prob.pcg_max_iters = problem.pcg_max_iters;
+    th_prob.bcs = problem.thermal_bcs.clone();
+    th_prob.bcs.push(ThermalBC::ElementVolumetricHeatGen {
+        watts_per_m3_per_elem: elem_q.clone(),
+    });
+    let thermal_result = solve_thermal_steady(mesh, &th_prob)?;
+
+    // 4. Optional 3rd field: Thermo-Elastic mechanical stress driven by Joule temperature rise!
+    let static_result = if let Some(mut sp) = problem.structural_problem.clone() {
+        sp.loads.push(StructuralLoad::ThermalField {
+            nodal_temp_c: thermal_result.temperatures_c.clone(),
+            ref_temp_c: problem.ref_temp_c,
+        });
+        Some(solve_static(mesh, &sp)?)
+    } else {
+        None
+    };
+
+    Ok(ElectroThermalResult {
+        voltages_v: voltages,
+        element_current_density_a_m2: elem_j,
+        nodal_current_density_a_m2: nodal_j,
+        element_joule_heat_w_m3: elem_q,
+        min_voltage_v: min_v,
+        max_voltage_v: max_v,
+        voltage_drop_v,
+        total_current_a,
+        resistance_ohm,
+        joule_power_w,
+        max_current_density_a_mm2: max_j * 1e-6,
+        thermal_result,
+        static_result,
+        electrical_solve_time_ms,
+        total_time_ms: t_total.elapsed_ms(),
+    })
 }

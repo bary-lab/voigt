@@ -13,12 +13,12 @@ use voigt::element::audit_mesh_quality;
 use voigt::error::Result;
 use voigt::export::{
     attach_adaptive_history_json, attach_fatigue_json, attach_fracture_json, attach_laminate_json,
-    attach_scl_json, attach_submodel_json, creep_result_to_json, harmonic_result_to_json,
-    loadcase_envelope_result_to_json, modal_result_to_json, nonlinear_static_result_to_json,
-    plastic_result_to_json, prestressed_modal_result_to_json, random_vib_result_to_json,
-    response_spectrum_result_to_json, static_result_to_json, thermal_result_to_json,
-    topopt_result_to_json, transient_dynamic_result_to_json, vtu_fields_from_creep,
-    vtu_fields_from_dynamic,
+    attach_scl_json, attach_submodel_json, creep_result_to_json, electro_thermal_result_to_json,
+    harmonic_result_to_json, loadcase_envelope_result_to_json, modal_result_to_json,
+    nonlinear_static_result_to_json, plastic_result_to_json, prestressed_modal_result_to_json,
+    random_vib_result_to_json, response_spectrum_result_to_json, static_result_to_json,
+    thermal_result_to_json, topopt_result_to_json, transient_dynamic_result_to_json,
+    vtu_fields_from_creep, vtu_fields_from_dynamic, vtu_fields_from_electro_thermal,
     vtu_fields_from_envelope, vtu_fields_from_harmonic, vtu_fields_from_modal,
     vtu_fields_from_plastic, vtu_fields_from_random_vib, vtu_fields_from_spectrum,
     vtu_fields_from_static, vtu_fields_from_thermal, write_html_for_executed, write_vtu,
@@ -441,6 +441,45 @@ fn run_cli() -> Result<()> {
                     }
                     thermal_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, th, Some(st))
                 }
+                SimulationOutcome::ElectroThermal(et) => {
+                    println!(
+                        "  [Joule Heating] dV={:.4} V | I={:.2} A | R={:.3e} Ohm | P={:.2} W | J_max={:.2} A/mm^2 | T={:.1}..{:.1} C",
+                        et.voltage_drop_v,
+                        et.total_current_a,
+                        et.resistance_ohm,
+                        et.joule_power_w,
+                        et.max_current_density_a_mm2,
+                        et.thermal_result.min_temp_c,
+                        et.thermal_result.max_temp_c
+                    );
+                    if let Some(ref st) = et.static_result {
+                        println!(
+                            "  [Thermo-Mech]   thermal_VM={:.2} MPa | FoS={:.2}x | expansion={:.4} mm",
+                            st.max_von_mises * 1e-6,
+                            st.min_safety_factor,
+                            st.max_displacement * 1e3
+                        );
+                        if let Some(ref p) = out_png {
+                            render_thermal_coupled_png(
+                                Path::new(p),
+                                &exec.spec.name.to_uppercase(),
+                                &exec.mesh,
+                                &exec.material,
+                                &et.thermal_result,
+                                st,
+                                view,
+                            )?;
+                        }
+                    }
+                    if let Some(ref p) = out_vtu {
+                        write_vtu(
+                            Path::new(p),
+                            &exec.mesh,
+                            &vtu_fields_from_electro_thermal(et),
+                        )?;
+                    }
+                    electro_thermal_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, et)
+                }
                 SimulationOutcome::Modal(md) => {
                     for m in &md.modes {
                         println!(
@@ -661,6 +700,9 @@ fn run_cli() -> Result<()> {
                     SimulationOutcome::NonlinearStatic(nl) => Some(nl.static_result.max_von_mises),
                     SimulationOutcome::Plastic(pl) => Some(pl.static_result.max_von_mises),
                     SimulationOutcome::ThermoElastic(_, st) => Some(st.max_von_mises),
+                    SimulationOutcome::ElectroThermal(et) => {
+                        et.static_result.as_ref().map(|st| st.max_von_mises)
+                    }
                     SimulationOutcome::TopOpt(tp) => Some(tp.optimized_static.max_von_mises),
                     _ => None,
                 };

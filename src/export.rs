@@ -20,7 +20,7 @@ use crate::report_gfx::auto_deform_scale;
 use crate::structural::{
     LoadcaseEnvelopeResult, StaticResult, StressLinearizationResult, SubmodelResult,
 };
-use crate::thermal::ThermalResult;
+use crate::thermal::{ElectroThermalResult, ThermalResult};
 use crate::topopt::TopOptResult;
 
 /// Named point/cell data bundle for VTK XML `.vtu` UnstructuredGrid export (ParaView native).
@@ -232,6 +232,23 @@ pub fn vtu_fields_from_thermal(th: &ThermalResult, coupled: Option<&StaticResult
     };
     f.point_scalars
         .insert(0, ("Temperature_C".into(), th.temperatures_c.clone()));
+    f
+}
+
+/// Build VTU field bundle from 3D Electro-Thermal / Electro-Thermal-Mechanical Joule Heating.
+pub fn vtu_fields_from_electro_thermal(et: &ElectroThermalResult) -> VtuFields {
+    let mut f = vtu_fields_from_thermal(&et.thermal_result, et.static_result.as_ref());
+    f.point_scalars
+        .push(("Voltage_V".into(), et.voltages_v.clone()));
+    f.point_scalars.push((
+        "CurrentDensity_A_mm2".into(),
+        et.nodal_current_density_a_m2
+            .iter()
+            .map(|&v| v * 1e-6)
+            .collect(),
+    ));
+    f.cell_scalars
+        .push(("JouleHeat_W_m3".into(), et.element_joule_heat_w_m3.clone()));
     f
 }
 
@@ -2222,6 +2239,53 @@ pub fn format_html_for_executed(exec: &ExecutedSimulation) -> String {
             };
             format_html_viewer(&exec.mesh, &th.temperatures_c, Some(&st.displacements), &meta)
         }
+        SimulationOutcome::ElectroThermal(et) => {
+            let th = &et.thermal_result;
+            let disp_ref = et.static_result.as_ref().map(|s| s.displacements.as_slice());
+            let max_disp = et
+                .static_result
+                .as_ref()
+                .map(|s| s.max_displacement)
+                .unwrap_or(0.0);
+            let meta = HtmlViewerMeta {
+                title,
+                analysis: if et.static_result.is_some() {
+                    "Electro-Thermal-Mechanical Joule".into()
+                } else {
+                    "Electro-Thermal Joule Heating".into()
+                },
+                material: mat_id,
+                field_name: "Temperature".into(),
+                unit: "C".into(),
+                min_val: th.min_temp_c,
+                max_val: th.max_temp_c,
+                fos: et.static_result.as_ref().map(|s| s.min_safety_factor),
+                zz_error_pct: et.static_result.as_ref().map(|s| s.zz_error_pct),
+                max_disp_mm: max_disp * 1e3,
+                hotspot_mm: [
+                    th.max_temp_pos.x * 1e3,
+                    th.max_temp_pos.y * 1e3,
+                    th.max_temp_pos.z * 1e3,
+                ],
+                default_deform_scale: if max_disp > 0.0 {
+                    auto_deform_scale(&exec.mesh, max_disp)
+                } else {
+                    0.0
+                },
+                solver: "3D Joule Conduction + Thermal".into(),
+                extra_kpi: Some((
+                    "I / R / P".into(),
+                    format!(
+                        "{:.1}A | {:.2}mOhm | {:.1}W",
+                        et.total_current_a,
+                        et.resistance_ohm * 1e3,
+                        et.joule_power_w
+                    ),
+                )),
+                extra_svg: None,
+            };
+            format_html_viewer(&exec.mesh, &th.temperatures_c, disp_ref, &meta)
+        }
         SimulationOutcome::Modal(md) => {
             let m1 = &md.modes[0];
             let mag: Vec<f64> = m1.displacements.iter().map(|d| d.norm()).collect();
@@ -2618,6 +2682,89 @@ fn build_creep_svg(cr: &CreepResult) -> String {
         cr.initial_max_von_mises_pa * 1e-6,
         cr.final_max_von_mises_pa * 1e-6
     )
+}
+
+/// Compact structured JSON summary for 3D Electro-Thermal / Joule Heating.
+pub fn electro_thermal_summary_json(et: &ElectroThermalResult) -> JsonValue {
+    let mut m = BTreeMap::new();
+    m.insert("min_voltage_v".into(), JsonValue::Number(round6(et.min_voltage_v)));
+    m.insert("max_voltage_v".into(), JsonValue::Number(round6(et.max_voltage_v)));
+    m.insert("voltage_drop_v".into(), JsonValue::Number(round6(et.voltage_drop_v)));
+    m.insert("total_current_a".into(), JsonValue::Number(round4(et.total_current_a)));
+    m.insert("resistance_ohm".into(), JsonValue::Number(et.resistance_ohm));
+    m.insert("joule_power_w".into(), JsonValue::Number(round4(et.joule_power_w)));
+    m.insert(
+        "max_current_density_a_mm2".into(),
+        JsonValue::Number(round4(et.max_current_density_a_mm2)),
+    );
+    m.insert(
+        "min_temp_c".into(),
+        JsonValue::Number(round4(et.thermal_result.min_temp_c)),
+    );
+    m.insert(
+        "max_temp_c".into(),
+        JsonValue::Number(round4(et.thermal_result.max_temp_c)),
+    );
+    m.insert(
+        "avg_temp_c".into(),
+        JsonValue::Number(round4(et.thermal_result.avg_temp_c)),
+    );
+    if let Some(ref st) = et.static_result {
+        m.insert(
+            "max_von_mises_mpa".into(),
+            JsonValue::Number(round4(st.max_von_mises * 1e-6)),
+        );
+        m.insert(
+            "min_safety_factor".into(),
+            JsonValue::Number(round4(st.min_safety_factor)),
+        );
+        m.insert(
+            "max_displacement_mm".into(),
+            JsonValue::Number(round6(st.max_displacement * 1e3)),
+        );
+    }
+    JsonValue::Object(m)
+}
+
+/// Full JSON report for 3D Electro-Thermal / Electro-Thermal-Mechanical Joule Heating.
+pub fn electro_thermal_result_to_json(
+    model_name: &str,
+    mesh: &VolumeMesh,
+    mat: &Material,
+    et: &ElectroThermalResult,
+) -> JsonValue {
+    let base = thermal_result_to_json(
+        model_name,
+        mesh,
+        mat,
+        &et.thermal_result,
+        et.static_result.as_ref(),
+    );
+    let mut m = match base {
+        JsonValue::Object(map) => map,
+        _ => BTreeMap::new(),
+    };
+    m.insert(
+        "analysis".into(),
+        JsonValue::String(
+            if et.static_result.is_some() {
+                "electro_thermal_mechanical"
+            } else {
+                "electro_thermal"
+            }
+            .into(),
+        ),
+    );
+    m.insert("electro_thermal".into(), electro_thermal_summary_json(et));
+    m.insert(
+        "electrical_solve_time_ms".into(),
+        JsonValue::Number(round4(et.electrical_solve_time_ms)),
+    );
+    m.insert(
+        "total_time_ms".into(),
+        JsonValue::Number(round4(et.total_time_ms)),
+    );
+    JsonValue::Object(m)
 }
 
 pub fn thermal_result_to_json(

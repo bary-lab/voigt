@@ -41,7 +41,8 @@ use crate::structural::{
     solve_static_loadcases, solve_submodel,
 };
 use crate::thermal::{
-    ThermalBC, ThermalProblem, ThermalResult, solve_thermal_steady, solve_thermo_elastic,
+    ElectricalBC, ElectroThermalProblem, ElectroThermalResult, ThermalBC, ThermalProblem,
+    ThermalResult, solve_electro_thermal, solve_thermal_steady, solve_thermo_elastic,
 };
 use crate::topopt::{TopOptConfig, TopOptResult, run_topology_optimization};
 
@@ -75,6 +76,10 @@ pub enum SolveSpec {
     },
     Thermal,
     ThermoElastic {
+        ref_temp_c: f64,
+        target_fos: f64,
+    },
+    JouleHeating {
         ref_temp_c: f64,
         target_fos: f64,
     },
@@ -215,6 +220,14 @@ pub enum DslStatement {
         emissivity: f64,
         ambient_c: f64,
     },
+    FixedVoltage {
+        anchor: String,
+        volts: f64,
+    },
+    CurrentIn {
+        anchor: String,
+        amps: f64,
+    },
     PointMass {
         anchor: String,
         mass_kg: f64,
@@ -245,6 +258,7 @@ pub struct SimulationSpec {
     pub cell_size_m: f64,
     pub surface_snap: bool,
     pub material_id: String,
+    pub electrical_conductivity_override: Option<f64>,
     pub orientation_deg: [f64; 3],
     pub laminate: Option<LaminateSpec>,
     pub material_regions: Vec<MaterialRegionSpec>,
@@ -268,6 +282,7 @@ pub enum SimulationOutcome {
     Creep(Box<CreepResult>),
     Thermal(ThermalResult),
     ThermoElastic(ThermalResult, StaticResult),
+    ElectroThermal(Box<ElectroThermalResult>),
     Modal(ModalResult),
     PrestressedModal(Box<PrestressedModalResult>),
     Harmonic(Box<HarmonicResult>),
@@ -299,7 +314,9 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
     let mut cell_size_m = 0.0;
     let mut surface_snap = true;
     let mut material_id = "Al6061_T6".to_string();
+    let mut electrical_conductivity_override: Option<f64> = None;
     let mut orientation_deg = [0.0; 3];
+    let mut explicit_solve = false;
     let mut laminate: Option<LaminateSpec> = None;
     let mut material_regions = Vec::new();
     let mut adaptive: Option<AdaptiveConfig> = None;
@@ -430,6 +447,10 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
                     let v = parse_vec3_expr(val, line_no + 1)?;
                     orientation_deg = v.to_array();
                 }
+                "electrical_conductivity" | "sigma_e" | "conductivity" => {
+                    electrical_conductivity_override =
+                        Some(parse_value_with_unit(val, line_no + 1)?);
+                }
                 "adaptive" => {
                     adaptive = Some(parse_adaptive_args(val, line_no + 1)?);
                 }
@@ -452,6 +473,7 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
                 }
                 "solve" => {
                     solve = parse_solve_expr(val, line_no + 1)?;
+                    explicit_solve = true;
                 }
                 _ => {
                     return Err(VoigtError::Parse(format!(
@@ -771,6 +793,57 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
                 }
                 "creep" | "norton_creep" => {
                     solve = parse_creep_spec(&args, line_no + 1)?;
+                    explicit_solve = true;
+                }
+                "joule_heating" | "electro_thermal" | "joule" => {
+                    let ref_t = args
+                        .get("ref_temp")
+                        .or_else(|| args.get("t_ref"))
+                        .map(|s| parse_value_with_unit(s, line_no + 1))
+                        .transpose()?
+                        .unwrap_or(25.0);
+                    let fos = args
+                        .get("safety_factor")
+                        .or_else(|| args.get("target_fos"))
+                        .map(|s| parse_value_with_unit(s, line_no + 1))
+                        .transpose()?
+                        .unwrap_or(2.0);
+                    solve = SolveSpec::JouleHeating {
+                        ref_temp_c: ref_t,
+                        target_fos: fos,
+                    };
+                    explicit_solve = true;
+                }
+                "voltage" | "potential" | "volt" => {
+                    let anchor = get_anchor(&args, line_no + 1)?;
+                    let v_str = args
+                        .get("volts")
+                        .or_else(|| args.get("v"))
+                        .or_else(|| args.get("value"))
+                        .ok_or_else(|| {
+                            VoigtError::Parse(format!(
+                                "Line {}: voltage() requires volts=...",
+                                line_no + 1
+                            ))
+                        })?;
+                    let volts = parse_value_with_unit(v_str, line_no + 1)?;
+                    statements.push(DslStatement::FixedVoltage { anchor, volts });
+                }
+                "current" | "amps" => {
+                    let anchor = get_anchor(&args, line_no + 1)?;
+                    let i_str = args
+                        .get("amps")
+                        .or_else(|| args.get("i"))
+                        .or_else(|| args.get("current"))
+                        .or_else(|| args.get("value"))
+                        .ok_or_else(|| {
+                            VoigtError::Parse(format!(
+                                "Line {}: current() requires amps=...",
+                                line_no + 1
+                            ))
+                        })?;
+                    let amps = parse_value_with_unit(i_str, line_no + 1)?;
+                    statements.push(DslStatement::CurrentIn { anchor, amps });
                 }
                 "region" => {
                     let box_str = args.get("box").ok_or_else(|| {
@@ -997,6 +1070,20 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
         VoigtError::Parse("DSL model is missing required 'geometry:' directive".into())
     })?;
 
+    if !explicit_solve
+        && statements.iter().any(|s| {
+            matches!(
+                s,
+                DslStatement::FixedVoltage { .. } | DslStatement::CurrentIn { .. }
+            )
+        })
+    {
+        solve = SolveSpec::JouleHeating {
+            ref_temp_c: 25.0,
+            target_fos: 2.0,
+        };
+    }
+
     Ok(SimulationSpec {
         name,
         geometry,
@@ -1004,6 +1091,7 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
         cell_size_m,
         surface_snap,
         material_id,
+        electrical_conductivity_override,
         orientation_deg,
         laminate,
         material_regions,
@@ -1116,13 +1204,16 @@ pub fn execute_spec(spec: SimulationSpec, base_dir: Option<&Path>) -> Result<Exe
     } else {
         None
     };
-    let material = if let Some(ref lam) = laminate_props {
+    let mut material = if let Some(ref lam) = laminate_props {
         lam.homogenized_material
             .clone()
             .with_orientation_deg(spec.orientation_deg)
     } else {
         lookup_material(&spec.material_id)?.with_orientation_deg(spec.orientation_deg)
     };
+    if let Some(sig_e) = spec.electrical_conductivity_override {
+        material.electrical_conductivity = sig_e;
+    }
 
     let loaded = match &spec.geometry {
         GeometrySpec::BuiltinPart(name) => LoadedGeometry::Part(builtin_part(name)?, false),
@@ -1393,6 +1484,9 @@ pub fn execute_spec(spec: SimulationSpec, base_dir: Option<&Path>) -> Result<Exe
             SimulationOutcome::Plastic(pl) => Some(&pl.static_result.nodal_stresses),
             SimulationOutcome::Creep(cr) => Some(&cr.static_result.nodal_stresses),
             SimulationOutcome::ThermoElastic(_, st) => Some(&st.nodal_stresses),
+            SimulationOutcome::ElectroThermal(et) => {
+                et.static_result.as_ref().map(|st| st.nodal_stresses.as_slice())
+            }
             SimulationOutcome::PrestressedModal(pm) => Some(&pm.preload_static.nodal_stresses),
             SimulationOutcome::TopOpt(tp) => Some(&tp.optimized_static.nodal_stresses),
             _ => None,
@@ -1420,6 +1514,10 @@ pub fn execute_spec(spec: SimulationSpec, base_dir: Option<&Path>) -> Result<Exe
                 Some(cr.static_result.max_principal_stress.max(0.0))
             }
             SimulationOutcome::ThermoElastic(_, st) => Some(st.max_principal_stress.max(0.0)),
+            SimulationOutcome::ElectroThermal(et) => et
+                .static_result
+                .as_ref()
+                .map(|st| st.max_principal_stress.max(0.0)),
             SimulationOutcome::PrestressedModal(pm) => {
                 Some(pm.preload_static.max_principal_stress.max(0.0))
             }
@@ -1462,6 +1560,7 @@ fn run_solve_on_mesh(
     let mut foundations = Vec::new();
     let mut struct_loads = Vec::new();
     let mut thermal_bcs = Vec::new();
+    let mut electrical_bcs = Vec::new();
     let mut point_masses = Vec::new();
 
     for stmt in &spec.statements {
@@ -1633,6 +1732,20 @@ fn run_solve_on_mesh(
                     face_indices: faces,
                     emissivity: *emissivity,
                     ambient_c: *ambient_c,
+                });
+            }
+            DslStatement::FixedVoltage { anchor, volts } => {
+                let nodes = resolve_anchor_nodes(mesh, holes, anchor)?;
+                electrical_bcs.push(ElectricalBC::FixedVoltage {
+                    nodes,
+                    volts: *volts,
+                });
+            }
+            DslStatement::CurrentIn { anchor, amps } => {
+                let faces = resolve_anchor_faces(mesh, holes, anchor)?;
+                electrical_bcs.push(ElectricalBC::CurrentIn {
+                    face_indices: faces,
+                    amps: *amps,
                 });
             }
             DslStatement::PointMass { anchor, mass_kg } => {
@@ -1820,6 +1933,21 @@ fn run_solve_on_mesh(
             st_prob.loads = struct_loads;
             let (th, st) = solve_thermo_elastic(mesh, &th_prob, st_prob, *ref_temp_c)?;
             SimulationOutcome::ThermoElastic(th, st)
+        }
+        SolveSpec::JouleHeating { ref_temp_c, .. } => {
+            let mut prob = ElectroThermalProblem::new(material.clone());
+            prob.electrical_bcs = electrical_bcs;
+            prob.thermal_bcs = thermal_bcs;
+            prob.ref_temp_c = *ref_temp_c;
+            if !constraints.is_empty() || !foundations.is_empty() {
+                let mut st_prob = StaticProblem::new(material.clone());
+                st_prob.constraints = constraints;
+                st_prob.reaction_groups = reaction_groups;
+                st_prob.foundations = foundations;
+                st_prob.loads = struct_loads;
+                prob.structural_problem = Some(st_prob);
+            }
+            SimulationOutcome::ElectroThermal(Box::new(solve_electro_thermal(mesh, &prob)?))
         }
         SolveSpec::Modal { num_modes, .. } => {
             let mut prob = ModalProblem::new(material.clone(), *num_modes);
@@ -2394,6 +2522,24 @@ fn parse_solve_expr(val: &str, line_no: usize) -> Result<SolveSpec> {
                     target_fos: fos,
                 })
             }
+            "joule_heating" | "electro_thermal" | "joule" | "em_thermal" => {
+                let ref_t = map
+                    .get("ref_temp")
+                    .or_else(|| map.get("t_ref"))
+                    .map(|s| parse_value_with_unit(s, line_no))
+                    .transpose()?
+                    .unwrap_or(25.0);
+                let fos = map
+                    .get("safety_factor")
+                    .or_else(|| map.get("target_fos"))
+                    .map(|s| parse_value_with_unit(s, line_no))
+                    .transpose()?
+                    .unwrap_or(2.0);
+                Ok(SolveSpec::JouleHeating {
+                    ref_temp_c: ref_t,
+                    target_fos: fos,
+                })
+            }
             "modal" => {
                 let modes = map
                     .get("modes")
@@ -2574,6 +2720,12 @@ fn parse_solve_expr(val: &str, line_no: usize) -> Result<SolveSpec> {
                 target_fos: 1.5,
             }),
             "thermal" => Ok(SolveSpec::Thermal),
+            "joule_heating" | "electro_thermal" | "joule" | "em_thermal" => {
+                Ok(SolveSpec::JouleHeating {
+                    ref_temp_c: 25.0,
+                    target_fos: 2.0,
+                })
+            }
             "modal" => Ok(SolveSpec::Modal {
                 num_modes: 4,
                 excitation_hz: None,
@@ -2951,6 +3103,7 @@ pub fn inspect_dsl(dsl_text: &str, _base_dir: Option<&Path>) -> Result<DslDiagno
         SolveSpec::Creep { .. } => "creep",
         SolveSpec::Thermal => "thermal",
         SolveSpec::ThermoElastic { .. } => "thermo_elastic",
+        SolveSpec::JouleHeating { .. } => "joule_heating",
         SolveSpec::Modal { .. } => "modal",
         SolveSpec::PrestressedModal { .. } => "prestressed_modal",
         SolveSpec::Harmonic { .. } => "harmonic",
@@ -3007,6 +3160,12 @@ pub fn inspect_dsl(dsl_text: &str, _base_dir: Option<&Path>) -> Result<DslDiagno
             anchor, emissivity, ..
         } => {
             bcs.push(format!("radiation({anchor},eps={emissivity:.2})"));
+        }
+        DslStatement::FixedVoltage { anchor, volts } => {
+            bcs.push(format!("voltage({anchor}={volts:.4}V)"));
+        }
+        DslStatement::CurrentIn { anchor, amps } => {
+            loads.push(format!("current({anchor}={amps:.2}A)"));
         }
         DslStatement::ForceLoad { anchor, .. } => loads.push(format!("force({anchor})")),
         DslStatement::BearingLoad { anchor, .. } => loads.push(format!("bearing({anchor})")),
@@ -3584,12 +3743,13 @@ pub fn parse_value_with_unit(raw: &str, line_no: usize) -> Result<f64> {
     let unit = s[num_end..].trim();
     let mult = match unit {
         "" | "m" | "s" | "N" | "Pa" | "W" | "C" | "degC" | "K" | "kg" | "Hz" | "W/m2" | "W/m2K"
-        | "deg" | "%" | "kg/m3" | "m/s2" | "rpm" | "rad/s" | "N/m3" | "Pa/m" => 1.0,
-        "um" => 1e-6,
-        "mm" | "ms" | "mN" | "g" => 1e-3,
+        | "deg" | "%" | "kg/m3" | "m/s2" | "rpm" | "rad/s" | "N/m3" | "Pa/m" | "V" | "A"
+        | "S/m" | "Ohm" => 1.0,
+        "um" | "uV" | "uA" => 1e-6,
+        "mm" | "ms" | "mN" | "g" | "mV" | "mA" => 1e-3,
         "cm" => 1e-2,
-        "kN" | "kPa" | "kW" | "kPa/m" => 1e3,
-        "MPa" | "MPa/m" => 1e6,
+        "kN" | "kPa" | "kW" | "kPa/m" | "kV" | "kA" => 1e3,
+        "MPa" | "MPa/m" | "MS/m" => 1e6,
         "GPa" | "N/mm3" => 1e9,
         other => {
             return Err(VoigtError::Parse(format!(

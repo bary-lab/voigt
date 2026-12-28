@@ -818,6 +818,166 @@ pub fn element_thermal_matrices(
     }
 }
 
+/// Consistent nodal scalar load vector `q_a = int_Omega N_a * q_vol dOmega` for uniform element source `q_vol`.
+/// Exact for TET4, quadratic TET10 (4-pt Gauss), and HEX8 (2x2x2 Gauss).
+pub fn element_scalar_volumetric_load(
+    elem: &Element,
+    nodes: &[Vec3],
+    q_vol: f64,
+) -> Result<(Vec<f64>, f64)> {
+    match *elem {
+        Element::Tet4(n) => {
+            let p = [nodes[n[0]], nodes[n[1]], nodes[n[2]], nodes[n[3]]];
+            let dn_ref = [
+                [-1.0, -1.0, -1.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, 0.0, 1.0],
+            ];
+            let det = jacobian_from_dn(&p, &dn_ref).det();
+            if det <= 0.0 {
+                return Err(VoigtError::Mesh("Invalid TET4 Jacobian in volumetric scalar load".into()));
+            }
+            let vol = det / 6.0;
+            let q_each = 0.25 * q_vol * vol;
+            Ok((vec![q_each; 4], vol))
+        }
+        Element::Tet10(n) => {
+            let p: [Vec3; 10] = std::array::from_fn(|i| nodes[n[i]]);
+            let mut f = vec![0.0; 10];
+            let mut vol = 0.0;
+            for (gp, w) in tet_gauss_4() {
+                let (sf, dn) = tet10_shape(gp[0], gp[1], gp[2]);
+                let det = jacobian_from_dn(&p, &dn).det();
+                if det <= 0.0 {
+                    return Err(VoigtError::Mesh("Invalid TET10 Jacobian in volumetric scalar load".into()));
+                }
+                let wt = det * w;
+                vol += wt;
+                for (dst, &s) in f.iter_mut().zip(sf.iter()) {
+                    *dst += s * q_vol * wt;
+                }
+            }
+            Ok((f, vol))
+        }
+        Element::Hex8(n) => {
+            let p: [Vec3; 8] = std::array::from_fn(|i| nodes[n[i]]);
+            let mut f = vec![0.0; 8];
+            let mut vol = 0.0;
+            for &xi in &GAUSS_2_PTS {
+                for &eta in &GAUSS_2_PTS {
+                    for &zeta in &GAUSS_2_PTS {
+                        let (sf, dn) = hex8_shape(xi, eta, zeta);
+                        let det = jacobian_from_dn(&p, &dn).det();
+                        if det <= 0.0 {
+                            return Err(VoigtError::Mesh("Invalid HEX8 Jacobian in volumetric scalar load".into()));
+                        }
+                        vol += det;
+                        for (dst, &s) in f.iter_mut().zip(sf.iter()) {
+                            *dst += s * q_vol * det;
+                        }
+                    }
+                }
+            }
+            Ok((f, vol))
+        }
+    }
+}
+
+/// Evaluate element volume-averaged electric field `E = -grad(V)`, exact Gauss-integrated
+/// Joule heating power `P_e = int sigma_e * ||grad(V)||^2 dV`, and element volume `V_e`.
+pub fn element_electric_field_and_joule(
+    elem: &Element,
+    nodes: &[Vec3],
+    voltages: &[f64],
+    sigma_e: f64,
+) -> Result<(Vec3, f64, f64)> {
+    match *elem {
+        Element::Tet4(n) => {
+            let p = [nodes[n[0]], nodes[n[1]], nodes[n[2]], nodes[n[3]]];
+            let dn_ref = [
+                [-1.0, -1.0, -1.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, 0.0, 1.0],
+            ];
+            let (j_inv, det) = jacobian_from_dn(&p, &dn_ref)
+                .inverse()
+                .ok_or_else(|| VoigtError::Mesh("Degenerate TET4 in electric solve".into()))?;
+            if det <= 0.0 {
+                return Err(VoigtError::Mesh("Inverted TET4 in electric solve".into()));
+            }
+            let vol = det / 6.0;
+            let mut grad_v = Vec3::ZERO;
+            for (&ni, &dn) in n.iter().zip(dn_ref.iter()) {
+                let g = j_inv.mul_vec(dn);
+                let v = voltages[ni];
+                grad_v += Vec3::new(g[0] * v, g[1] * v, g[2] * v);
+            }
+            let e_field = grad_v * -1.0;
+            let power = sigma_e * grad_v.norm_sq() * vol;
+            Ok((e_field, power, vol))
+        }
+        Element::Tet10(n) => {
+            let p: [Vec3; 10] = std::array::from_fn(|i| nodes[n[i]]);
+            let mut e_sum = Vec3::ZERO;
+            let mut power = 0.0;
+            let mut vol = 0.0;
+            for (gp, w) in tet_gauss_4() {
+                let (_, dn) = tet10_shape(gp[0], gp[1], gp[2]);
+                let (j_inv, det) = jacobian_from_dn(&p, &dn)
+                    .inverse()
+                    .ok_or_else(|| VoigtError::Mesh("Degenerate TET10 in electric solve".into()))?;
+                if det <= 0.0 {
+                    return Err(VoigtError::Mesh("Inverted TET10 in electric solve".into()));
+                }
+                let wt = det * w;
+                vol += wt;
+                let mut grad_v = Vec3::ZERO;
+                for (&ni, &dni) in n.iter().zip(dn.iter()) {
+                    let g = j_inv.mul_vec(dni);
+                    let v = voltages[ni];
+                    grad_v += Vec3::new(g[0] * v, g[1] * v, g[2] * v);
+                }
+                e_sum += grad_v * (-wt);
+                power += sigma_e * grad_v.norm_sq() * wt;
+            }
+            Ok((e_sum * (1.0 / vol.max(1e-30)), power, vol))
+        }
+        Element::Hex8(n) => {
+            let p: [Vec3; 8] = std::array::from_fn(|i| nodes[n[i]]);
+            let mut e_sum = Vec3::ZERO;
+            let mut power = 0.0;
+            let mut vol = 0.0;
+            for &xi in &GAUSS_2_PTS {
+                for &eta in &GAUSS_2_PTS {
+                    for &zeta in &GAUSS_2_PTS {
+                        let (_, dn) = hex8_shape(xi, eta, zeta);
+                        let (j_inv, det) = jacobian_from_dn(&p, &dn)
+                            .inverse()
+                            .ok_or_else(|| {
+                                VoigtError::Mesh("Degenerate HEX8 in electric solve".into())
+                            })?;
+                        if det <= 0.0 {
+                            return Err(VoigtError::Mesh("Inverted HEX8 in electric solve".into()));
+                        }
+                        vol += det;
+                        let mut grad_v = Vec3::ZERO;
+                        for (&ni, &dni) in n.iter().zip(dn.iter()) {
+                            let g = j_inv.mul_vec(dni);
+                            let v = voltages[ni];
+                            grad_v += Vec3::new(g[0] * v, g[1] * v, g[2] * v);
+                        }
+                        e_sum += grad_v * (-det);
+                        power += sigma_e * grad_v.norm_sq() * det;
+                    }
+                }
+            }
+            Ok((e_sum * (1.0 / vol.max(1e-30)), power, vol))
+        }
+    }
+}
+
 /// Evaluate strain [exx, eyy, ezz, gxy, gyz, gzx] from nodal displacements `u` and shape gradients.
 #[inline]
 pub(crate) fn eval_strain(grads: &[[f64; 3]], elem_nodes: &[usize], u: &[f64]) -> [f64; 6] {

@@ -433,3 +433,19 @@
     - 恒位移单轴应力松弛（非零 `disp()` 初始 `500 MPa` 保持 `1000 h` 松弛至 `90.30 MPa`）：`t = 250 / 500 / 750 / 1000 h` 全程匹配闭式解析解 $\sigma(t) = [\sigma_0^{1-n} + (n-1)EA_{\text{eff}}t]^{1/(1-n)}$，最大误差仅 **`0.0057%`**（`t=1000h` 误差 **`0.0053%`**）；
     - 同步验证 `760 C` 严苛工况 `.vgt` DSL `creep(...)` + `wasm_api` + 零 CDN HTML5 + MCP `voigt_eval` 全链路贯通及 `CREEP_STRAIN_EXCEEDED` / `CREEP_RUPTURE_RISK` 审计触发。
   - 全量验收：`#![forbid(unsafe_code)]`、`PRODUCTION_UNWRAP_EXPECT_COUNT=0`、唯一依赖 `flate2`、`cargo clippy --all-targets -- -D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings` 零警告、`wasm32-unknown-unknown` 零警告、`cargo test` **71/71 全绿**、`release-lite` **1,092 KB**（`1,118,208 bytes` / `1.07 MiB`，严格 `<= 1.15 MB`）、`release` **1.71 MiB**（`1,791,744 bytes`）。
+
+
+## v3.6.13 — 三场耦合 3D 电-热-结构多物理场焦耳热求解器（`voltage()` / `current()` / `solve: joule_heating`）
+- **材料电导率库与 3D 稳态电传导 + 焦耳热生热内核（`src/material.rs`, `src/element.rs`, `src/thermal.rs`）**：
+  - 为全部 15 种内置材料补充常温电导率 `electrical_conductivity` $\sigma_e$（`Copper_C110: 5.80e7`, `Al6061_T6: 2.50e7`, `Al7075_T6: 1.90e7`, `Steel_4140: 4.50e6`, `Steel_304: 1.39e6`, `Inconel_718: 8.00e5`, `Ti_6Al_4V: 5.80e5`, `CFRP: 2.50e4` 等），支持 `.vgt` DSL 覆写 `electrical_conductivity`。
+  - 在 `src/element.rs` 新增精确一致体源积分 `element_scalar_volumetric_load` 与电场/焦耳热恢复 `element_electric_field_and_joule`（覆盖 `TET4`/`TET10`/`HEX8`）；在 `src/thermal.rs` 复用 `element_thermal_matrices` 与 `solve_scalar_spd`（Skyline LDL^T / IC(0)-PCG / AMG-PCG）实现 `solve_electro_thermal`：求解 $-\nabla\cdot(\sigma_e\nabla V)=0$（支持 `FixedVoltage` 与 `CurrentIn` 边界）→ 精确提取电阻 $R$、总电流 $I$、电流密度 $\mathbf{J}$ 与空间焦耳体热源 $q_{\text{joule}}(\mathbf{x})=\sigma_e\|\nabla V\|^2$ → 自动馈入 `ThermalBC::ElementVolumetricHeatGen` 稳态热传导（含对流/辐射/恒温边界）→ 存在结构约束时自动串联 3D 热膨胀应力求解。
+- **全栈接口贯通（`src/dsl.rs`, `src/export.rs`, `src/audit.rs`, `src/main.rs`, `src/mcp.rs`, `src/wasm_api.rs`）**：
+  - 在 `.vgt` DSL 新增 `voltage(face=..., volts=...)`、`current(face=..., amps=...)`（支持 `V`/`mV`/`uV`/`kV`/`A`/`mA`/`uA`/`kA`/`S/m`/`MS/m` 单位）与 `solve: joule_heating(ref_temp=...)`（含电位/电流边界时自动路由至电-热/电-热-结构耦合）。
+  - 结构化输出 `electro_thermal` JSON（含 `resistance_ohm`, `total_current_a`, `joule_power_w`, `max_current_density_a_mm2`, `max_temp_c` 等）、VTU（`Voltage_V`, `CurrentDensity_A_mm2`, `Temperature_C`, `JouleHeat_W_m3`）、零 CDN HTML5 查看器、MCP 与 `wasm_api`，并在过温或高电流密度（`> 20 A/mm^2`）时自动触发 `JOULE_OVERHEAT` 工程建议。
+- **第 33 项黄金解析基准与全红线验收**：
+  - 新增 `golden_electro_thermal_joule_heating`（3D `HEX8` 铜母排 `200×20×10 mm`, $\Delta V = 50\,\text{mV}$）：
+    - 电传导精确解：$R = 1.724138\times 10^{-5}\,\Omega$、$I = 2900.00\,\text{A}$、$P = 145.000\,\text{W}$、$J = 14.500\,\text{A/mm}^2$，四项误差全部 **`0.00000%`**；
+    - Kohlrausch 焦耳热抛物线峰值温升：$\Delta T_{\max} = 46.713918^\circ\text{C}$ vs 解析 $\frac{\sigma_e\Delta V^2}{8k} = 46.713918^\circ\text{C}$（误差 **`0.00000%`**）；
+    - 三场耦合两端轴向固支母排热压应力：$\sigma_{xx} = -59.886\,\text{MPa}$ vs 解析 $-\frac{2}{3}E\alpha\Delta T_{\max} = -60.121\,\text{MPa}$（误差 **`0.3906%`**，严格吻合 16 单元梯形抛物线离散理论值 $1/256$）；
+    - 同步验证 `CurrentIn` 注入电流边界（误差 `< 0.001%`）与高电流母排 `.vgt` DSL + `wasm_api` + 零 CDN HTML5 + MCP `voigt_eval` + `JOULE_OVERHEAT` 全链路闭环。
+  - 全量验收：`#![forbid(unsafe_code)]`、`PRODUCTION_UNWRAP_EXPECT_COUNT=0`、唯一依赖 `flate2`、`cargo clippy --all-targets -- -D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings` 零警告、`wasm32-unknown-unknown` 零警告、`cargo test` **72/72 全绿**、`release-lite` **1,108 KB**（`1,134,864 bytes` / `1.08 MiB`，仅 `+16 KB`，严格 `<= 1.15 MB`）、`release` **1.74 MiB**（`1,824,816 bytes`）。

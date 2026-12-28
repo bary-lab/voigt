@@ -8,12 +8,12 @@ use crate::element::audit_mesh_quality;
 use crate::error::{Result, VoigtError};
 use crate::export::{
     attach_adaptive_history_json, attach_fatigue_json, attach_fracture_json, attach_laminate_json,
-    attach_scl_json, attach_submodel_json, creep_result_to_json, harmonic_result_to_json,
-    loadcase_envelope_result_to_json, modal_result_to_json, nonlinear_static_result_to_json,
-    plastic_result_to_json, prestressed_modal_result_to_json, random_vib_result_to_json,
-    response_spectrum_result_to_json, static_result_to_json, thermal_result_to_json,
-    topopt_result_to_json, transient_dynamic_result_to_json, vtu_fields_from_creep,
-    vtu_fields_from_dynamic,
+    attach_scl_json, attach_submodel_json, creep_result_to_json, electro_thermal_result_to_json,
+    harmonic_result_to_json, loadcase_envelope_result_to_json, modal_result_to_json,
+    nonlinear_static_result_to_json, plastic_result_to_json, prestressed_modal_result_to_json,
+    random_vib_result_to_json, response_spectrum_result_to_json, static_result_to_json,
+    thermal_result_to_json, topopt_result_to_json, transient_dynamic_result_to_json,
+    vtu_fields_from_creep, vtu_fields_from_dynamic, vtu_fields_from_electro_thermal,
     vtu_fields_from_envelope, vtu_fields_from_harmonic, vtu_fields_from_modal,
     vtu_fields_from_plastic, vtu_fields_from_random_vib, vtu_fields_from_spectrum,
     vtu_fields_from_static, vtu_fields_from_thermal, write_html_for_executed, write_vtu,
@@ -465,6 +465,13 @@ fn tool_solve(args: &JsonValue) -> Result<JsonValue> {
                     &vtu_fields_from_thermal(th, Some(st)),
                 )?;
             }
+            SimulationOutcome::ElectroThermal(et) => {
+                write_vtu(
+                    Path::new(vtu_path),
+                    &exec.mesh,
+                    &vtu_fields_from_electro_thermal(et),
+                )?;
+            }
             SimulationOutcome::Modal(md) => {
                 write_vtu(Path::new(vtu_path), &exec.mesh, &vtu_fields_from_modal(md))?;
             }
@@ -547,6 +554,9 @@ fn tool_solve(args: &JsonValue) -> Result<JsonValue> {
         SimulationOutcome::ThermoElastic(th, st) => {
             thermal_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, th, Some(st))
         }
+        SimulationOutcome::ElectroThermal(et) => {
+            electro_thermal_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, et)
+        }
         SimulationOutcome::Modal(md) => {
             modal_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, md)
         }
@@ -581,6 +591,9 @@ fn tool_solve(args: &JsonValue) -> Result<JsonValue> {
             SimulationOutcome::Plastic(pl) => Some(pl.static_result.max_von_mises),
             SimulationOutcome::Creep(cr) => Some(cr.static_result.max_von_mises),
             SimulationOutcome::ThermoElastic(_, st) => Some(st.max_von_mises),
+            SimulationOutcome::ElectroThermal(et) => {
+                et.static_result.as_ref().map(|st| st.max_von_mises)
+            }
             SimulationOutcome::TopOpt(tp) => Some(tp.optimized_static.max_von_mises),
             _ => None,
         };
@@ -698,6 +711,38 @@ fn tool_render(args: &JsonValue) -> Result<JsonValue> {
                 st,
                 view,
             )?;
+        }
+        SimulationOutcome::ElectroThermal(et) => {
+            if let Some(ref st) = et.static_result {
+                render_thermal_coupled_png(
+                    path,
+                    &exec.spec.name.to_uppercase(),
+                    &exec.mesh,
+                    &exec.material,
+                    &et.thermal_result,
+                    st,
+                    view,
+                )?;
+            } else {
+                let mut dummy = crate::structural::StaticProblem::new(exec.material.clone());
+                dummy.fix_nodes(&exec.mesh.select_nodes(|_, p| {
+                    (p.y - exec.mesh.bbox().min.y).abs() < 1e-4
+                }));
+                dummy.loads.push(crate::structural::StructuralLoad::ThermalField {
+                    nodal_temp_c: et.thermal_result.temperatures_c.clone(),
+                    ref_temp_c: et.thermal_result.min_temp_c,
+                });
+                let st = crate::structural::solve_static(&exec.mesh, &dummy)?;
+                render_thermal_coupled_png(
+                    path,
+                    &exec.spec.name.to_uppercase(),
+                    &exec.mesh,
+                    &exec.material,
+                    &et.thermal_result,
+                    &st,
+                    view,
+                )?;
+            }
         }
         SimulationOutcome::Thermal(th) => {
             // Render pure thermal by reusing static zero-stress wrapper or direct thermal contour
