@@ -11,8 +11,8 @@ use crate::harmonic::{
 };
 use crate::json::{JsonValue, j_bool, j_num, j_str, j_val};
 use crate::material::{
-    LaminateAudit, LaminateProperties, LaminateSpec, Material, evaluate_laminate_fpf_on_stresses,
-    homogenize_laminate, lookup_material,
+    LaminateAudit, LaminateProperties, LaminateSpec, Material, PiezoelectricProps,
+    evaluate_laminate_fpf_on_stresses, homogenize_laminate, lookup_material,
 };
 use crate::math::Vec3;
 use crate::mesh::{BBox, ElementKind, VolumeMesh};
@@ -25,6 +25,9 @@ use crate::modal::{
 use crate::nonlinear::{
     ConstitutiveModel, NonlinearStaticConfig, NonlinearStaticProblem, NonlinearStaticResult,
     solve_nonlinear_static,
+};
+use crate::piezo::{
+    PiezoElectricalBC, PiezoProblem, PiezoResult, PolingAxis, solve_piezoelectric,
 };
 use crate::plastic::{
     CreepConfig, CreepProblem, CreepResult, PlasticConfig, PlasticProblem, PlasticResult,
@@ -96,6 +99,14 @@ pub enum SolveSpec {
     },
     JouleHeating {
         ref_temp_c: f64,
+        target_fos: f64,
+    },
+    Piezo {
+        poling: PolingAxis,
+        d33_override: Option<f64>,
+        d31_override: Option<f64>,
+        d15_override: Option<f64>,
+        eps_r_override: Option<f64>,
         target_fos: f64,
     },
     Modal {
@@ -321,6 +332,9 @@ pub enum DslStatement {
         anchor: String,
         volts: f64,
     },
+    FloatingElectrode {
+        anchor: String,
+    },
     CurrentIn {
         anchor: String,
         amps: f64,
@@ -401,6 +415,7 @@ pub enum SimulationOutcome {
     ThermoElastic(ThermalResult, StaticResult),
     ThermalShock(Box<ThermalShockResult>),
     ElectroThermal(Box<ElectroThermalResult>),
+    Piezo(Box<PiezoResult>),
     Modal(ModalResult),
     PrestressedModal(Box<PrestressedModalResult>),
     Acoustic(Box<AcousticResult>),
@@ -627,10 +642,7 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
                     explicit_solve = true;
                 }
                 _ => {
-                    return Err(VoigtError::Parse(format!(
-                        "Line {}: unknown directive '{key}'",
-                        line_no + 1
-                    )));
+                    return Err(parse_err_val(line_no + 1, "unknown directive", &key));
                 }
             }
             continue;
@@ -732,10 +744,11 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
                             });
                         }
                         other => {
-                            return Err(VoigtError::Parse(format!(
-                                "Line {}: unknown support mode '{other}' (expected compression_only or fixed)",
-                                line_no + 1
-                            )));
+                            return Err(parse_err_val(
+                                line_no + 1,
+                                "unknown support mode (expected compression_only or fixed)",
+                                other,
+                            ));
                         }
                     }
                 }
@@ -884,6 +897,14 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
                 "darcy" | "seepage" | "porous" => {
                     solve = parse_darcy_spec(&args, line_no + 1)?;
                     explicit_solve = true;
+                }
+                "piezo" | "piezoelectric" => {
+                    solve = parse_piezo_spec(&args, line_no + 1)?;
+                    explicit_solve = true;
+                }
+                "electrode" | "floating_electrode" => {
+                    let anchor = get_anchor(&args, line_no + 1)?;
+                    statements.push(DslStatement::FloatingElectrode { anchor });
                 }
                 "optimize" | "param_optimize" | "size_optimize" => {
                     solve = SolveSpec::ParamOptimize(parse_optimize_spec(&args, &params, line_no + 1)?);
@@ -1097,26 +1118,35 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
                     statements.push(DslStatement::PointMass { anchor, mass_kg });
                 }
                 other => {
-                    return Err(VoigtError::Parse(format!(
-                        "Line {}: unknown DSL statement '{other}'",
-                        line_no + 1
-                    )));
+                    return Err(parse_err_val(line_no + 1, "unknown DSL statement", other));
                 }
             }
             continue;
         }
 
-        return Err(VoigtError::Parse(format!(
-            "Line {}: could not parse '{line}'",
-            line_no + 1
-        )));
+        return Err(parse_err_val(line_no + 1, "could not parse", line));
     }
 
     let geometry = geometry.ok_or_else(|| {
         VoigtError::parse("DSL model is missing required 'geometry:' directive")
     })?;
 
-    if !explicit_solve
+    let has_floating_electrode = statements
+        .iter()
+        .any(|s| matches!(s, DslStatement::FloatingElectrode { .. }));
+    let mat_is_piezo = lookup_material(&material_id)
+        .map(|m| m.piezo.is_some())
+        .unwrap_or(false);
+    if !explicit_solve && (has_floating_electrode || mat_is_piezo) {
+        solve = SolveSpec::Piezo {
+            poling: PolingAxis::Z,
+            d33_override: None,
+            d31_override: None,
+            d15_override: None,
+            eps_r_override: None,
+            target_fos: 2.0,
+        };
+    } else if !explicit_solve
         && statements.iter().any(|s| {
             matches!(
                 s,
@@ -1301,6 +1331,43 @@ fn execute_spec_single(
     } = spec.solve
     {
         material = material.with_thermal_conductivity_xyz(kxyz);
+    }
+    if let SolveSpec::Piezo {
+        d33_override,
+        d31_override,
+        d15_override,
+        eps_r_override,
+        ..
+    } = spec.solve
+    {
+        if d33_override.is_some()
+            || d31_override.is_some()
+            || d15_override.is_some()
+            || eps_r_override.is_some()
+        {
+            let mut pz = material.piezo.unwrap_or(PiezoelectricProps {
+                d31: -274.0e-12,
+                d33: 593.0e-12,
+                d15: 741.0e-12,
+                eps_r_11_t: 3130.0,
+                eps_r_33_t: 3400.0,
+                depoling_field_v_m: 0.8e6,
+            });
+            if let Some(v) = d33_override {
+                pz.d33 = v;
+            }
+            if let Some(v) = d31_override {
+                pz.d31 = v;
+            }
+            if let Some(v) = d15_override {
+                pz.d15 = v;
+            }
+            if let Some(v) = eps_r_override {
+                pz.eps_r_11_t = v;
+                pz.eps_r_33_t = v;
+            }
+            material = material.with_piezo(pz);
+        }
     }
 
     let loaded = match &spec.geometry {
@@ -1638,6 +1705,7 @@ pub fn primary_static_result(outcome: &SimulationOutcome) -> Option<&StaticResul
         SimulationOutcome::ThermoElastic(_, st) => Some(st),
         SimulationOutcome::ThermalShock(ts) => Some(&ts.peak_static),
         SimulationOutcome::ElectroThermal(et) => et.static_result.as_ref(),
+        SimulationOutcome::Piezo(pz) => Some(&pz.static_result),
         SimulationOutcome::PrestressedModal(pm) => Some(&pm.preload_static),
         SimulationOutcome::TopOpt(tp) => Some(&tp.optimized_static),
         SimulationOutcome::ParamOptimize(po) => Some(&po.optimized_static),
@@ -1743,6 +1811,7 @@ fn run_solve_on_mesh(
     let mut struct_loads = Vec::new();
     let mut thermal_bcs = Vec::new();
     let mut electrical_bcs = Vec::new();
+    let mut piezo_bcs = Vec::new();
     let mut pressure_release_nodes = Vec::new();
     let mut darcy_bcs = Vec::new();
     let mut perm_regions: Vec<(Vec3, Vec3, f64)> = Vec::new();
@@ -1861,9 +1930,21 @@ fn run_solve_on_mesh(
             }
             DslStatement::FixedVoltage { anchor, volts } => {
                 let nodes = resolve_anchor_nodes(mesh, holes, anchor)?;
+                piezo_bcs.push(PiezoElectricalBC::FixedVoltage {
+                    name: anchor.clone(),
+                    nodes: nodes.clone(),
+                    volts: *volts,
+                });
                 electrical_bcs.push(ElectricalBC::FixedVoltage {
                     nodes,
                     volts: *volts,
+                });
+            }
+            DslStatement::FloatingElectrode { anchor } => {
+                let nodes = resolve_anchor_nodes(mesh, holes, anchor)?;
+                piezo_bcs.push(PiezoElectricalBC::FloatingElectrode {
+                    name: anchor.clone(),
+                    nodes,
                 });
             }
             DslStatement::CurrentIn { anchor, amps } => {
@@ -2057,6 +2138,14 @@ fn run_solve_on_mesh(
                 prob.structural_problem = Some(st_prob);
             }
             SimulationOutcome::ElectroThermal(Box::new(solve_electro_thermal(mesh, &prob)?))
+        }
+        SolveSpec::Piezo { poling, .. } => {
+            let mut prob = PiezoProblem::new(material.clone(), *poling);
+            prob.constraints = constraints;
+            prob.reaction_groups = reaction_groups;
+            prob.loads = struct_loads;
+            prob.electrical_bcs = piezo_bcs;
+            SimulationOutcome::Piezo(Box::new(solve_piezoelectric(mesh, &prob)?))
         }
         SolveSpec::Modal { num_modes, .. } => {
             let mut prob = ModalProblem::new(material.clone(), *num_modes);
@@ -3026,9 +3115,7 @@ fn parse_named_args(
         if let Some((k, v)) = part.split_once('=') {
             map.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
         } else {
-            return Err(VoigtError::Parse(format!(
-                "Line {line_no}: expected key=value argument, got '{part}'"
-            )));
+            return Err(parse_err_val(line_no, "expected key=value argument", part));
         }
     }
     Ok(map)
@@ -3039,19 +3126,16 @@ fn get_anchor(args: &std::collections::BTreeMap<String, String>, line_no: usize)
         .get("face")
         .or_else(|| args.get("hole"))
         .or_else(|| args.get("region"))
-        .ok_or_else(|| {
-            VoigtError::Parse(format!(
-                "Line {line_no}: expected face=\"...\" or hole=\"...\" anchor"
-            ))
-        })?;
+        .ok_or_else(|| parse_err_line(line_no, "expected face=\"...\" or hole=\"...\" anchor"))?;
     Ok(unquote(raw).unwrap_or_else(|| raw.clone()))
 }
 
 fn parse_geometry_expr(val: &str, line_no: usize) -> Result<GeometrySpec> {
     let (fname, args) = split_call(val).ok_or_else(|| {
-        VoigtError::Parse(format!(
-            "Line {line_no}: geometry must be part(\"...\"), stl(\"...\"), obj(\"...\"), bary(\"...\"), or box(x,y,z)"
-        ))
+        parse_err_line(
+            line_no,
+            "geometry must be part(\"...\"), stl(\"...\"), obj(\"...\"), bary(\"...\"), or box(x,y,z)",
+        )
     })?;
     match fname.to_ascii_lowercase().as_str() {
         "part" | "builtin" => {
@@ -3073,9 +3157,7 @@ fn parse_geometry_expr(val: &str, line_no: usize) -> Result<GeometrySpec> {
         "box" => {
             let parts = split_top_level_commas(args);
             if parts.len() != 3 {
-                return Err(VoigtError::Parse(format!(
-                    "Line {line_no}: box(lx, ly, lz) requires 3 dimensions"
-                )));
+                return Err(parse_err_line(line_no, "box(lx, ly, lz) requires 3 dimensions"));
             }
             let x = parse_value_with_unit(parts[0], line_no)?;
             let y = parse_value_with_unit(parts[1], line_no)?;
@@ -3084,26 +3166,20 @@ fn parse_geometry_expr(val: &str, line_no: usize) -> Result<GeometrySpec> {
                 size: Vec3::new(x, y, z),
             })
         }
-        other => Err(VoigtError::Parse(format!(
-            "Line {line_no}: unknown geometry source '{other}'"
-        ))),
+        other => Err(parse_err_val(line_no, "unknown geometry source", other)),
     }
 }
 
 fn parse_mesh_expr(val: &str, line_no: usize) -> Result<(ElementKind, f64, bool)> {
     let (fname, args) = split_call(val).ok_or_else(|| {
-        VoigtError::Parse(format!(
-            "Line {line_no}: mesh must be hex8(size=...), tet4(size=...), or tet10(size=...)"
-        ))
+        parse_err_line(line_no, "mesh must be hex8(size=...), tet4(size=...), or tet10(size=...)")
     })?;
     let kind = match fname.to_ascii_lowercase().as_str() {
         "hex8" | "c3d8" | "c3d8i" => ElementKind::Hex8,
         "tet4" | "c3d4" => ElementKind::Tet4,
         "tet10" | "c3d10" => ElementKind::Tet10,
         other => {
-            return Err(VoigtError::Parse(format!(
-                "Line {line_no}: unknown mesh element kind '{other}'"
-            )));
+            return Err(parse_err_val(line_no, "unknown mesh element kind", other));
         }
     };
     let map = parse_named_args(args, line_no)?;
@@ -3223,6 +3299,7 @@ fn parse_solve_expr(val: &str, params: &[DslParam], line_no: usize) -> Result<So
                     target_fos: fos,
                 })
             }
+            "piezo" | "piezoelectric" => parse_piezo_spec(&map, line_no),
             "modal" | "prestressed_modal" | "stress_stiffened_modal" | "prestress_modal" => {
                 let modes = opt_arg_f64(&map, "modes", line_no)?
                     .unwrap_or(4.0) as usize;
@@ -3299,9 +3376,7 @@ fn parse_solve_expr(val: &str, params: &[DslParam], line_no: usize) -> Result<So
                     max_iters: iters,
                 })
             }
-            other => Err(VoigtError::Parse(format!(
-                "Line {line_no}: unknown solve mode '{other}'"
-            ))),
+            other => Err(parse_err_val(line_no, "unknown solve mode", other)),
         }
 }
 
@@ -3446,6 +3521,38 @@ fn parse_thermal_shock_spec(
         theta: theta.clamp(0.5, 1.0),
         target_fos,
         k_xyz_override,
+    })
+}
+
+#[inline(never)]
+fn parse_piezo_spec(
+    map: &std::collections::BTreeMap<String, String>,
+    line_no: usize,
+) -> Result<SolveSpec> {
+    let poling = if let Some(p_raw) = map.get("poling").or_else(|| map.get("axis")) {
+        let s = unquote(p_raw).unwrap_or_else(|| p_raw.clone());
+        PolingAxis::parse(&s).ok_or_else(|| {
+            parse_err_val(
+                line_no,
+                "unknown piezo poling axis (expected x, -x, y, -y, z, -z)",
+                &s,
+            )
+        })?
+    } else {
+        PolingAxis::Z
+    };
+    let d33_override = opt_arg_f64(map, "d33", line_no)?;
+    let d31_override = opt_arg_f64(map, "d31", line_no)?;
+    let d15_override = opt_arg_f64(map, "d15", line_no)?;
+    let eps_r_override = opt_arg_f64(map, "eps_r|permittivity", line_no)?;
+    let target_fos = opt_arg_f64(map, "safety_factor|fos", line_no)?.unwrap_or(2.0);
+    Ok(SolveSpec::Piezo {
+        poling,
+        d33_override,
+        d31_override,
+        d15_override,
+        eps_r_override,
+        target_fos,
     })
 }
 
@@ -3688,17 +3795,10 @@ fn parse_box6_expr(s: &str, line_no: usize) -> Result<(Vec3, Vec3)> {
     let inner = t
         .strip_prefix('[')
         .and_then(|r| r.strip_suffix(']'))
-        .ok_or_else(|| {
-            VoigtError::Parse(format!(
-                "Line {line_no}: expected [x0,y0,z0, x1,y1,z1] box, got '{s}'"
-            ))
-        })?;
+        .ok_or_else(|| parse_err_val(line_no, "expected [x0,y0,z0, x1,y1,z1] box", s))?;
     let parts = split_top_level_commas(inner);
     if parts.len() != 6 {
-        return Err(VoigtError::Parse(format!(
-            "Line {line_no}: box region requires 6 coordinates, got {}",
-            parts.len()
-        )));
+        return Err(parse_err_line(line_no, "box region requires 6 coordinates"));
     }
     let vals: Vec<f64> = parts
         .iter()
@@ -3715,15 +3815,10 @@ fn parse_vec3_expr(s: &str, line_no: usize) -> Result<Vec3> {
     let inner = t
         .strip_prefix('[')
         .and_then(|r| r.strip_suffix(']'))
-        .ok_or_else(|| {
-            VoigtError::Parse(format!("Line {line_no}: expected [x, y, z] vector, got '{s}'"))
-        })?;
+        .ok_or_else(|| parse_err_val(line_no, "expected [x, y, z] vector", s))?;
     let parts = split_top_level_commas(inner);
     if parts.len() != 3 {
-        return Err(VoigtError::Parse(format!(
-            "Line {line_no}: vector must have 3 components, got {}",
-            parts.len()
-        )));
+        return Err(parse_err_line(line_no, "vector must have 3 components"));
     }
     Ok(Vec3::new(
         parse_value_with_unit(parts[0], line_no)?,
@@ -3738,17 +3833,10 @@ fn parse_optional_vec3_expr(s: &str, line_no: usize) -> Result<([bool; 3], [f64;
     let inner = t
         .strip_prefix('[')
         .and_then(|r| r.strip_suffix(']'))
-        .ok_or_else(|| {
-            VoigtError::Parse(format!(
-                "Line {line_no}: expected [dx, dy, dz] displacement vector, got '{s}'"
-            ))
-        })?;
+        .ok_or_else(|| parse_err_val(line_no, "expected [dx, dy, dz] displacement vector", s))?;
     let parts = split_top_level_commas(inner);
     if parts.len() != 3 {
-        return Err(VoigtError::Parse(format!(
-            "Line {line_no}: displacement vector must have 3 components, got {}",
-            parts.len()
-        )));
+        return Err(parse_err_line(line_no, "displacement vector must have 3 components"));
     }
     let mut mask = [false; 3];
     let mut vals = [0.0; 3];
@@ -3764,9 +3852,7 @@ fn parse_optional_vec3_expr(s: &str, line_no: usize) -> Result<([bool; 3], [f64;
         }
     }
     if !mask.iter().any(|&b| b) {
-        return Err(VoigtError::Parse(format!(
-            "Line {line_no}: disp() must constrain at least one axis"
-        )));
+        return Err(parse_err_line(line_no, "disp() must constrain at least one axis"));
     }
     Ok((mask, vals))
 }
@@ -3951,6 +4037,7 @@ pub fn inspect_dsl(dsl_text: &str, _base_dir: Option<&Path>) -> Result<DslDiagno
         SolveSpec::ThermoElastic { .. } => "thermo_elastic",
         SolveSpec::ThermalShock { .. } => "thermal_shock",
         SolveSpec::JouleHeating { .. } => "joule_heating",
+        SolveSpec::Piezo { .. } => "piezoelectric",
         SolveSpec::Modal { .. } => "modal",
         SolveSpec::PrestressedModal { .. } => "prestressed_modal",
         SolveSpec::Acoustic { .. } => "acoustic",
@@ -4010,6 +4097,9 @@ pub fn inspect_dsl(dsl_text: &str, _base_dir: Option<&Path>) -> Result<DslDiagno
             } => bcs.push(format!("radiation({anchor},eps={emissivity:.2})")),
             DslStatement::FixedVoltage { anchor, volts } => {
                 bcs.push(format!("voltage({anchor}={volts:.4}V)"))
+            }
+            DslStatement::FloatingElectrode { anchor } => {
+                bcs.push(tag_anchor("electrode", anchor))
             }
             DslStatement::PressureRelease { anchor } => {
                 bcs.push(tag_anchor("pressure_release", anchor))
@@ -4098,9 +4188,7 @@ fn parse_laminate_spec(
         .or_else(|| args.get("material"))
         .or_else(|| args.get("ply"))
         .ok_or_else(|| {
-            VoigtError::Parse(format!(
-                "Line {line_no}: laminate() requires base=<material_id> (e.g. CFRP_T300)"
-            ))
+            parse_err_line(line_no, "laminate() requires base=<material_id> (e.g. CFRP_T300)")
         })?;
     let base_material_id = unquote(base_raw).unwrap_or_else(|| base_raw.clone());
 
@@ -4108,28 +4196,18 @@ fn parse_laminate_spec(
         .get("angles")
         .or_else(|| args.get("layup"))
         .or_else(|| args.get("stack"))
-        .ok_or_else(|| {
-            VoigtError::Parse(format!(
-                "Line {line_no}: laminate() requires angles=[0, 45, -45, 90]"
-            ))
-        })?;
+        .ok_or_else(|| parse_err_line(line_no, "laminate() requires angles=[0, 45, -45, 90]"))?;
     let t = ang_raw.trim();
     let inner = t
         .strip_prefix('[')
         .and_then(|r| r.strip_suffix(']'))
-        .ok_or_else(|| {
-            VoigtError::Parse(format!(
-                "Line {line_no}: laminate angles must be a bracketed list [...], got '{ang_raw}'"
-            ))
-        })?;
+        .ok_or_else(|| parse_err_val(line_no, "laminate angles must be a bracketed list [...]", ang_raw))?;
     let mut angles_deg = Vec::new();
     for part in split_top_level_commas(inner) {
         angles_deg.push(parse_value_with_unit(part, line_no)?);
     }
     if angles_deg.is_empty() {
-        return Err(VoigtError::Parse(format!(
-            "Line {line_no}: laminate angles list cannot be empty"
-        )));
+        return Err(parse_err_line(line_no, "laminate angles list cannot be empty"));
     }
 
     let symmetric = args
@@ -4186,9 +4264,11 @@ fn parse_spectrum_spec(
         "srss" => SpectrumCombination::Srss,
         "cqc" => SpectrumCombination::Cqc,
         other => {
-            return Err(VoigtError::Parse(format!(
-                "Line {line_no}: unknown spectrum combination method '{other}' (expected cqc or srss)"
-            )));
+            return Err(parse_err_val(
+                line_no,
+                "unknown spectrum combination method (expected cqc or srss)",
+                other,
+            ));
         }
     };
     let excitation_dir = if let Some(d_str) = map.get("dir").or_else(|| map.get("direction")) {
@@ -4259,9 +4339,11 @@ fn parse_fracture_spec(
         "edge" | "sent" | "single_edge" => CrackType::Edge,
         "surface" | "semi_elliptical" | "elliptical" | "newman_raju" => CrackType::Surface,
         other => {
-            return Err(VoigtError::Parse(format!(
-                "Line {line_no}: unknown fracture crack type '{other}' (expected through, edge, or surface)"
-            )));
+            return Err(parse_err_val(
+                line_no,
+                "unknown fracture crack type (expected through, edge, or surface)",
+                other,
+            ));
         }
     };
 
@@ -4332,14 +4414,14 @@ fn parse_hertz_spec(
         "cylinder" | "roller" | "gear" | "line" => HertzContactType::Cylinder,
         "pin_in_hole" | "pin" | "bore" | "internal" | "journal" => HertzContactType::PinInHole,
         other => {
-            return Err(VoigtError::Parse(format!(
-                "Line {line_no}: unknown hertz contact type '{other}' (expected sphere, cylinder, or pin_in_hole)"
-            )));
+            return Err(parse_err_val(
+                line_no,
+                "unknown hertz contact type (expected sphere, cylinder, or pin_in_hole)",
+                other,
+            ));
         }
     };
-    let r1_m = opt_arg_f64(map, "r1|radius|r|r_pin", line_no)?.ok_or_else(|| {
-        VoigtError::Parse(format!("Line {line_no}: hertz(...) requires r1=..."))
-    })?;
+    let r1_m = req_arg_f64(map, "r1|radius|r|r_pin", line_no, "hertz(...) requires r1=...")?;
     let r2_m = opt_arg_f64(map, "r2|r_hole|r_bore", line_no)?;
     let length_m = opt_arg_f64(map, "length|l|width|b", line_no)?;
     let force_n = opt_arg_f64(map, "force|f|load", line_no)?;
@@ -4506,6 +4588,11 @@ fn parse_err_line(line_no: usize, msg: &str) -> VoigtError {
     VoigtError::Parse(format!("Line {line_no}: {msg}"))
 }
 
+#[inline(never)]
+fn parse_err_val(line_no: usize, msg: &str, val: &str) -> VoigtError {
+    VoigtError::Parse(format!("Line {line_no}: {msg}: '{val}'"))
+}
+
 pub fn parse_value_with_unit(raw: &str, line_no: usize) -> Result<f64> {
     let s = raw.trim();
     let mut num_end = 0usize;
@@ -4528,9 +4615,9 @@ pub fn parse_value_with_unit(raw: &str, line_no: usize) -> Result<f64> {
             break;
         }
     }
-    let num: f64 = s[..num_end].parse().map_err(|_| {
-        VoigtError::Parse(format!("Line {line_no}: invalid number in '{raw}'"))
-    })?;
+    let num: f64 = s[..num_end]
+        .parse()
+        .map_err(|_| parse_err_val(line_no, "invalid number", raw))?;
     let unit = s[num_end..].trim();
     let mult = match unit {
         "" | "m" | "s" | "N" | "Pa" | "W" | "C" | "degC" | "K" | "kg" | "Hz" | "W/m2" | "W/m2K"
@@ -4547,9 +4634,7 @@ pub fn parse_value_with_unit(raw: &str, line_no: usize) -> Result<f64> {
         "MPa" | "MPa/m" | "MS/m" => 1e6,
         "GPa" | "N/mm3" => 1e9,
         other => {
-            return Err(VoigtError::Parse(format!(
-                "Line {line_no}: unknown unit suffix '{other}' in '{raw}'"
-            )));
+            return Err(parse_err_val(line_no, "unknown unit suffix", other));
         }
     };
     Ok(num * mult)

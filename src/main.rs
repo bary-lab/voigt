@@ -343,6 +343,19 @@ fn run_cli() -> Result<()> {
                         );
                     }
                 }
+                SimulationOutcome::Piezo(pz) => {
+                    println!(
+                        "  [Piezoelectric ({})] max_disp={:.4} um | V_oc={:.3} V | F_blk={:.2} N | Q={:.2} nC | C={:.2} nF | E_max={:.3} kV/mm ({:.1} ms)",
+                        pz.poling_axis,
+                        pz.max_disp_um,
+                        pz.open_circuit_voltage_v,
+                        pz.blocked_force_n,
+                        pz.total_charge_nc,
+                        pz.capacitance_nf,
+                        pz.max_electric_field_kv_mm,
+                        pz.total_time_ms
+                    );
+                }
                 SimulationOutcome::Modal(md) => {
                     for m in &md.modes {
                         println!(
@@ -759,7 +772,7 @@ fn run_cli() -> Result<()> {
                     "  diff <old.vgt> <new.vgt>  Compare two FEA revisions for CI sign-off (--json)\n",
                     "  inspect <target>    Inspect .vgt/STL/OBJ/STEP(.stp)/bary file or built-in parametric part\n",
                     "  bench [10k|50k|200k|all]  Run 10k/50k/200k DOF scaling & analytical accuracy benchmarks\n",
-                    "  materials           List 18 built-in engineering materials (isotropic, orthotropic, hyperelastic SI)\n",
+                    "  materials           List 21 built-in engineering materials (isotropic, orthotropic, hyperelastic, piezo SI)\n",
                     "  mcp                 Start Slim 5-Tool JSON-RPC 2.0 MCP server on stdio\n",
                     "  version             Print Voigt version"
                 ),

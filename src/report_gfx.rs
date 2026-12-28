@@ -1857,6 +1857,16 @@ pub fn render_executed_png(
                 )
             }
         }
+        SimulationOutcome::Piezo(pz) => render_static_report_png(
+            path,
+            &format!("{name} (PIEZO {:.1}V)", pz.open_circuit_voltage_v),
+            &exec.mesh,
+            &exec.material,
+            &pz.static_result,
+            view,
+            cm,
+            None,
+        ),
         SimulationOutcome::Thermal(th) => {
             render_thermal_fallback(path, &name, &exec.mesh, &exec.material, th, view)
         }

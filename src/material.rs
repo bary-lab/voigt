@@ -1,6 +1,62 @@
 use crate::error::{Result, VoigtError};
 use crate::math::{Mat3, StressTensor};
 
+#[inline(never)]
+fn mat_err(id: &str, msg: &str) -> VoigtError {
+    VoigtError::InvalidInput(format!("Material '{id}' {msg}"))
+}
+
+/// Vacuum electric permittivity epsilon_0 [F/m].
+pub const VACUUM_PERMITTIVITY: f64 = 8.854_187_812_8e-12;
+
+/// 3D Piezoelectric electromechanical coupling properties in principal poling frame
+/// (poling axis = local 3 / Z, transverse isotropic in 1-2 plane).
+#[derive(Debug, Clone, Copy)]
+pub struct PiezoelectricProps {
+    /// Transverse piezoelectric strain constant d31 [m/V = C/N]
+    pub d31: f64,
+    /// Longitudinal piezoelectric strain constant d33 [m/V = C/N]
+    pub d33: f64,
+    /// Shear piezoelectric strain constant d15 [m/V = C/N]
+    pub d15: f64,
+    /// Constant-stress relative dielectric permittivity perpendicular to poling (eps_r_11^T)
+    pub eps_r_11_t: f64,
+    /// Constant-stress relative dielectric permittivity along poling axis (eps_r_33^T)
+    pub eps_r_33_t: f64,
+    /// Depolarization / coercive electric field limit [V/m]
+    pub depoling_field_v_m: f64,
+}
+
+impl PiezoelectricProps {
+    pub fn validate(&self, mat_id: &str) -> Result<()> {
+        if !(self.d31.is_finite()
+            && self.d33.is_finite()
+            && self.d15.is_finite()
+            && self.eps_r_11_t.is_finite()
+            && self.eps_r_11_t > 0.0
+            && self.eps_r_33_t.is_finite()
+            && self.eps_r_33_t > 0.0
+            && self.depoling_field_v_m.is_finite()
+            && self.depoling_field_v_m > 0.0)
+        {
+            return Err(mat_err(
+                mat_id,
+                "piezoelectric constants must be finite with positive permittivity & depoling field",
+            ));
+        }
+        Ok(())
+    }
+
+    /// IEEE-176 strain-charge matrix `d` (3x6) in Voigt order `[xx, yy, zz, xy, yz, zx]` for local poling axis 3 (Z).
+    pub fn d_matrix_local(&self) -> [[f64; 6]; 3] {
+        [
+            [0.0, 0.0, 0.0, 0.0, 0.0, self.d15],
+            [0.0, 0.0, 0.0, 0.0, self.d15, 0.0],
+            [self.d31, self.d31, self.d33, 0.0, 0.0, 0.0],
+        ]
+    }
+}
+
 /// Full 3D orthotropic elastic constants in principal material axes (1, 2, 3), SI units [Pa].
 #[derive(Debug, Clone, Copy)]
 pub struct OrthotropicElastic {
@@ -41,15 +97,14 @@ impl OrthotropicElastic {
     pub fn validate(&self, mat_id: &str) -> Result<()> {
         let pos_vals = [self.e1, self.e2, self.e3, self.g12, self.g23, self.g13];
         if pos_vals.iter().any(|&v| !(v.is_finite() && v > 0.0)) {
-            return Err(VoigtError::InvalidInput(format!(
-                "Material '{mat_id}' orthotropic moduli (E1..E3, G12..G13) must be positive finite"
-            )));
+            return Err(mat_err(
+                mat_id,
+                "orthotropic moduli (E1..E3, G12..G13) must be positive finite",
+            ));
         }
         let nus = [self.nu12, self.nu23, self.nu13];
         if nus.iter().any(|&v| !v.is_finite()) {
-            return Err(VoigtError::InvalidInput(format!(
-                "Material '{mat_id}' orthotropic Poisson ratios must be finite"
-            )));
+            return Err(mat_err(mat_id, "orthotropic Poisson ratios must be finite"));
         }
         let nu21 = self.nu12 * (self.e2 / self.e1);
         let nu32 = self.nu23 * (self.e3 / self.e2);
@@ -123,9 +178,10 @@ impl OrthotropicStrength {
             self.xt, self.xc, self.yt, self.yc, self.zt, self.zc, self.s12, self.s23, self.s13,
         ];
         if all.iter().any(|&v| !(v.is_finite() && v > 0.0)) {
-            return Err(VoigtError::InvalidInput(format!(
-                "Material '{mat_id}' directional strengths must all be positive finite"
-            )));
+            return Err(mat_err(
+                mat_id,
+                "directional strengths must all be positive finite",
+            ));
         }
         Ok(())
     }
@@ -207,6 +263,8 @@ pub struct Material {
     pub orthotropic: Option<OrthotropicElastic>,
     /// Optional 3D directional strengths for Tsai-Wu composite failure index.
     pub ortho_strength: Option<OrthotropicStrength>,
+    /// Optional 3D piezoelectric electro-mechanical coupling properties (PZT_5H, PZT_4, PVDF, etc.).
+    pub piezo: Option<PiezoelectricProps>,
     /// Material orientation Euler angles [rx, ry, rz] in degrees (R = Rz(rz) * Ry(ry) * Rx(rx)).
     /// Setting rz = theta rotates principal fiber axis 1 by theta degrees in the XY plane.
     pub orientation_deg: [f64; 3],
@@ -231,6 +289,12 @@ impl Material {
     pub fn with_thermal_conductivity_xyz(mut self, k_xyz: [f64; 3]) -> Self {
         self.thermal_conductivity = k_xyz[0];
         self.thermal_conductivity_xyz = Some(k_xyz);
+        self
+    }
+
+    /// Attach or override 3D piezoelectric electromechanical coupling constants.
+    pub fn with_piezo(mut self, piezo: PiezoelectricProps) -> Self {
+        self.piezo = Some(piezo);
         self
     }
 
@@ -274,23 +338,20 @@ impl Material {
             )));
         }
         if !(self.density.is_finite() && self.density > 0.0) {
-            return Err(VoigtError::InvalidInput(format!(
-                "Material '{}' density must be positive finite",
-                self.id
-            )));
+            return Err(mat_err(&self.id, "density must be positive finite"));
         }
         if !(self.thermal_conductivity.is_finite() && self.thermal_conductivity > 0.0) {
-            return Err(VoigtError::InvalidInput(format!(
-                "Material '{}' thermal conductivity must be positive finite",
-                self.id
-            )));
+            return Err(mat_err(
+                &self.id,
+                "thermal conductivity must be positive finite",
+            ));
         }
         if let Some(kxyz) = self.thermal_conductivity_xyz {
             if kxyz.iter().any(|&v| !(v.is_finite() && v > 0.0)) {
-                return Err(VoigtError::InvalidInput(format!(
-                    "Material '{}' orthotropic thermal conductivities [kx,ky,kz] must be positive finite",
-                    self.id
-                )));
+                return Err(mat_err(
+                    &self.id,
+                    "orthotropic thermal conductivities [kx,ky,kz] must be positive finite",
+                ));
             }
         }
         if let Some(ortho) = &self.orthotropic {
@@ -299,11 +360,11 @@ impl Material {
         if let Some(str_o) = &self.ortho_strength {
             str_o.validate(&self.id)?;
         }
+        if let Some(pz) = &self.piezo {
+            pz.validate(&self.id)?;
+        }
         if self.orientation_deg.iter().any(|&a| !a.is_finite()) {
-            return Err(VoigtError::InvalidInput(format!(
-                "Material '{}' orientation angles must be finite",
-                self.id
-            )));
+            return Err(mat_err(&self.id, "orientation angles must be finite"));
         }
         Ok(())
     }
@@ -532,7 +593,10 @@ ABS|ABS (3D Printed / Injection)|3D Printing\n\
 Nylon_PA12|Nylon PA12 (SLS / MJF)|3D Printing\n\
 Silicone_60A|Silicone Rubber (Shore 60A, Hyperelastic)|Elastomer\n\
 Natural_Rubber|Natural Rubber (Vulcanized NR 50A, Hyperelastic)|Elastomer\n\
-Neoprene_70A|Neoprene CR Rubber (Shore 70A, Hyperelastic)|Elastomer";
+Neoprene_70A|Neoprene CR Rubber (Shore 70A, Hyperelastic)|Elastomer\n\
+PZT_5H|Lead Zirconate Titanate PZT-5H (Soft Piezoceramic)|Piezoelectric\n\
+PZT_4|Lead Zirconate Titanate PZT-4 (Hard Ultrasonic Piezoceramic)|Piezoelectric\n\
+PVDF|Polyvinylidene Fluoride PVDF (Piezoelectric Polymer Film)|Piezoelectric";
 
 // [E, nu, Sy, Su, rho, k, sigma_e, cp, alpha, Tmax, cost]
 const BUILTIN_MAT_NUMS: &[[f64; 11]] = &[
@@ -554,6 +618,9 @@ const BUILTIN_MAT_NUMS: &[[f64; 11]] = &[
     [3.19e6, 0.45, 8.0e6, 10.0e6, 1150.0, 0.20, 1.0e-13, 1300.0, 250.0e-6, 200.0, 0.45],
     [2.044e6, 0.46, 15.0e6, 25.0e6, 930.0, 0.14, 1.0e-13, 1900.0, 220.0e-6, 80.0, 0.30],
     [5.22e6, 0.45, 12.0e6, 18.0e6, 1230.0, 0.19, 1.0e-12, 1600.0, 200.0e-6, 110.0, 0.40],
+    [62.0e9, 0.31, 60.0e6, 75.0e6, 7500.0, 1.1, 1.0e-10, 420.0, 4.0e-6, 150.0, 6.0],
+    [81.3e9, 0.33, 80.0e6, 100.0e6, 7500.0, 1.8, 1.0e-10, 420.0, 4.0e-6, 250.0, 5.5],
+    [2.5e9, 0.34, 50.0e6, 60.0e6, 1780.0, 0.19, 1.0e-12, 1400.0, 120.0e-6, 80.0, 1.2],
 ];
 
 // (index, [e1,e2,e3,nu12,nu23,nu13,g12,g23,g13], [xt,xc,yt,yc,zt,zc,s12,s23,s13])
@@ -578,6 +645,23 @@ const BUILTIN_ORTHO: &[(usize, [f64; 9], [f64; 9])] = &[
         [2.0e9, 2.0e9, 1.25e9, 0.37, 0.33, 0.33, 0.73e9, 0.47e9, 0.47e9],
         [46.0e6, 58.0e6, 46.0e6, 58.0e6, 24.0e6, 48.0e6, 26.0e6, 17.0e6, 17.0e6],
     ),
+    (
+        18,
+        [62.0e9, 62.0e9, 48.0e9, 0.31, 0.39, 0.39, 23.5e9, 23.0e9, 23.0e9],
+        [60.0e6, 500.0e6, 60.0e6, 500.0e6, 60.0e6, 500.0e6, 45.0e6, 45.0e6, 45.0e6],
+    ),
+    (
+        19,
+        [81.3e9, 81.3e9, 64.5e9, 0.33, 0.36, 0.36, 30.6e9, 25.6e9, 25.6e9],
+        [80.0e6, 600.0e6, 80.0e6, 600.0e6, 80.0e6, 600.0e6, 55.0e6, 55.0e6, 55.0e6],
+    ),
+];
+
+// (index, [d31, d33, d15, eps_r_11_t, eps_r_33_t, depoling_field_v_m])
+const BUILTIN_PIEZO: &[(usize, [f64; 6])] = &[
+    (18, [-274.0e-12, 593.0e-12, 741.0e-12, 3130.0, 3400.0, 0.8e6]),
+    (19, [-123.0e-12, 289.0e-12, 496.0e-12, 1475.0, 1300.0, 1.5e6]),
+    (20, [23.0e-12, -33.0e-12, 0.0, 12.0, 12.0, 40.0e6]),
 ];
 
 #[inline(never)]
@@ -613,6 +697,17 @@ pub fn builtin_materials() -> Vec<Material> {
                 8 => Some([6.5, 6.5, 0.8]), // CFRP Woven: high in-plane k1=k2, low through-thickness k3
                 _ => None,
             };
+            let piezo = BUILTIN_PIEZO
+                .iter()
+                .find(|&&(pi, _)| pi == idx)
+                .map(|&(_, p)| PiezoelectricProps {
+                    d31: p[0],
+                    d33: p[1],
+                    d15: p[2],
+                    eps_r_11_t: p[3],
+                    eps_r_33_t: p[4],
+                    depoling_field_v_m: p[5],
+                });
             Material {
                 id: id.into(),
                 name: name.into(),
@@ -631,6 +726,7 @@ pub fn builtin_materials() -> Vec<Material> {
                 relative_cost: n[10],
                 orthotropic,
                 ortho_strength,
+                piezo,
                 orientation_deg: [0.0; 3],
             }
         })
@@ -664,6 +760,9 @@ pub fn lookup_material(query: &str) -> Result<Material> {
         "silicone" | "silicone_60a" | "silicone60a" | "vmq" => "Silicone_60A",
         "rubber" | "natural_rubber" | "nr" | "elastomer" => "Natural_Rubber",
         "neoprene" | "neoprene_70a" | "neoprene70a" | "cr" => "Neoprene_70A",
+        "pzt" | "pzt5h" | "pzt_5h" | "piezo" => "PZT_5H",
+        "pzt4" | "pzt_4" => "PZT_4",
+        "pvdf" => "PVDF",
         _ => "",
     };
 

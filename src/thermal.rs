@@ -1083,7 +1083,7 @@ pub struct ThermalShockResult {
 
 /// Build 6-DOF isostatic 3-2-1 rigid-body pinning on three non-collinear nodes so an otherwise
 /// unconstrained solid can expand freely with zero artificial thermal stress while staying SPD.
-fn add_isostatic_321_pins(mesh: &VolumeMesh, constraints: &mut Vec<NodeConstraint>) {
+pub(crate) fn add_isostatic_321_pins(mesh: &VolumeMesh, constraints: &mut Vec<NodeConstraint>) {
     if mesh.num_nodes() < 3 {
         return;
     }

@@ -8,8 +8,8 @@ use crate::export::{
     acoustic_summary_json, adaptive_history_json, creep_summary_json, darcy_summary_json,
     electro_thermal_summary_json, fatigue_summary_json, fracture_result_to_json,
     hertz_result_to_json, hyperelastic_summary_json, laminate_audit_to_json,
-    param_optimize_summary_json, port_stiffness_summary_json, psd_fatigue_summary_json,
-    response_spectrum_summary_json, thermal_shock_summary_json,
+    param_optimize_summary_json, piezo_summary_json, port_stiffness_summary_json,
+    psd_fatigue_summary_json, response_spectrum_summary_json, thermal_shock_summary_json,
 };
 use crate::geometry::NamedHole;
 use crate::harmonic::{FatigueResult, FractureResult, HarmonicResult, HertzResult, evaluate_fatigue};
@@ -19,6 +19,7 @@ use crate::math::{Vec3, compact_sort_by, compact_sort_f64};
 use crate::mesh::VolumeMesh;
 use crate::modal::{AcousticResult, ModalResult, PrestressedModalResult};
 use crate::nonlinear::NonlinearStaticResult;
+use crate::piezo::PiezoResult;
 use crate::plastic::{CreepResult, PlasticResult};
 use crate::random_vib::{PsdFatigueResult, RandomVibResult, ResponseSpectrumResult};
 use crate::structural::{
@@ -163,6 +164,7 @@ pub struct EngineeringAudit {
     pub param_optimize: Option<Box<ParamOptResult>>,
     pub psd_fatigue: Option<Box<PsdFatigueResult>>,
     pub thermal_shock: Option<Box<ThermalShockResult>>,
+    pub piezoelectric: Option<Box<PiezoResult>>,
     pub modal_mass_ratios_xyz: Option<[f64; 3]>,
     pub response_spectrum: Option<Box<ResponseSpectrumResult>>,
     pub hotspots: Vec<HotspotInfo>,
@@ -215,6 +217,7 @@ impl EngineeringAudit {
             param_optimize: None,
             psd_fatigue: None,
             thermal_shock: None,
+            piezoelectric: None,
             modal_mass_ratios_xyz: None,
             response_spectrum: None,
             hotspots: Vec::new(),
@@ -347,6 +350,9 @@ impl EngineeringAudit {
         }
         if let Some(ref ts) = self.thermal_shock {
             j_val(&mut m, "thermal_shock", thermal_shock_summary_json(ts));
+        }
+        if let Some(ref pz) = self.piezoelectric {
+            j_val(&mut m, "piezoelectric", piezo_summary_json(pz));
         }
         if let Some(mr) = self.modal_mass_ratios_xyz {
             j_val(&mut m, "cumulative_modal_mass_ratios_xyz", JsonValue::Array(mr.iter().map(|&v| JsonValue::Number(r4(v))).collect()));
@@ -522,6 +528,44 @@ pub fn audit_executed_simulation(exec: &ExecutedSimulation) -> EngineeringAudit 
                 _ => 2.0,
             };
             audit_electro_thermal(&exec.spec.name, &exec.mesh, &exec.material, et, target)
+        }
+        SimulationOutcome::Piezo(pz) => {
+            let target = match exec.spec.solve {
+                SolveSpec::Piezo { target_fos, .. } => target_fos,
+                _ => 2.0,
+            };
+            let mut a = audit_static(
+                &exec.spec.name,
+                &exec.mesh,
+                &exec.material,
+                &pz.static_result,
+                target,
+            );
+            a.analysis = "piezoelectric".into();
+            if pz.depoling_risk {
+                let is_fail = pz.max_electric_field_kv_mm >= pz.depoling_limit_kv_mm;
+                if is_fail {
+                    a.verdict = AuditVerdict::Fail;
+                    a.score_0_100 = a.score_0_100.min(25);
+                } else if a.verdict == AuditVerdict::Pass {
+                    a.verdict = AuditVerdict::Warning;
+                    a.score_0_100 = a.score_0_100.min(65);
+                }
+                prepend_rec(
+                    &mut a.recommendations,
+                    "PIEZO_DEPOLING_RISK",
+                    if is_fail { "CRITICAL" } else { "RECOMMENDED" },
+                    format!(
+                        "Electric field {:.3} kV/mm approaches/exceeds depoling limit {:.3} kV/mm ({:.0}%)",
+                        pz.max_electric_field_kv_mm,
+                        pz.depoling_limit_kv_mm,
+                        (pz.max_electric_field_kv_mm / pz.depoling_limit_kv_mm.max(1e-9)) * 100.0
+                    ),
+                    "Increase piezo layer thickness t, reduce drive voltage, or switch to harder PZT_4 / PVDF.".into(),
+                );
+            }
+            a.piezoelectric = Some(pz.clone());
+            a
         }
         SimulationOutcome::Modal(modal) => {
             let ex = match exec.spec.solve {
@@ -2049,6 +2093,7 @@ fn outcome_mass_kg(exec: &ExecutedSimulation) -> f64 {
             .unwrap_or_else(|| {
                 crate::element::audit_mesh_quality(&exec.mesh).total_volume * exec.material.density
             }),
+        SimulationOutcome::Piezo(pz) => pz.static_result.total_mass_kg,
         SimulationOutcome::Modal(md) => md.total_mass_kg,
         SimulationOutcome::PrestressedModal(pm) => pm.prestressed_modal.total_mass_kg,
         SimulationOutcome::Acoustic(ac) => ac.cavity_volume_m3 * 1.204,

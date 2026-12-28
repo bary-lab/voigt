@@ -14,6 +14,7 @@ use crate::math::Vec3;
 use crate::mesh::{Element, VolumeMesh};
 use crate::modal::{AcousticResult, ModalResult, PrestressedModalResult};
 use crate::nonlinear::NonlinearStaticResult;
+use crate::piezo::PiezoResult;
 use crate::plastic::{CreepResult, PlasticResult};
 use crate::random_vib::{PsdFatigueResult, RandomVibResult, ResponseSpectrumResult};
 use crate::report_gfx::auto_deform_scale;
@@ -1691,6 +1692,32 @@ pub fn format_html_for_executed(exec: &ExecutedSimulation) -> String {
             );
             format_html_viewer(&exec.mesh, &th.temperatures_c, disp_ref, &meta)
         }
+        SimulationOutcome::Piezo(pz) => {
+            let r = &pz.static_result;
+            let v_min = pz.voltages_v.iter().copied().fold(f64::INFINITY, f64::min);
+            let v_max = pz.voltages_v.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let meta = html_meta(
+                title,
+                format!("3D Piezoelectric (poling {})", pz.poling_axis),
+                mat_id,
+                "Electric Potential",
+                "V",
+                v_min,
+                v_max.max(v_min + 1e-6),
+                Some(r.min_safety_factor),
+                Some(r.zz_error_pct),
+                r.max_displacement,
+                r.max_von_mises_pos,
+                auto_deform_scale(&exec.mesh, r.max_displacement),
+                "3D Piezo Schur-Complement Coupled FEA".into(),
+                Some((
+                    "V_oc / Disp / Q".into(),
+                    format!("{:.2}V | {:.3}um | {:.2}nC", pz.open_circuit_voltage_v, pz.max_disp_um, pz.total_charge_nc),
+                )),
+                None,
+            );
+            format_html_viewer(&exec.mesh, &pz.voltages_v, Some(&r.displacements), &meta)
+        }
         SimulationOutcome::Modal(md) => {
             let m1 = &md.modes[0];
             let mag = norm_scale_slice(&m1.displacements, 1.0);
@@ -2594,6 +2621,62 @@ pub fn param_optimize_result_to_json(
     JsonValue::Object(m)
 }
 
+/// Build VTU visualization fields from a 3D Piezoelectric Coupled FEA result.
+pub fn vtu_fields_from_piezo(pz: &PiezoResult) -> VtuFields {
+    VtuFields {
+        point_scalars: vec![
+            ("ElectricPotential_V".into(), pz.voltages_v.clone()),
+            (
+                "VonMises_MPa".into(),
+                scale_slice(&pz.static_result.nodal_von_mises, 1e-6),
+            ),
+        ],
+        point_vectors: vec![("Displacement_m".into(), pz.static_result.displacements.clone())],
+        cell_scalars: vec![(
+            "ElementVonMises_MPa".into(),
+            scale_slice(&pz.static_result.element_von_mises, 1e-6),
+        )],
+    }
+}
+
+/// Compact structured JSON summary for 3D Bidirectional Piezoelectric Coupled FEA.
+#[inline(never)]
+pub fn piezo_summary_json(pz: &PiezoResult) -> JsonValue {
+    let mut m = BTreeMap::new();
+    j_str(&mut m, "poling_axis", &pz.poling_axis);
+    j_r6(&mut m, "max_disp_um", pz.max_disp_um);
+    j_r4(&mut m, "open_circuit_voltage_v", pz.open_circuit_voltage_v);
+    j_r4(&mut m, "blocked_force_n", pz.blocked_force_n);
+    j_r4(&mut m, "total_charge_nc", pz.total_charge_nc);
+    j_r4(&mut m, "capacitance_nf", pz.capacitance_nf);
+    j_r4(&mut m, "coupling_k_eff", pz.coupling_k_eff);
+    j_r4(&mut m, "max_electric_field_kv_mm", pz.max_electric_field_kv_mm);
+    j_r4(&mut m, "depoling_limit_kv_mm", pz.depoling_limit_kv_mm);
+    j_bool(&mut m, "depoling_risk", pz.depoling_risk);
+    j_r4(
+        &mut m,
+        "max_von_mises_mpa",
+        pz.static_result.max_von_mises * 1e-6,
+    );
+    j_r4(&mut m, "min_safety_factor", pz.static_result.min_safety_factor);
+    j_num(&mut m, "schur_iterations", pz.schur_iterations as f64);
+    JsonValue::Object(m)
+}
+
+/// Full JSON report for a 3D Piezoelectric Electro-Mechanical Coupled FEA solve.
+pub fn piezo_result_to_json(
+    model_name: &str,
+    mesh: &VolumeMesh,
+    mat: &Material,
+    pz: &PiezoResult,
+) -> JsonValue {
+    let mut m = report_header("piezoelectric", model_name, Some(mat), Some(mesh));
+    j_r6(&mut m, "total_mass_kg", pz.static_result.total_mass_kg);
+    j_val(&mut m, "piezoelectric", piezo_summary_json(pz));
+    j_r4(&mut m, "solve_time_ms", pz.total_time_ms);
+    JsonValue::Object(m)
+}
+
 /// Unified VTU exporter for any `ExecutedSimulation` (shared by CLI and MCP).
 #[inline(never)]
 pub fn write_vtu_for_executed(path: &Path, exec: &ExecutedSimulation) -> Result<()> {
@@ -2609,6 +2692,7 @@ pub fn write_vtu_for_executed(path: &Path, exec: &ExecutedSimulation) -> Result<
             (&exec.mesh, vtu_fields_from_thermal(&ts.peak_thermal, Some(&ts.peak_static)))
         }
         SimulationOutcome::ElectroThermal(et) => (&exec.mesh, vtu_fields_from_electro_thermal(et)),
+        SimulationOutcome::Piezo(pz) => (&exec.mesh, vtu_fields_from_piezo(pz)),
         SimulationOutcome::Modal(md) => (&exec.mesh, vtu_fields_from_modal(md)),
         SimulationOutcome::PrestressedModal(pm) => (&exec.mesh, vtu_fields_from_modal(&pm.prestressed_modal)),
         SimulationOutcome::Acoustic(ac) => (&exec.mesh, vtu_fields_from_acoustic(ac)),
@@ -2655,6 +2739,9 @@ pub fn executed_simulation_to_json(exec: &ExecutedSimulation) -> JsonValue {
         }
         SimulationOutcome::ElectroThermal(et) => {
             electro_thermal_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, et)
+        }
+        SimulationOutcome::Piezo(pz) => {
+            piezo_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, pz)
         }
         SimulationOutcome::Modal(md) => {
             modal_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, md)

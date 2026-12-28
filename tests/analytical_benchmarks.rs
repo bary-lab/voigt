@@ -6280,3 +6280,296 @@ fn golden_transient_thermal_shock_and_orthotropic_conduction() {
     assert!(!resp.contains("\"isError\":true"));
     assert!(resp.contains("thermal_shock") && resp.contains("THERMAL_SHOCK_RISK"));
 }
+
+#[test]
+fn golden_3d_piezoelectric_actuator_and_sensor() {
+    use voigt::dsl::{SimulationOutcome, execute_spec, parse_dsl};
+    use voigt::material::VACUUM_PERMITTIVITY;
+    use voigt::mcp::handle_mcp_message;
+    use voigt::piezo::{PiezoElectricalBC, PiezoProblem, PolingAxis, solve_piezoelectric};
+    use voigt::structural::{NodeConstraint, ReactionGroup};
+    use voigt::wasm_api::{eval_dsl_json, export_html_viewer, solve_dsl_json};
+
+    let pzt = lookup_material("PZT_5H").unwrap();
+    let pz = pzt.piezo.expect("PZT_5H piezo props");
+    let ortho = pzt.orthotropic.expect("PZT_5H orthotropic props");
+
+    // 3D HEX8 PZT-5H stack block: Lx = 20 mm, Ly = 20 mm, thickness t = 10 mm (poled along +Z)
+    let lx = 0.020_f64;
+    let ly = 0.020_f64;
+    let t = 0.010_f64;
+    let area = lx * ly;
+    let mesh = VolumeMesh::structured_hex8_box(Vec3::ZERO, Vec3::new(lx, ly, t), 4, 4, 2);
+    let bot_nodes = mesh.select_nodes(|_, p| p.z.abs() < 1e-9);
+    let top_nodes = mesh.select_nodes(|_, p| (p.z - t).abs() < 1e-9);
+    let left_nodes = mesh.select_nodes(|_, p| p.x.abs() < 1e-9);
+    let y0_nodes = mesh.select_nodes(|_, p| p.y.abs() < 1e-9);
+    let top_faces = mesh.select_faces(|f| (f.centroid.z - t).abs() < 1e-6 && f.normal.z > 0.5);
+
+    // -------------------------------------------------------------------------
+    // Part 1: Inverse Piezoelectric Free Actuator (Delta V = 100 V, E_z = +V/t)
+    //   Exact analytical:
+    //     Delta z = d33 * V = 59.3 nm
+    //     Delta x = d31 * (V / t) * Lx = -54.8 nm
+    //     Free capacitance C^T = eps_33^T * A / t
+    // -------------------------------------------------------------------------
+    let dv = 100.0_f64;
+    let mut prob_free = PiezoProblem::new(pzt.clone(), PolingAxis::Z);
+    // Roller constraints on x=0, y=0, z=0 -> completely stress-free uniform thermal/piezo expansion!
+    for &n in &left_nodes {
+        prob_free.constraints.push(NodeConstraint::roller_x(n));
+    }
+    for &n in &y0_nodes {
+        prob_free.constraints.push(NodeConstraint::roller_y(n));
+    }
+    for &n in &bot_nodes {
+        prob_free.constraints.push(NodeConstraint::roller_z(n));
+    }
+    // V(z=0) = +100 V, V(z=t) = 0 V => E_z = -dV/dz = +V/t along +Z poling!
+    prob_free.electrical_bcs.push(PiezoElectricalBC::FixedVoltage {
+        name: "back".into(),
+        nodes: bot_nodes.clone(),
+        volts: dv,
+    });
+    prob_free.electrical_bcs.push(PiezoElectricalBC::FixedVoltage {
+        name: "front".into(),
+        nodes: top_nodes.clone(),
+        volts: 0.0,
+    });
+    let res_free = solve_piezoelectric(&mesh, &prob_free).unwrap();
+
+    let dz_exact = pz.d33 * dv;
+    let dx_exact = pz.d31 * (dv / t) * lx;
+    let cap_exact_nf = (pz.eps_r_33_t * VACUUM_PERMITTIVITY * area / t) * 1e9;
+
+    let dz_fea = top_nodes
+        .iter()
+        .map(|&n| res_free.static_result.displacements[n].z)
+        .sum::<f64>()
+        / top_nodes.len() as f64;
+    let right_nodes = mesh.select_nodes(|_, p| (p.x - lx).abs() < 1e-9);
+    let dx_fea = right_nodes
+        .iter()
+        .map(|&n| res_free.static_result.displacements[n].x)
+        .sum::<f64>()
+        / right_nodes.len() as f64;
+
+    let err_dz = (dz_fea - dz_exact).abs() / dz_exact.abs();
+    let err_dx = (dx_fea - dx_exact).abs() / dx_exact.abs();
+    let err_cap = (res_free.capacitance_nf - cap_exact_nf).abs() / cap_exact_nf;
+    println!(
+        "[Piezo Free Actuator PZT-5H] dz={:.4} nm (exact {:.4} nm, err={:.5}%) | dx={:.4} nm (exact {:.4} nm, err={:.5}%) | C={:.4} nF (exact {:.4} nF, err={:.5}%) | VM={:.2e} Pa",
+        dz_fea * 1e9,
+        dz_exact * 1e9,
+        err_dz * 100.0,
+        dx_fea * 1e9,
+        dx_exact * 1e9,
+        err_dx * 100.0,
+        res_free.capacitance_nf,
+        cap_exact_nf,
+        err_cap * 100.0,
+        res_free.static_result.max_von_mises
+    );
+    assert!(err_dz < 1e-6, "Free actuator dz error {:.6}%", err_dz * 100.0);
+    assert!(err_dx < 1e-6, "Free actuator dx error {:.6}%", err_dx * 100.0);
+    assert!(err_cap < 1e-5, "Free capacitance error {:.6}%", err_cap * 100.0);
+    assert!(
+        res_free.static_result.max_von_mises < 1.0,
+        "Free piezo actuator should be stress-free, got {:.3} Pa",
+        res_free.static_result.max_von_mises
+    );
+
+    // -------------------------------------------------------------------------
+    // Part 2: Inverse Piezoelectric Blocked Force Actuator (Delta V = 100 V)
+    //   Both z=0 and z=t fixed along Z, laterally free (sigma_xx = sigma_yy = 0, eps_zz = 0):
+    //   Exact blocked axial stress: |sigma_zz| = d33 * E3 * (V / t)
+    //   Exact blocked force: F_blocked = d33 * E3 * (V / t) * A
+    // -------------------------------------------------------------------------
+    let mut prob_blk = prob_free.clone();
+    for &n in &top_nodes {
+        prob_blk.constraints.push(NodeConstraint::roller_z(n));
+    }
+    prob_blk.reaction_groups.push(ReactionGroup {
+        name: "front".into(),
+        nodes: top_nodes.clone(),
+    });
+    let res_blk = solve_piezoelectric(&mesh, &prob_blk).unwrap();
+    let f_blk_exact = pz.d33 * ortho.e3 * (dv / t) * area;
+    let f_blk_fea = res_blk
+        .static_result
+        .anchor_reactions
+        .iter()
+        .find(|r| r.anchor == "front")
+        .map(|r| r.force_n.z.abs())
+        .unwrap_or(0.0);
+    let err_fblk = (f_blk_fea - f_blk_exact).abs() / f_blk_exact;
+    println!(
+        "[Piezo Blocked Force PZT-5H] F_blocked={:.4} N (exact d33*E3*(V/t)*A = {:.4} N, err={:.5}%)",
+        f_blk_fea,
+        f_blk_exact,
+        err_fblk * 100.0
+    );
+    assert!(
+        err_fblk < 1e-4,
+        "Blocked force error {:.5}% >= 0.01%",
+        err_fblk * 100.0
+    );
+    assert!((res_blk.blocked_force_n - f_blk_fea).abs() / f_blk_exact < 1e-4);
+
+    // -------------------------------------------------------------------------
+    // Part 3: Direct Piezoelectric Open-Circuit Sensor / Energy Harvester
+    //   z=0 grounded (0 V), z=t floating equipotential electrode, uniform compressive pressure p = 10 MPa:
+    //   D_z = d33 * (-p) + eps_33^T * E_z = 0 => E_z = (d33 / eps_33^T) * p
+    //   Exact open-circuit voltage: |V_oc| = (d33 / eps_33^T) * p * t = g33 * p * t
+    // -------------------------------------------------------------------------
+    let p_compress = 10.0e6_f64;
+    let v_oc_exact = (pz.d33 / (pz.eps_r_33_t * VACUUM_PERMITTIVITY)) * p_compress * t;
+    let mut prob_sens = PiezoProblem::new(pzt.clone(), PolingAxis::Z);
+    for &n in &left_nodes {
+        prob_sens.constraints.push(NodeConstraint::roller_x(n));
+    }
+    for &n in &y0_nodes {
+        prob_sens.constraints.push(NodeConstraint::roller_y(n));
+    }
+    for &n in &bot_nodes {
+        prob_sens.constraints.push(NodeConstraint::roller_z(n));
+    }
+    prob_sens.loads.push(StructuralLoad::SurfacePressure {
+        face_indices: top_faces,
+        pressure: p_compress,
+    });
+    prob_sens.electrical_bcs.push(PiezoElectricalBC::FixedVoltage {
+        name: "back".into(),
+        nodes: bot_nodes.clone(),
+        volts: 0.0,
+    });
+    prob_sens
+        .electrical_bcs
+        .push(PiezoElectricalBC::FloatingElectrode {
+            name: "front".into(),
+            nodes: top_nodes.clone(),
+        });
+    let res_sens = solve_piezoelectric(&mesh, &prob_sens).unwrap();
+    let err_voc = (res_sens.open_circuit_voltage_v - v_oc_exact).abs() / v_oc_exact;
+    println!(
+        "[Piezo Open-Circuit Sensor PZT-5H] V_oc={:.4} V (exact g33*p*t = {:.4} V, err={:.5}%) | k_eff={:.4} | schur_iters={}",
+        res_sens.open_circuit_voltage_v,
+        v_oc_exact,
+        err_voc * 100.0,
+        res_sens.coupling_k_eff,
+        res_sens.schur_iterations
+    );
+    assert!(
+        err_voc < 1e-5,
+        "Direct piezo open-circuit V_oc error {:.6}% >= 0.001%",
+        err_voc * 100.0
+    );
+    assert!(
+        res_sens.coupling_k_eff > 0.5 && res_sens.coupling_k_eff < 0.9,
+        "Expected PZT-5H electromechanical coupling k_eff in (0.5, 0.9), got {:.4}",
+        res_sens.coupling_k_eff
+    );
+
+    // Cross-element TET4 verification on open-circuit sensor
+    let mesh_tet = VolumeMesh::structured_tet4_box(Vec3::ZERO, Vec3::new(lx, ly, t), 2, 2, 2);
+    let mut prob_tet = PiezoProblem::new(pzt.clone(), PolingAxis::Z);
+    for n in mesh_tet.select_nodes(|_, p| p.x.abs() < 1e-9) {
+        prob_tet.constraints.push(NodeConstraint::roller_x(n));
+    }
+    for n in mesh_tet.select_nodes(|_, p| p.y.abs() < 1e-9) {
+        prob_tet.constraints.push(NodeConstraint::roller_y(n));
+    }
+    let bot_tet = mesh_tet.select_nodes(|_, p| p.z.abs() < 1e-9);
+    let top_tet = mesh_tet.select_nodes(|_, p| (p.z - t).abs() < 1e-9);
+    for &n in &bot_tet {
+        prob_tet.constraints.push(NodeConstraint::roller_z(n));
+    }
+    prob_tet.loads.push(StructuralLoad::SurfacePressure {
+        face_indices: mesh_tet.select_faces(|f| (f.centroid.z - t).abs() < 1e-6 && f.normal.z > 0.5),
+        pressure: p_compress,
+    });
+    prob_tet.electrical_bcs.push(PiezoElectricalBC::FixedVoltage {
+        name: "back".into(),
+        nodes: bot_tet,
+        volts: 0.0,
+    });
+    prob_tet
+        .electrical_bcs
+        .push(PiezoElectricalBC::FloatingElectrode {
+            name: "front".into(),
+            nodes: top_tet,
+        });
+    let res_tet = solve_piezoelectric(&mesh_tet, &prob_tet).unwrap();
+    let err_voc_tet = (res_tet.open_circuit_voltage_v - v_oc_exact).abs() / v_oc_exact;
+    println!(
+        "[Piezo Sensor TET4] V_oc={:.4} V (exact {:.4} V, err={:.5}%)",
+        res_tet.open_circuit_voltage_v,
+        v_oc_exact,
+        err_voc_tet * 100.0
+    );
+    assert!(err_voc_tet < 1e-5, "TET4 sensor V_oc error {:.6}%", err_voc_tet * 100.0);
+
+    // -------------------------------------------------------------------------
+    // Part 4: End-to-End `.vgt` DSL (`solve: piezo(poling=z)` + `electrode(...)` + depoling alert)
+    //         + `wasm_api` + Zero-CDN HTML5 + MCP `voigt_eval`
+    // -------------------------------------------------------------------------
+    let dsl_sensor = r#"model "pzt_energy_harvester" {
+  geometry: box(20mm, 20mm, 10mm)
+  mesh: hex8(size=5mm)
+  material: PZT_5H
+  fix(face="left", axes="x")
+  fix(face="bottom", axes="y")
+  fix(face="back", axes="z")
+  pressure(face="front", value=10MPa)
+  voltage(face="back", volts=0V)
+  electrode(face="front")
+  solve: piezo(poling=z)
+}"#;
+    let exec = execute_spec(parse_dsl(dsl_sensor).unwrap(), None).unwrap();
+    match &exec.outcome {
+        SimulationOutcome::Piezo(res) => {
+            let err_dsl = (res.open_circuit_voltage_v - v_oc_exact).abs() / v_oc_exact;
+            assert!(err_dsl < 1e-5, "DSL sensor V_oc error {:.6}%", err_dsl * 100.0);
+        }
+        _ => panic!("Expected SimulationOutcome::Piezo"),
+    }
+
+    let s_json = solve_dsl_json(dsl_sensor);
+    assert!(s_json.contains("\"ok\":true") && s_json.contains("\"piezoelectric\""));
+    assert!(
+        s_json.contains("\"open_circuit_voltage_v\"")
+            && s_json.contains("\"capacitance_nf\"")
+            && s_json.contains("\"coupling_k_eff\"")
+    );
+
+    let html = export_html_viewer(dsl_sensor).unwrap();
+    assert!(html.contains("3D Piezoelectric") && html.contains("Electric Potential"));
+    assert!(!html.contains("https://") && !html.contains("http://"));
+
+    // High-voltage thin actuator exceeding 0.8 kV/mm depoling field -> must emit PIEZO_DEPOLING_RISK!
+    let dsl_depol = r#"model "overdriven_pzt_stack" {
+  geometry: box(10mm, 10mm, 1mm)
+  mesh: hex8(size=1mm)
+  material: PZT_5H
+  fix(face="back", axes="z")
+  fix(face="left", axes="x")
+  fix(face="bottom", axes="y")
+  voltage(face="back", volts=900V)
+  voltage(face="front", volts=0V)
+  solve: piezo(poling=z)
+}"#;
+    let e_json = eval_dsl_json(dsl_depol);
+    assert!(e_json.contains("\"ok\":true") && e_json.contains("\"piezoelectric\""));
+    assert!(e_json.contains("PIEZO_DEPOLING_RISK"));
+
+    let escaped = dsl_depol
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n");
+    let req = format!(
+        r#"{{"jsonrpc":"2.0","id":230,"method":"tools/call","params":{{"name":"voigt_eval","arguments":{{"dsl":"{escaped}"}}}}}}"#
+    );
+    let resp = handle_mcp_message(&req).unwrap().to_json_string();
+    assert!(!resp.contains("\"isError\":true"));
+    assert!(resp.contains("piezoelectric") && resp.contains("PIEZO_DEPOLING_RISK"));
+}

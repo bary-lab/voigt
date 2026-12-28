@@ -600,3 +600,22 @@
     - **自由膨胀无约束块瞬态自约束冲击放大验证**：早期急冷瞬态峰值应力 **`418.98 MPa`**（`t=3.00 s`，梯度 `35.30 °C/mm`）严格远高于 60 s 均匀冷却终态 `13.74 MPa`（冲击放大 **`30.49x`**）；
     - 同步验证 `.vgt` DSL `solve: thermal_shock(...)` + `THERMAL_SHOCK_RISK` + JSON + 零 CDN HTML5 + `wasm_api` + MCP `voigt_eval` 全链路贯通。
   - 全量验收：`#![forbid(unsafe_code)]`、`PRODUCTION_UNWRAP_EXPECT_COUNT=0`、唯一依赖 `flate2`、`cargo clippy --all-targets -- -D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings` 零警告、`wasm32-unknown-unknown` 零警告、`cargo test` **81/81 全绿**（33 unit + **42 项黄金解析基准** + 6 chaos）、`release-lite` **1,092 KB**（`1,118,064 bytes` / `1.066 MiB`，较 `v3.6.21` 仅增 **`+48 bytes`**，远低于 `1,120 KB` 目标与 `1.15 MiB` 红线）、`release` **1.58 MiB**（`1,659,872 bytes`）。
+
+
+## v3.6.23 — 3D 压电力-电全双向耦合有限元求解器（`solve: piezo(...)`, `electrode()` — 逆压电致动器 & 正压电传感器/能量收集器，第 43 项黄金解析基准）
+- **压电材料库与 3D 极化旋转本构张量（`src/material.rs`, `src/piezo.rs`）**：
+  - 在 `src/material.rs` 新增真空介电常数 `VACUUM_PERMITTIVITY`、压电耦合属性 `PiezoelectricProps`（含 `d31, d33, d15, eps_r_11_t, eps_r_33_t, depoling_field_v_m` 与 IEEE-176 局部应变-电荷矩阵 `d_matrix_local()`）以及 3 种内置工程压电材料（总计 21 种）：`PZT_5H`（软压电陶瓷）、`PZT_4`（硬超声压电陶瓷）与 `PVDF`（压电聚合物薄膜），支持任意 3D 极化轴（`poling = x|-x|y|-y|z|-z`）旋转并精确计算 $\mathbf{e} = \mathbf{d}\mathbf{C}^E$ 与恒应变介电张量 $\boldsymbol{\epsilon}^S = \boldsymbol{\epsilon}^T - \mathbf{e}\mathbf{d}^T$。
+- **3D 压电力-电全双向耦合 Schur 补求解器（`src/piezo.rs`）**：
+  - 支持 `TET4`/`TET10`/`HEX8` 全单元装配耦合鞍点系统 $\begin{bmatrix}\mathbf{K}_{uu} & \mathbf{K}_{u\phi} \\ \mathbf{K}_{u\phi}^T & -\mathbf{K}_{\phi\phi}\end{bmatrix}\begin{bmatrix}\mathbf{u}\\\boldsymbol{\phi}\end{bmatrix}=\begin{bmatrix}\mathbf{F}\\\mathbf{Q}\end{bmatrix}$；
+  - 精确支持固定电压边界 `voltage(face, volts)` 与等电位浮空集电电极 `electrode(face)`（主自由度精确凝聚）；
+  - 消除自由电势后在严格对称正定（SPD）电致刚化系统 $\mathbf{K}_{\text{eff}} = \mathbf{K}_{uu} + \mathbf{K}_{u\phi,f}\mathbf{K}_{\phi\phi,ff}^{-1}\mathbf{K}_{u\phi,f}^T$ 上运行矩阵自由 PCG，复用 `PreparedLinearSolver` 同时作为机械预条件与内层电势求解器（仅需 ~2–10 步即达 $10^{-12}$ 机精收敛！）；
+  - 精确恢复真实压电 Cauchy 应力 $\boldsymbol{\sigma} = \mathbf{C}^E\boldsymbol{\varepsilon} - \mathbf{e}^T\mathbf{E}$、全耦合阻挡力支反力 $\mathbf{R} = \mathbf{K}_{uu}\mathbf{u} + \mathbf{K}_{u\phi}\boldsymbol{\phi} - \mathbf{F}_{\text{ext}}$、电极感应电荷 $Q$、等效电容 $C = |Q|/\Delta V$、机电耦合系数 $k_{\text{eff}}$ 与最大电场退极化校核（超 70% 矫顽场触发 `PIEZO_DEPOLING_RISK` 审计预警）。
+- **`.vgt` DSL 与全栈贯通（`src/dsl.rs`, `src/export.rs`, `src/audit.rs`, `src/report_gfx.rs`, `src/main.rs`）**：
+  - 新增 `electrode(face="...")` 与 `solve: piezo(poling=z, d33=..., d31=..., d15=..., eps_r=...)`（选定压电材料或 `electrode()` 时亦支持自动路由），完整贯通 JSON（`piezoelectric`）、CLI、VTU（`ElectricPotential_V`, `VonMises_MPa`, `Displacement_m`）、QHD PNG、零 CDN HTML5 3D 查看器、MCP 与 `wasm_api`。
+- **第 43 项黄金解析基准与 82/82 全红线验收**：
+  - 新增 `golden_3d_piezoelectric_actuator_and_sensor`：
+    - **逆压电自由伸长致动基准**（`HEX8` `PZT_5H` `20×20×10 mm`, $\Delta V = 100\,\text{V}$）：轴向伸长 $\Delta z = 59.3000\,\text{nm}$（精确 $d_{33}V$，误差 **`0.00000%`**）、横向收缩 $\Delta x = -54.8000\,\text{nm}$（精确 $d_{31}(V/t)L_x$，误差 **`0.00000%`**）、自由电容 $C^T = 1.2042\,\text{nF}$（误差 **`0.00000%`**）、自由内部应力 `6.61e-10 Pa`；
+    - **逆压电全阻挡力基准**（两端轴向固定、横向自由，$\Delta V = 100\,\text{V}$）：阻挡支反力 $F_{\text{blocked}} = 113.8560\,\text{N}$（精确 $d_{33}E_3(V/t)A$，误差 **`0.00000%`**）；
+    - **正压电开路传感 / 能量收集基准**（底面接地 `0V`、顶面等电位浮空电极 `electrode(face="front")`、轴压 $p = 10\,\text{MPa}$）：`HEX8` 与 `TET4` 双单元开路电压 $V_{\text{oc}} = 1969.8223\,\text{V}$（精确 $g_{33}pt = (d_{33}/\epsilon_{33}^T)pt$，误差全部 **`0.00000%`**，Schur-PCG 仅 `2` 步收敛，$k_{\text{eff}} = 0.7488$）；
+    - 同步验证 `.vgt` DSL `solve: piezo(poling=z)` + `electrode()` + 高压退极化 `PIEZO_DEPOLING_RISK` 预警 + `wasm_api` + 零 CDN HTML5 + MCP `voigt_eval` 全链路贯通。
+  - 全量验收：`#![forbid(unsafe_code)]`、`PRODUCTION_UNWRAP_EXPECT_COUNT=0`、唯一依赖 `flate2`、`cargo clippy --all-targets -- -D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings` 零警告、`wasm32-unknown-unknown` 零警告、`cargo test` **82/82 全绿**（33 unit + **43 项黄金解析基准** + 6 chaos）、`release-lite` **1,140 KB**（`1,167,728 bytes` / `1.114 MiB`，严格 `<= 1.15 MiB`）、`release` **1.65 MiB**（`1,725,952 bytes`）。

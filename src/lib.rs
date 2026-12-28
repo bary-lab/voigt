@@ -19,6 +19,7 @@ pub mod mesher;
 pub mod modal;
 pub mod nonlinear;
 pub mod parallel;
+pub mod piezo;
 pub mod plastic;
 pub mod random_vib;
 pub mod render;
