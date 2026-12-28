@@ -2746,3 +2746,123 @@ fn golden_winkler_foundation_and_design_diff() {
     assert!(stdout.contains("\"IMPROVED\""));
     assert!(stdout.contains("\"mass_delta_kg\""));
 }
+
+#[test]
+fn golden_stefan_boltzmann_radiation_and_wasm_api() {
+    use voigt::thermal::{
+        KELVIN_OFFSET, STEFAN_BOLTZMANN, ThermalBC, ThermalProblem, solve_thermal_steady,
+    };
+    use voigt::wasm_api::{
+        diff_dsl_json, eval_dsl_json, export_html_viewer, list_materials_json, solve_dsl_json,
+    };
+
+    // 1. Exact Nonlinear Stefan-Boltzmann Radiative Equilibrium in Vacuum (ZERO FixedTemp, ZERO Convection!):
+    //    High-conductivity copper plate (k = 398 W/mK, thin 0.004 m thickness, 0.10 x 0.10 m face A = 0.01 m^2):
+    //    Bottom receives q_in = 5000 W/m^2 (50 W total); top radiates with eps = 0.85 to t_amb = 25 C (298.15 K).
+    //    At radiative equilibrium: q_in = eps * sigma * (T_top_K^4 - T_amb_K^4)
+    //    => T_top_K = (T_amb_K^4 + q_in / (eps * sigma))^(1/4) = 576.968 K = 303.818 C!
+    //    And conduction across thin plate gives T_bot = T_top + q_in * thk / k = 303.818 + 0.050 = 303.868 C!
+    let (lx, thk, lz) = (0.10_f64, 0.004_f64, 0.10_f64);
+    let q_in = 5000.0_f64;
+    let eps = 0.85_f64;
+    let t_amb_c = 25.0_f64;
+    let t_amb_k = t_amb_c + KELVIN_OFFSET;
+    let t_top_exact_k = (t_amb_k.powi(4) + q_in / (eps * STEFAN_BOLTZMANN)).powf(0.25);
+    let t_top_exact_c = t_top_exact_k - KELVIN_OFFSET;
+    let copper = lookup_material("Copper_C110").unwrap();
+    let t_bot_exact_c = t_top_exact_c + q_in * thk / copper.thermal_conductivity;
+    let q_total_exact = q_in * lx * lz;
+
+    let hex_mesh = VolumeMesh::structured_hex8_box(Vec3::ZERO, Vec3::new(lx, thk, lz), 2, 2, 2);
+    let tet4_mesh = VolumeMesh::structured_tet4_box(Vec3::ZERO, Vec3::new(lx, thk, lz), 2, 2, 2);
+
+    for (label, mesh) in [("HEX8", &hex_mesh), ("TET4", &tet4_mesh)] {
+        let bot_faces = mesh.select_faces(|f| f.centroid.y.abs() < 1e-6 && f.normal.y < -0.5);
+        let top_faces =
+            mesh.select_faces(|f| (f.centroid.y - thk).abs() < 1e-6 && f.normal.y > 0.5);
+
+        let mut prob = ThermalProblem::new(copper.clone());
+        prob.bcs.push(ThermalBC::HeatFlux {
+            face_indices: bot_faces,
+            flux_w_m2: q_in,
+        });
+        prob.bcs.push(ThermalBC::Radiation {
+            face_indices: top_faces,
+            emissivity: eps,
+            ambient_c: t_amb_c,
+        });
+
+        let res = solve_thermal_steady(mesh, &prob).unwrap();
+        let err_top_k = (res.min_temp_c - t_top_exact_c).abs() / t_top_exact_k;
+        let err_bot_k = (res.max_temp_c - t_bot_exact_c).abs() / (t_bot_exact_c + KELVIN_OFFSET);
+        let err_q = (res.total_heat_radiated_w - q_total_exact).abs() / q_total_exact;
+
+        println!(
+            "[Stefan-Boltzmann {label}] T_top={:.3}C (exact {:.3}C, err={:.4}%) | T_bot={:.3}C (exact {:.3}C, err={:.4}%) | Q_rad={:.4}W (exact {:.4}W, err={:.4}%)",
+            res.min_temp_c,
+            t_top_exact_c,
+            err_top_k * 100.0,
+            res.max_temp_c,
+            t_bot_exact_c,
+            err_bot_k * 100.0,
+            res.total_heat_radiated_w,
+            q_total_exact,
+            err_q * 100.0
+        );
+        assert!(
+            err_top_k < 0.0005,
+            "{label} radiative T_top err {:.4}% >= 0.05%",
+            err_top_k * 100.0
+        );
+        assert!(
+            err_bot_k < 0.0005,
+            "{label} radiative T_bot err {:.4}% >= 0.05%",
+            err_bot_k * 100.0
+        );
+        assert!(
+            err_q < 0.0005,
+            "{label} radiative energy balance err {:.4}% >= 0.05%",
+            err_q * 100.0
+        );
+    }
+
+    // 2. End-to-end Browser WASM In-Memory API with Nonlinear Radiation + Thermo-Elastic + Diff + Zero-CDN HTML5:
+    let dsl_rad_a = r#"model "spacecraft_radiator_a" {
+  geometry: box(100mm, 10mm, 100mm)
+  mesh: hex8(size=25mm)
+  material: Al6061_T6
+  fix(face="left")
+  heat_power(face="bottom", power=40W)
+  radiation(face="top", emissivity=0.50, t_amb=25C)
+  solve: thermo_elastic(ref_temp=25C, safety_factor=2.0)
+}"#;
+    let dsl_rad_b = r#"model "spacecraft_radiator_b" {
+  geometry: box(100mm, 10mm, 100mm)
+  mesh: hex8(size=25mm)
+  material: Al6061_T6
+  fix(face="left")
+  heat_power(face="bottom", power=40W)
+  radiation(face="top", emissivity=0.90, t_amb=25C)
+  solve: thermo_elastic(ref_temp=25C, safety_factor=2.0)
+}"#;
+    let solved_b = solve_dsl_json(dsl_rad_b);
+    assert!(solved_b.contains("\"ok\":true"));
+    assert!(solved_b.contains("\"heat_radiated_w\""));
+    assert!(solved_b.contains("\"thermo_elastic\""));
+
+    let audited_b = eval_dsl_json(dsl_rad_b);
+    assert!(audited_b.contains("\"ok\":true"));
+    assert!(audited_b.contains("voigt.audit.v1"));
+
+    // Raising surface emissivity from 0.50 -> 0.90 cools the radiator & improves FoS => IMPROVED!
+    let diff_rad = diff_dsl_json(dsl_rad_a, dsl_rad_b);
+    assert!(diff_rad.contains("\"ok\":true"));
+    assert!(diff_rad.contains("\"IMPROVED\""));
+
+    let html = export_html_viewer(dsl_rad_b).unwrap();
+    assert!(html.contains("Thermo-Elastic Coupled"));
+    assert!(!html.contains("https://") && !html.contains("http://"));
+
+    let mats = list_materials_json();
+    assert!(mats.contains("\"ok\":true") && mats.contains("Ti_6Al_4V"));
+}

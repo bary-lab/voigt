@@ -4,14 +4,19 @@ use crate::amg::AmgPreconditioner;
 use crate::element::element_thermal_matrices;
 use crate::error::{Result, VoigtError};
 use crate::material::Material;
-use crate::math::Vec3;
-use crate::mesh::VolumeMesh;
+use crate::math::{GAUSS_2_PTS, Vec3};
+use crate::mesh::{Element, VolumeMesh};
 use crate::parallel::parallel_range_map;
 use crate::sparse::{
     CsrMatrix, Ic0Preconditioner, JacobiPreconditioner, PcgConfig, SkylineLdlt, TripletBuilder,
     pcg_solve,
 };
 use crate::structural::{StaticProblem, StaticResult, StructuralLoad, solve_static};
+
+/// Stefan-Boltzmann physical constant sigma [W / (m^2 * K^4)].
+pub const STEFAN_BOLTZMANN: f64 = 5.670_374_419e-8;
+/// Celsius-to-Kelvin offset [K].
+pub const KELVIN_OFFSET: f64 = 273.15;
 
 /// Thermal boundary conditions and loads.
 #[derive(Debug, Clone)]
@@ -32,6 +37,13 @@ pub enum ThermalBC {
     Convection {
         face_indices: Vec<usize>,
         h_w_m2k: f64,
+        ambient_c: f64,
+    },
+    /// Nonlinear Stefan-Boltzmann thermal radiation BC:
+    /// `q_rad = emissivity * sigma * (T_K^4 - T_amb_K^4)` solved via Newton-Raphson.
+    Radiation {
+        face_indices: Vec<usize>,
+        emissivity: f64,
         ambient_c: f64,
     },
     /// Uniform internal volumetric heat generation [W/m^3].
@@ -67,6 +79,7 @@ pub struct ThermalResult {
     pub max_temp_pos: Vec3,
     pub total_heat_in_w: f64,
     pub total_heat_convected_w: f64,
+    pub total_heat_radiated_w: f64,
     pub assembly_time_ms: f64,
     pub solve_time_ms: f64,
     pub iterations: usize,
@@ -93,6 +106,7 @@ struct AssembledThermal {
     rhs: Vec<f64>,
     fixed_pairs: Vec<(usize, f64)>,
     has_convection: bool,
+    has_radiation: bool,
     total_heat_in: f64,
 }
 
@@ -159,6 +173,7 @@ fn assemble_thermal_system(
     let mut rhs = vec![0.0; n];
     let mut fixed_map: Vec<Option<f64>> = vec![None; n];
     let mut has_convection = false;
+    let mut has_radiation = false;
     let mut total_heat_in = 0.0;
 
     for bc in &problem.bcs {
@@ -268,6 +283,32 @@ fn assemble_thermal_system(
                     }
                 }
             }
+            ThermalBC::Radiation {
+                face_indices,
+                emissivity,
+                ambient_c,
+            } => {
+                if !emissivity.is_finite()
+                    || *emissivity <= 0.0
+                    || *emissivity > 1.0
+                    || !ambient_c.is_finite()
+                    || *ambient_c + KELVIN_OFFSET <= 0.0
+                {
+                    return Err(VoigtError::InvalidInput(format!(
+                        "Invalid radiation parameters emissivity={emissivity} (must be in (0, 1]), ambient_c={ambient_c}"
+                    )));
+                }
+                for &fi in face_indices {
+                    if fi >= mesh.surface_faces.len() {
+                        return Err(VoigtError::InvalidInput(format!(
+                            "Radiation face {fi} out of range"
+                        )));
+                    }
+                }
+                if !face_indices.is_empty() {
+                    has_radiation = true;
+                }
+            }
             ThermalBC::VolumetricHeatGen { watts_per_m3 } => {
                 if !watts_per_m3.is_finite() {
                     return Err(VoigtError::InvalidInput("Non-finite volumetric heat".into()));
@@ -298,8 +339,176 @@ fn assemble_thermal_system(
         rhs,
         fixed_pairs,
         has_convection,
+        has_radiation,
         total_heat_in,
     })
+}
+
+/// Assemble nonlinear Stefan-Boltzmann radiative outward nodal flux `r_rad(T)` [W],
+/// exact symmetric positive-definite tangent Jacobian `K_rad(T)` [W/K], and total radiated heat [W]
+/// via consistent surface Gauss quadrature across HEX8, TET4, and TET10 boundary faces.
+fn assemble_radiation_residual_and_tangent(
+    mesh: &VolumeMesh,
+    bcs: &[ThermalBC],
+    temps_c: &[f64],
+) -> (Vec<f64>, CsrMatrix, f64) {
+    let n = mesh.num_nodes();
+    let mut r_rad = vec![0.0; n];
+    let mut k_builder = TripletBuilder::with_capacity(n, n, 256);
+    let mut total_q_rad = 0.0;
+
+    for bc in bcs {
+        let ThermalBC::Radiation {
+            face_indices,
+            emissivity,
+            ambient_c,
+        } = bc
+        else {
+            continue;
+        };
+        let eps_sig = emissivity * STEFAN_BOLTZMANN;
+        let t_amb_k = (*ambient_c + KELVIN_OFFSET).max(1.0);
+        let t_amb_k4 = t_amb_k.powi(4);
+
+        for &fi in face_indices {
+            let Some(face) = mesh.surface_faces.get(fi) else {
+                continue;
+            };
+            if face.nodes.len() == 4 {
+                let fnodes = [face.nodes[0], face.nodes[1], face.nodes[2], face.nodes[3]];
+                let pts = [
+                    mesh.nodes[fnodes[0]],
+                    mesh.nodes[fnodes[1]],
+                    mesh.nodes[fnodes[2]],
+                    mesh.nodes[fnodes[3]],
+                ];
+                let t_loc = [
+                    temps_c[fnodes[0]],
+                    temps_c[fnodes[1]],
+                    temps_c[fnodes[2]],
+                    temps_c[fnodes[3]],
+                ];
+                const QUAD_CORNERS: [[f64; 2]; 4] =
+                    [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]];
+                for &xi in &GAUSS_2_PTS {
+                    for &eta in &GAUSS_2_PTS {
+                        let mut sf = [0.0; 4];
+                        let mut dx_dxi = Vec3::ZERO;
+                        let mut dx_deta = Vec3::ZERO;
+                        let mut t_gp = 0.0;
+                        for (a, &[si, ei]) in QUAD_CORNERS.iter().enumerate() {
+                            let s = 0.25 * (1.0 + si * xi) * (1.0 + ei * eta);
+                            sf[a] = s;
+                            t_gp += s * t_loc[a];
+                            dx_dxi += pts[a] * (0.25 * si * (1.0 + ei * eta));
+                            dx_deta += pts[a] * (0.25 * (1.0 + si * xi) * ei);
+                        }
+                        let da = dx_dxi.cross(dx_deta).norm();
+                        let tk = (t_gp + KELVIN_OFFSET).max(1.0);
+                        let q_flux = eps_sig * (tk.powi(4) - t_amb_k4);
+                        let dq_dt = 4.0 * eps_sig * tk.powi(3);
+                        total_q_rad += q_flux * da;
+                        for (a, &na) in fnodes.iter().enumerate() {
+                            r_rad[na] += sf[a] * q_flux * da;
+                            for (b, &nb) in fnodes.iter().enumerate() {
+                                k_builder.add(na, nb, sf[a] * sf[b] * dq_dt * da);
+                            }
+                        }
+                    }
+                }
+            } else if face.nodes.len() == 3 {
+                let c0 = face.nodes[0];
+                let c1 = face.nodes[1];
+                let c2 = face.nodes[2];
+                let area = face.area;
+
+                if let Element::Tet10(en) = mesh.elements[face.element_idx] {
+                    let edges = [
+                        (0usize, 1usize, 4usize),
+                        (1, 2, 5),
+                        (2, 0, 6),
+                        (0, 3, 7),
+                        (1, 3, 8),
+                        (2, 3, 9),
+                    ];
+                    let find_mid = |u: usize, v: usize| -> Option<usize> {
+                        for (ea, eb, ms) in edges {
+                            let na = en[ea];
+                            let nb = en[eb];
+                            if (na == u && nb == v) || (na == v && nb == u) {
+                                return Some(en[ms]);
+                            }
+                        }
+                        None
+                    };
+                    if let (Some(m01), Some(m12), Some(m20)) = (
+                        find_mid(c0, c1),
+                        find_mid(c1, c2),
+                        find_mid(c2, c0),
+                    ) {
+                        let n6 = [c0, c1, c2, m01, m12, m20];
+                        const TRI_4: [([f64; 3], f64); 4] = [
+                            ([1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0], -27.0 / 48.0),
+                            ([0.6, 0.2, 0.2], 25.0 / 48.0),
+                            ([0.2, 0.6, 0.2], 25.0 / 48.0),
+                            ([0.2, 0.2, 0.6], 25.0 / 48.0),
+                        ];
+                        for ([l0, l1, l2], w) in TRI_4 {
+                            let sf6 = [
+                                l0 * (2.0 * l0 - 1.0),
+                                l1 * (2.0 * l1 - 1.0),
+                                l2 * (2.0 * l2 - 1.0),
+                                4.0 * l0 * l1,
+                                4.0 * l1 * l2,
+                                4.0 * l2 * l0,
+                            ];
+                            let mut t_gp = 0.0;
+                            for (&ni, &s) in n6.iter().zip(sf6.iter()) {
+                                t_gp += s * temps_c[ni];
+                            }
+                            let da = area * w;
+                            let tk = (t_gp + KELVIN_OFFSET).max(1.0);
+                            let q_flux = eps_sig * (tk.powi(4) - t_amb_k4);
+                            let dq_dt = 4.0 * eps_sig * tk.powi(3);
+                            total_q_rad += q_flux * da;
+                            for (a, &na) in n6.iter().enumerate() {
+                                r_rad[na] += sf6[a] * q_flux * da;
+                                for (b, &nb) in n6.iter().enumerate() {
+                                    k_builder.add(na, nb, sf6[a] * sf6[b] * dq_dt * da);
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                }
+
+                // 3-node linear triangle: 3-point degree-2 quadrature
+                const TRI_3: [[f64; 3]; 3] = [
+                    [2.0 / 3.0, 1.0 / 6.0, 1.0 / 6.0],
+                    [1.0 / 6.0, 2.0 / 3.0, 1.0 / 6.0],
+                    [1.0 / 6.0, 1.0 / 6.0, 2.0 / 3.0],
+                ];
+                let tri = [c0, c1, c2];
+                for [l0, l1, l2] in TRI_3 {
+                    let sf = [l0, l1, l2];
+                    let t_gp = l0 * temps_c[c0] + l1 * temps_c[c1] + l2 * temps_c[c2];
+                    let da = area / 3.0;
+                    let tk = (t_gp + KELVIN_OFFSET).max(1.0);
+                    let q_flux = eps_sig * (tk.powi(4) - t_amb_k4);
+                    let dq_dt = 4.0 * eps_sig * tk.powi(3);
+                    total_q_rad += q_flux * da;
+                    for (a, &na) in tri.iter().enumerate() {
+                        r_rad[na] += sf[a] * q_flux * da;
+                        for (b, &nb) in tri.iter().enumerate() {
+                            k_builder.add(na, nb, sf[a] * sf[b] * dq_dt * da);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    (r_rad, k_builder.build_csr(), total_q_rad)
 }
 
 fn solve_scalar_spd(
@@ -373,6 +582,8 @@ fn build_thermal_result(
         }
     }
 
+    let (_, _, q_rad) = assemble_radiation_residual_and_tangent(mesh, &problem.bcs, &temps);
+
     ThermalResult {
         temperatures_c: temps,
         min_temp_c: min_t,
@@ -382,6 +593,7 @@ fn build_thermal_result(
         max_temp_pos: mesh.nodes[max_node],
         total_heat_in_w: meta.total_heat_in,
         total_heat_convected_w: q_conv,
+        total_heat_radiated_w: q_rad,
         assembly_time_ms: meta.assembly_time_ms,
         solve_time_ms: meta.solve_time_ms,
         iterations: meta.iterations,
@@ -389,7 +601,8 @@ fn build_thermal_result(
     }
 }
 
-/// Solve 3D steady-state heat conduction with Dirichlet, flux, power, convection, and heat generation BCs.
+/// Solve 3D steady-state heat conduction with Dirichlet, flux, power, convection,
+/// nonlinear Stefan-Boltzmann radiation (Newton-Raphson), and heat generation BCs.
 pub fn solve_thermal_steady(
     mesh: &VolumeMesh,
     problem: &ThermalProblem,
@@ -401,33 +614,156 @@ pub fn solve_thermal_steady(
         mut rhs,
         fixed_pairs,
         has_convection: has_conv,
+        has_radiation: has_rad,
         total_heat_in,
     } = assemble_thermal_system(mesh, problem)?;
-    if fixed_pairs.is_empty() && !has_conv {
+    if fixed_pairs.is_empty() && !has_conv && !has_rad {
         return Err(VoigtError::SingularMatrix(
-            "Steady-state thermal problem has neither FixedTemp nor Convection boundary conditions"
+            "Steady-state thermal problem has neither FixedTemp, Convection, nor Radiation boundary conditions"
                 .into(),
         ));
     }
-    if !has_conv {
+    if !has_conv && !has_rad {
         let fixed_dofs: Vec<usize> = fixed_pairs.iter().map(|&(d, _)| d).collect();
         k.check_constraint_sufficiency(1, &fixed_dofs)?;
     }
-    k.apply_dirichlet(&mut rhs, &fixed_pairs);
-    let assembly_time_ms = t0.elapsed_ms();
 
+    if !has_rad {
+        k.apply_dirichlet(&mut rhs, &fixed_pairs);
+        let assembly_time_ms = t0.elapsed_ms();
+
+        let t1 = Timer::now();
+        let mut temps = vec![0.0; mesh.num_nodes()];
+        for &(dof, val) in &fixed_pairs {
+            temps[dof] = val;
+        }
+        let (iters, rel_res) = solve_scalar_spd(
+            &k,
+            &rhs,
+            &mut temps,
+            problem.pcg_tol,
+            problem.pcg_max_iters,
+        )?;
+        let solve_time_ms = t1.elapsed_ms();
+
+        return Ok(build_thermal_result(
+            mesh,
+            problem,
+            temps,
+            ThermalSolveMeta {
+                total_heat_in,
+                assembly_time_ms,
+                solve_time_ms,
+                iterations: iters,
+                relative_residual: rel_res,
+            },
+        ));
+    }
+
+    // Nonlinear Stefan-Boltzmann Newton-Raphson solver:
+    //   Residual: R(T) = f_ext - K_lin * T - r_rad(T) = 0
+    //   Tangent:  (K_lin + K_rad(T)) * dT = R(T), where K_rad = 4*eps*sigma*T_K^3 (SPD!)
+    let assembly_time_ms = t0.elapsed_ms();
     let t1 = Timer::now();
-    let mut temps = vec![0.0; mesh.num_nodes()];
+    let n = mesh.num_nodes();
+    let mut is_fixed = vec![false; n];
+    let mut zero_fixed = Vec::with_capacity(fixed_pairs.len());
+    for &(dof, _) in &fixed_pairs {
+        is_fixed[dof] = true;
+        zero_fixed.push((dof, 0.0));
+    }
+
+    // Reasonable positive-Kelvin initial guess from radiation/convection ambient or fixed temperatures
+    let mut amb_sum = 0.0;
+    let mut amb_cnt = 0usize;
+    for bc in &problem.bcs {
+        match bc {
+            ThermalBC::Radiation { ambient_c, .. } | ThermalBC::Convection { ambient_c, .. } => {
+                amb_sum += *ambient_c;
+                amb_cnt += 1;
+            }
+            ThermalBC::FixedTemp { temp_c, .. } => {
+                amb_sum += *temp_c;
+                amb_cnt += 1;
+            }
+            _ => {}
+        }
+    }
+    let init_t = if amb_cnt > 0 {
+        (amb_sum / amb_cnt as f64).max(-200.0)
+    } else {
+        25.0
+    };
+    let mut temps = vec![init_t; n];
     for &(dof, val) in &fixed_pairs {
         temps[dof] = val;
     }
-    let (iters, rel_res) = solve_scalar_spd(
-        &k,
-        &rhs,
-        &mut temps,
-        problem.pcg_tol,
-        problem.pcg_max_iters,
-    )?;
+
+    let f_norm_ref = rhs
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| !is_fixed[i])
+        .map(|(_, &v)| v * v)
+        .sum::<f64>()
+        .sqrt()
+        .max(1e-12);
+
+    let mut total_iters = 0usize;
+    let mut rel_res = 1.0;
+
+    for _nr in 0..35 {
+        let kt_t = k.mul_vec(&temps);
+        let (r_rad, k_rad, _) = assemble_radiation_residual_and_tangent(mesh, &problem.bcs, &temps);
+        let mut res = vec![0.0; n];
+        let mut r_sq = 0.0;
+        let mut int_sq = 0.0;
+        for i in 0..n {
+            if !is_fixed[i] {
+                let int_i = kt_t[i] + r_rad[i];
+                let ri = rhs[i] - int_i;
+                res[i] = ri;
+                r_sq += ri * ri;
+                int_sq += int_i * int_i;
+            }
+        }
+        let denom = f_norm_ref.max(int_sq.sqrt()).max(1e-12);
+        rel_res = r_sq.sqrt() / denom;
+        if rel_res <= 1e-9 {
+            break;
+        }
+
+        let mut k_tan = k.add_scaled(1.0, &k_rad, 1.0);
+        k_tan.apply_dirichlet(&mut res, &zero_fixed);
+        let mut dt = vec![0.0; n];
+        let (lin_iters, _) = solve_scalar_spd(
+            &k_tan,
+            &res,
+            &mut dt,
+            problem.pcg_tol,
+            problem.pcg_max_iters,
+        )?;
+        total_iters += lin_iters;
+
+        // Damped step ensuring every node stays physically above absolute zero (> -270 C)
+        let mut alpha = 1.0_f64;
+        for (i, &d) in dt.iter().enumerate() {
+            if !is_fixed[i] && temps[i] + alpha * d < -270.0 {
+                let safe = ((-270.0 - temps[i]) / d).clamp(0.05, 1.0);
+                alpha = alpha.min(safe * 0.5);
+            }
+        }
+        let mut max_step = 0.0_f64;
+        for i in 0..n {
+            if !is_fixed[i] {
+                let step = alpha * dt[i];
+                temps[i] += step;
+                max_step = max_step.max(step.abs());
+            }
+        }
+        if max_step < 1e-10 {
+            break;
+        }
+    }
     let solve_time_ms = t1.elapsed_ms();
 
     Ok(build_thermal_result(
@@ -438,7 +774,7 @@ pub fn solve_thermal_steady(
             total_heat_in,
             assembly_time_ms,
             solve_time_ms,
-            iterations: iters,
+            iterations: total_iters,
             relative_residual: rel_res,
         },
     ))
@@ -467,6 +803,7 @@ pub fn solve_thermal_transient(
         rhs: q_rhs,
         fixed_pairs,
         has_convection: _has_conv,
+        has_radiation: _has_rad,
         total_heat_in,
     } = assemble_thermal_system(mesh, problem)?;
 

@@ -1,8 +1,8 @@
-# Voigt `v3.6.4`
+# Voigt `v3.6.5`
 
 [English](./README.md) | **简体中文** | [竞品分析](./COMPETITOR_ANALYSIS.md) | [性能基准报告](./BENCHMARK_REPORT.md) | [本地迭代日志](./ITERATION_LOG.md)
 
-**仅 `995 KB`（`0.97 MB`）的 `#![forbid(unsafe_code)]` 纯 Rust 零生产 `unwrap`、支持 `wasm32-unknown-unknown`、单依赖（`flate2`）AI 原生无头 3D 有限元（FEA）多物理场与非线性仿真引擎——完整支持 ISO 10303-21 STEP AP242 曲面 CAD 原生导入（平面/圆柱/圆锥/球面/圆环面）、真多材料装配体（双金属热膨胀失配应力）、各向同性与真 3D 正交各向异性复合材料静力学（Tsai-Wu）、共享刚度矩阵多工况包络分析、ASME VIII 3D 应力线性化（SCL）、Total Lagrangian 几何非线性大变形、非线性 J2 弹塑性、仅受压单边接触、Winkler 弹性地基/表面弹簧支座、ZZ 闭环自适应网格加密（AMR）、轴承孔余弦载荷/螺栓预紧/高速离心体积力/静水压力载荷、按边界锚点 6 自由度支反力与力矩审计、预应力/应力刚化模态分析、隐式 Newmark-$\beta$ 瞬态结构动力学、航天级随机振动 PSD（NASA GEVS / MIL-STD-810 + Miles 方程 + Steinberg 三频段疲劳）、模态叠加谐响应（Harmonic FRF）、高周疲劳寿命（Basquin S-N + Goodman/Soderberg）、稳态/瞬态热传导与热力耦合、模态/屈曲、3D SIMP 拓扑优化、语义设计版本对比（`voigt diff`）与零 CDN 交互式 HTML5 3D 云图查看器。**
+**仅 `995 KB`（`0.97 MB`）的 `#![forbid(unsafe_code)]` 纯 Rust 零生产 `unwrap`、支持 `wasm32-unknown-unknown`（内置零文件 I/O `wasm_api`）、单依赖（`flate2`）AI 原生无头 3D 有限元（FEA）多物理场与非线性仿真引擎——完整支持 ISO 10303-21 STEP AP242 曲面 CAD 原生导入（平面/圆柱/圆锥/球面/圆环面）、真多材料装配体（双金属热膨胀失配应力）、各向同性与真 3D 正交各向异性复合材料静力学（Tsai-Wu）、共享刚度矩阵多工况包络分析、ASME VIII 3D 应力线性化（SCL）、Total Lagrangian 几何非线性大变形、非线性 J2 弹塑性、仅受压单边接触、Winkler 弹性地基/表面弹簧支座、ZZ 闭环自适应网格加密（AMR）、轴承孔余弦载荷/螺栓预紧/高速离心体积力/静水压力载荷、按边界锚点 6 自由度支反力与力矩审计、预应力/应力刚化模态分析、隐式 Newmark-$\beta$ 瞬态结构动力学、航天级随机振动 PSD（NASA GEVS / MIL-STD-810 + Miles 方程 + Steinberg 三频段疲劳）、模态叠加谐响应（Harmonic FRF）、高周疲劳寿命（Basquin S-N + Goodman/Soderberg）、稳态/瞬态热传导与非线性 Stefan-Boltzmann 热辐射（Newton-Raphson）、热力耦合、模态/屈曲、3D SIMP 拓扑优化、语义设计版本对比（`voigt diff`）与零 CDN 交互式 HTML5 3D 云图查看器。**
 
 > 专为 3D 打印功能件、航空 5 轴 CNC 机械零件、精密散热器、无人机与机器人结构验证而生，以单个 `< 1 MB` 二进制替代动辄 20–50 GB 的 Ansys / COMSOL 与脆弱的 Fortran/LAPACK 工具链，一站式打通 **STL / OBJ / `bary.scene.v1` / 参数化 CSG → 2D 流形光顺共形 3D 体网格 → 真稀疏矩阵多线程 AMG-PCG 求解 → 影视级 2.5K QHD（2400×1440，2×2 SSAA + SSAO）工程云图 + ParaView `.vtu` + AI 定量工程审计** 全链路。
 
@@ -10,7 +10,7 @@
 
 ## 核心特性
 
-- **极致轻量化单二进制（`release-lite` 995 KB / `release` 1.49 MB）+ WASM32 库级编译**：编译期强制 **`#![forbid(unsafe_code)]`**，生产代码 **0 `.unwrap()/.expect()`**，唯一外部依赖 `flate2`，**零 Fortran、零 C++、零 BLAS/LAPACK/MKL/PETSc/JVM 系统依赖**，全平台（macOS arm64 / Linux x86_64 / Windows x86_64）毫秒级启动，且库目标直接通过 **`wasm32-unknown-unknown`** 无警告编译（可运行于浏览器与边缘沙盒）。
+- **极致轻量化单二进制（`release-lite` 995 KB / `release` 1.49 MB）+ 浏览器 WASM32 零 I/O 内存 API（`src/wasm_api.rs`）**：编译期强制 **`#![forbid(unsafe_code)]`**，生产代码 **0 `.unwrap()/.expect()`**，唯一外部依赖 `flate2`，**零 Fortran、零 C++、零 BLAS/LAPACK/MKL/PETSc/JVM 系统依赖**，全平台毫秒级启动；并暴露纯内存零文件 I/O 公共接口（`solve_dsl_json` / `eval_dsl_json` / `diff_dsl_json` / `export_html_viewer` / `list_materials_json`），原生与 **`wasm32-unknown-unknown`** 双目标 0 警告编译通过。
 - **原生 ISO 10303-21 STEP AP242 曲面 CAD 解析导入（`geometry: step("part.stp")`）与真多材料装配体（`region(box=[...], material=...)`）**：纯 Rust 零新增依赖解析 **平面（`PLANE`）、圆柱（`CYLINDRICAL_SURFACE`）、圆锥（`CONICAL_SURFACE`）、球面（`SPHERICAL_SURFACE`）与圆环面（`TOROIDAL_SURFACE`）** 五类解析 B-Rep 实体，覆盖 95% 以上工业 CNC STEP 模型，水密缝合并自动检出螺栓孔锚点；同时支持按单元分配多材料属性，全求解器通用。
 - **严谨有限元数学与物理内核**：
   - 支持 **HEX8 C3D8I**（Wilson-Taylor-Beresford 非协调模态单元级静态凝聚，彻底消除弯曲剪切锁死并通过 3D 斑块测试）、**HEX8 $\bar{B}$**（选择性缩减体积积分消除不可压缩塑性体积锁死）、**TET4** 与二阶 **TET10**（`C3D10`，4 点精确刚度积分 / 11 点一致质量 / HRZ 正定集中质量）。
@@ -21,7 +21,7 @@
   - **Total Lagrangian 几何非线性大变形静力学求解器（`solve: nonlinear_static(steps=10)`）**：精确变形梯度 $\mathbf{F}=\mathbf{I}+\nabla_0\mathbf{u}$、Green-Lagrange 应变 $\mathbf{E}=\frac{1}{2}(\mathbf{F}^T\mathbf{F}-\mathbf{I})$、Saint Venant-Kirchhoff 第二 Piola-Kirchhoff 应力 $\mathbf{S}=\mathbf{C}:\mathbf{E}$（兼容各向同性与 3D 正交各向异性）、真实 Cauchy 应力 $\boldsymbol{\sigma}=\frac{1}{J}\mathbf{F}\mathbf{S}\mathbf{F}^T$ 与精确切线刚度 $\mathbf{K}_T=\mathbf{K}_0+\mathbf{K}_L+\mathbf{K}_\sigma$。
   - **非线性 J2 弹塑性静力学求解器（`solve: plastic(steps=10, hardening=0.05)`）**：增量加载步 + 自动步长二分回退、精确 3D 径向回归塑性映射、各向同性线性强化（$H$ / $E_t/E$）、一致算法弹塑性切线模量 $C^{\text{ep}}$，输出等效塑性应变 $\varepsilon_p$ 至 JSON / VTU / 2.5K PNG 与 AI 工程审计。
   - **仅受压单边接触支座（`support(..., mode="compression_only")`）与 Winkler 弹性地基/表面弹簧（`foundation(face="...", k=1e8, kt=2e7)`）**：主动集 Signorini 罚函数迭代接触（受压承载、受拉脱开），叠加精确表面高斯积分一致弹簧刚度 $\mathbf{K}_f=\int_\Gamma k_n(\mathbf{n}\otimes\mathbf{n})+k_t(\mathbf{I}-\mathbf{n}\otimes\mathbf{n})\,d\Gamma$，真实模拟橡胶隔振垫、密封垫片与土基支承，全求解器通用且可无刚性固支自然消除刚体模态。
-  - **稳态/瞬态热传导与热-力耦合**：固定温度、总功率/热通量、精确一致面积分对流 Robin 边界、Backward Euler / Crank-Nicolson 瞬态步进，以及热膨胀应力单向耦合。
+  - **稳态/瞬态热传导 + 非线性 Stefan-Boltzmann 热辐射（`radiation(face="...", emissivity=0.85, t_amb=25C)`）与热-力耦合**：固定温度、总功率/热通量、精确一致面积分对流 Robin 边界、**非线性 Stefan-Boltzmann 表面热辐射 $q_{\text{rad}}=\varepsilon\sigma(T_K^4-T_{\infty,K}^4)$ 与精确切线雅可比 $4\varepsilon\sigma T_K^3$（阻尼 Newton-Raphson 求解，支持纯真空无对流辐射平衡与热力耦合）**、Backward Euler / Crank-Nicolson 瞬态步进及热膨胀应力单向耦合。
   - **固有频率模态、预应力/应力刚化模态（`solve: prestressed_modal(modes=4)`）、隐式 Newmark-$\beta$ 瞬态动力学、航天随机振动 PSD、谐响应 FRF 与线性屈曲**：$M$-范数归一化 Bathe 逆子空间迭代、**预应力/应力刚化模态 $(\mathbf{K}_0+\mathbf{K}_\sigma(\boldsymbol{\sigma}_0))\boldsymbol{\phi}=\omega^2\mathbf{M}\boldsymbol{\phi}$**（精准捕获高速旋转离心刚化与轴向受压软化频移百分比）、**无条件稳定隐式 Newmark-$\beta$ 瞬态动力学**、**NASA GEVS / MIL-STD-810 随机振动 PSD**（Miles + Steinberg 三频段疲劳）、谐响应扫频与欧拉线性屈曲。
   - **高周疲劳寿命与安全系数审计（`fatigue(cycles=1e6, R=-1)`）**：内置 14 种材料耐久极限 $S_e$、Basquin S-N 寿命预测 $N_f$ 与 **Modified Goodman / Soderberg** 疲劳安全系数。
   - **3D SIMP 拓扑优化**：Bourdin 密度过滤 + Wang-Lazarov-Sigmund Heaviside $\beta$-延拓 0/1 投影 + OC 二分体积约束 + 传力路径连通性保障提取 + 镂空实体真物理复算与 `.stl` 导出。
@@ -48,7 +48,7 @@
 
 ## 黄金解析解精度与大规模压测结果
 
-全部解析解与非线性基准固化于 `tests/analytical_benchmarks.rs`，混沌边界测试固化于 `tests/chaos_hardening.rs`（**62/62 全绿**）：
+全部解析解与非线性基准固化于 `tests/analytical_benchmarks.rs`，混沌边界测试固化于 `tests/chaos_hardening.rs`（**64/64 全绿**）：
 
 | 规模档位（HEX8 C3D8I 悬臂梁） | 单元数 | 自由度（DOFs） | 并行组装 | AMG-PCG 求解 | 迭代步 | OS 峰值内存 | Timoshenko 误差 |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -56,7 +56,7 @@
 | **50k DOF** | 14,400 | 49,920 | **139.0 ms** | **2.69 s** | 155 | 386 MB | **1.009%** |
 | **200k DOF** | 62,500 | 204,828 | **472.4 ms** | **11.63 s** | 191 | 1,587 MB | **0.925%** |
 
-详细对比与全部 24 项 NAFEMS/解析解/非线性/多材料/瞬态动力学/随机振动/谐响应/疲劳/STEP 曲面误差数据请参阅 [BENCHMARK_REPORT.md](./BENCHMARK_REPORT.md)。
+详细对比与全部 25 项 NAFEMS/解析解/非线性/热辐射/多材料/瞬态动力学/随机振动/谐响应/疲劳/STEP 曲面误差数据请参阅 [BENCHMARK_REPORT.md](./BENCHMARK_REPORT.md)。
 
 ---
 

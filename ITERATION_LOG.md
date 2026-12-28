@@ -318,3 +318,16 @@
     - 零硬固支钢块置于软橡胶 Winkler 弹性地基（HEX8 / TET4 / TET10 全覆盖）：静力沉降 `-10.000000 mm` vs 精确解 $u=F/(k_n A)=-10.000000\,\text{mm}$（误差 **0.0000%**，平衡残差 `3.88e-11`），垂直跳动固有频率 `17.7940 Hz` vs 精确解 $\frac{1}{2\pi}\sqrt{k_n A/m} = 17.7941\,\text{Hz}$（误差 **0.000%**）；
     - 验证 `diff_simulations` 精准识别 `IMPROVED` / `UNCHANGED` / `REGRESSED`，并实测 `voigt diff a.vgt b.vgt --json` CLI 子进程返回完整 `voigt.diff.v1` 报告。
   - 全量验收：`#![forbid(unsafe_code)]`、`PRODUCTION_UNWRAP_EXPECT_COUNT=0`、唯一依赖 `flate2`、`cargo clippy --all-targets -- -D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings` 零警告、`wasm32-unknown-unknown` 零警告、`cargo test` **62/62 全绿**、`release-lite` **995 KB**（`1,018,480 bytes` / `0.97 MB`，严格 `<= 1.08 MB`）、`release` **1.49 MB**（`1,560,368 bytes`）。
+
+
+## v3.6.5 — 非线性 Stefan-Boltzmann 热辐射边界（Newton-Raphson）与零文件 I/O 浏览器 WASM 公共 API（`src/wasm_api.rs`）
+- **非线性 Stefan-Boltzmann 热辐射边界条件（`src/thermal.rs`, `src/dsl.rs`, `src/export.rs`）**：
+  - 在 `src/thermal.rs` 新增物理常量 `STEFAN_BOLTZMANN = 5.670374419e-8` W/(m²·K⁴)、`ThermalBC::Radiation { face_indices, emissivity, ambient_c }` 与 `ThermalResult.total_heat_radiated_w`；实现跨 HEX8（2×2 高斯）、TET4（3 点对称三角）与 TET10（6 节点 4 点对称三角）边界面精确表面高斯积分 `assemble_radiation_residual_and_tangent`，精确计算非线性辐射热通量 $q_{\text{rad}}=\varepsilon\sigma(T_K^4-T_{\infty,K}^4)$ 与切线刚度雅可比 $\frac{\partial q}{\partial T}=4\varepsilon\sigma T_K^3$。
+  - 在 `solve_thermal_steady` 中新增带绝对零度下限保护（`> -270°C`）的阻尼 Newton-Raphson 非线性热求解器（支持纯真空零对流零固定温度辐射平衡，残差收敛 `<= 1e-9`），自动贯通热-力耦合求解 `solve_thermo_elastic`；在 `.vgt` DSL 新增 `radiation(face="...", emissivity=0.85, t_amb=25C)`（兼容 `eps`/`e` 与 `ambient`/`t_inf`），JSON 报告导出 `heat_radiated_w`。
+- **浏览器 WASM 零文件 I/O 纯内存公共 API（`src/wasm_api.rs`, `src/lib.rs`, `src/export.rs`）**：
+  - 补齐 `kirch`/`rugor`/`strath`/`tendo`/`voigt` 5/5 全套件 `src/wasm_api.rs`，暴露 `solve_dsl_json`、`eval_dsl_json`、`diff_dsl_json`、`export_html_viewer` 与 `list_materials_json` 五大零文件系统 I/O 纯内存接口（同时将 `export::format_html_for_executed` 抽离为纯内存字符串生成函数），原生与 `wasm32-unknown-unknown` 双目标 0 警告编译，内置畸形 DSL 零 Panic 单元测试 `test_wasm_api_in_memory_and_malformed_zero_panic`。
+- **黄金解析基准与全红线验收**：
+  - 新增 `golden_stefan_boltzmann_radiation_and_wasm_api`：
+    - 航天器纯真空辐射平板（零固定温度、零对流，HEX8 与 TET4 全覆盖）：顶面平衡温度 `304.887°C` vs 解析解 $(T_{\infty,K}^4+q_{\text{in}}/(\varepsilon\sigma))^{1/4} - 273.15 = 304.887^\circ\text{C}$（误差 **0.0000%**）、底面温度 `304.938°C`（误差 **0.0000%**）、总辐射散热量 `50.0000 W` vs 输入 `50.0000 W`（误差 **0.0000%**）；
+    - 验证带 `radiation()` 的热力耦合 DSL 及全部 `wasm_api` 纯内存调用链路（提高发射率 `0.50 -> 0.90` 时 `diff_dsl_json` 精准输出 `IMPROVED` 并返回完整零 CDN HTML5 查看器源码）。
+  - 全量验收：`#![forbid(unsafe_code)]`、`PRODUCTION_UNWRAP_EXPECT_COUNT=0`、唯一依赖 `flate2`、`cargo clippy --all-targets -- -D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings` 零警告、`wasm32-unknown-unknown` 零警告、`cargo test` **64/64 全绿**、`release-lite` **995 KB**（`1,018,528 bytes` / `0.97 MB`，严格 `<= 1.12 MB` 且仅增长 `+48 bytes`）、`release` **1.49 MB**（`1,560,384 bytes`）。

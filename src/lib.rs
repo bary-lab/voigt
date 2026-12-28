@@ -28,5 +28,6 @@ pub mod step_io;
 pub mod structural;
 pub mod thermal;
 pub mod topopt;
+pub mod wasm_api;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

@@ -1419,8 +1419,9 @@ pub fn write_html_viewer(
     Ok(())
 }
 
-/// Export an interactive zero-CDN single-file HTML5 3D viewer directly from any executed simulation.
-pub fn write_html_for_executed(path: &Path, exec: &ExecutedSimulation) -> Result<()> {
+/// Format an interactive zero-CDN single-file HTML5 3D viewer directly into an in-memory String
+/// (zero filesystem I/O, fully compatible with `wasm32-unknown-unknown` browser environments).
+pub fn format_html_for_executed(exec: &ExecutedSimulation) -> String {
     let title = exec.spec.name.to_uppercase();
     let mat_id = exec.material.id.clone();
     match &exec.outcome {
@@ -1455,7 +1456,7 @@ pub fn write_html_for_executed(path: &Path, exec: &ExecutedSimulation) -> Result
                 }),
                 extra_svg: None,
             };
-            write_html_viewer(path, &exec.mesh, &vm, Some(&r.displacements), &meta)
+            format_html_viewer(&exec.mesh, &vm, Some(&r.displacements), &meta)
         }
         SimulationOutcome::LoadcaseEnvelope(env) => {
             let vm: Vec<f64> = env
@@ -1499,7 +1500,7 @@ pub fn write_html_for_executed(path: &Path, exec: &ExecutedSimulation) -> Result
                 )),
                 extra_svg: Some(env_svg),
             };
-            write_html_viewer(path, &exec.mesh, &vm, gov_disp, &meta)
+            format_html_viewer(&exec.mesh, &vm, gov_disp, &meta)
         }
         SimulationOutcome::NonlinearStatic(nl) => {
             let r = &nl.static_result;
@@ -1528,7 +1529,7 @@ pub fn write_html_for_executed(path: &Path, exec: &ExecutedSimulation) -> Result
                 )),
                 extra_svg: None,
             };
-            write_html_viewer(path, &exec.mesh, &vm, Some(&r.displacements), &meta)
+            format_html_viewer(&exec.mesh, &vm, Some(&r.displacements), &meta)
         }
         SimulationOutcome::Plastic(pl) => {
             let r = &pl.static_result;
@@ -1557,7 +1558,7 @@ pub fn write_html_for_executed(path: &Path, exec: &ExecutedSimulation) -> Result
                 )),
                 extra_svg: None,
             };
-            write_html_viewer(path, &exec.mesh, &ep, Some(&r.displacements), &meta)
+            format_html_viewer(&exec.mesh, &ep, Some(&r.displacements), &meta)
         }
         SimulationOutcome::Thermal(th) => {
             let meta = HtmlViewerMeta {
@@ -1581,7 +1582,7 @@ pub fn write_html_for_executed(path: &Path, exec: &ExecutedSimulation) -> Result
                 extra_kpi: Some(("Heat In".into(), format!("{:.1} W", th.total_heat_in_w))),
                 extra_svg: None,
             };
-            write_html_viewer(path, &exec.mesh, &th.temperatures_c, None, &meta)
+            format_html_viewer(&exec.mesh, &th.temperatures_c, None, &meta)
         }
         SimulationOutcome::ThermoElastic(th, st) => {
             let meta = HtmlViewerMeta {
@@ -1608,13 +1609,7 @@ pub fn write_html_for_executed(path: &Path, exec: &ExecutedSimulation) -> Result
                 )),
                 extra_svg: None,
             };
-            write_html_viewer(
-                path,
-                &exec.mesh,
-                &th.temperatures_c,
-                Some(&st.displacements),
-                &meta,
-            )
+            format_html_viewer(&exec.mesh, &th.temperatures_c, Some(&st.displacements), &meta)
         }
         SimulationOutcome::Modal(md) => {
             let m1 = &md.modes[0];
@@ -1637,7 +1632,7 @@ pub fn write_html_for_executed(path: &Path, exec: &ExecutedSimulation) -> Result
                 extra_kpi: Some(("Mode 1".into(), format!("{:.2} Hz", m1.frequency_hz))),
                 extra_svg: None,
             };
-            write_html_viewer(path, &exec.mesh, &mag, Some(&m1.displacements), &meta)
+            format_html_viewer(&exec.mesh, &mag, Some(&m1.displacements), &meta)
         }
         SimulationOutcome::PrestressedModal(pm) => {
             let m1 = &pm.prestressed_modal.modes[0];
@@ -1665,7 +1660,7 @@ pub fn write_html_for_executed(path: &Path, exec: &ExecutedSimulation) -> Result
                 extra_kpi: Some(("Mode 1 Shift".into(), format!("{shift:+.2}%"))),
                 extra_svg: None,
             };
-            write_html_viewer(path, &exec.mesh, &mag, Some(&m1.displacements), &meta)
+            format_html_viewer(&exec.mesh, &mag, Some(&m1.displacements), &meta)
         }
         SimulationOutcome::Harmonic(hm) => {
             let mag_mm: Vec<f64> = hm
@@ -1692,7 +1687,7 @@ pub fn write_html_for_executed(path: &Path, exec: &ExecutedSimulation) -> Result
                 extra_kpi: Some(("Peak Q Factor".into(), format!("{:.1}x", hm.peak_amplification_q))),
                 extra_svg: Some(frf_svg),
             };
-            write_html_viewer(path, &exec.mesh, &mag_mm, Some(&hm.peak_displacements), &meta)
+            format_html_viewer(&exec.mesh, &mag_mm, Some(&hm.peak_displacements), &meta)
         }
         SimulationOutcome::TransientDynamic(td) => {
             let vm_mpa: Vec<f64> = td.peak_nodal_von_mises.iter().map(|&v| v * 1e-6).collect();
@@ -1725,7 +1720,7 @@ pub fn write_html_for_executed(path: &Path, exec: &ExecutedSimulation) -> Result
                 )),
                 extra_svg: Some(th_svg),
             };
-            write_html_viewer(path, &exec.mesh, &vm_mpa, Some(&td.peak_displacements), &meta)
+            format_html_viewer(&exec.mesh, &vm_mpa, Some(&td.peak_displacements), &meta)
         }
         SimulationOutcome::RandomVibration(rv) => {
             let vm3_mpa: Vec<f64> = rv.nodal_vm_3sigma_pa.iter().map(|&v| v * 1e-6).collect();
@@ -1757,8 +1752,7 @@ pub fn write_html_for_executed(path: &Path, exec: &ExecutedSimulation) -> Result
                 )),
                 extra_svg: Some(psd_svg),
             };
-            write_html_viewer(
-                path,
+            format_html_viewer(
                 &exec.mesh,
                 &vm3_mpa,
                 Some(&rv.nodal_disp_3sigma_vec),
@@ -1792,15 +1786,20 @@ pub fn write_html_for_executed(path: &Path, exec: &ExecutedSimulation) -> Result
                 )),
                 extra_svg: None,
             };
-            write_html_viewer(
-                path,
-                &tp.optimized_mesh,
-                &vm,
-                Some(&r.displacements),
-                &meta,
-            )
+            format_html_viewer(&tp.optimized_mesh, &vm, Some(&r.displacements), &meta)
         }
     }
+}
+
+/// Export an interactive zero-CDN single-file HTML5 3D viewer directly from any executed simulation.
+pub fn write_html_for_executed(path: &Path, exec: &ExecutedSimulation) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    fs::write(path, format_html_for_executed(exec))?;
+    Ok(())
 }
 
 fn build_frf_svg(hm: &HarmonicResult) -> String {
@@ -1986,6 +1985,12 @@ pub fn thermal_result_to_json(
         "heat_convected_w".into(),
         JsonValue::Number(round4(th.total_heat_convected_w)),
     );
+    if th.total_heat_radiated_w.abs() > 1e-9 {
+        m.insert(
+            "heat_radiated_w".into(),
+            JsonValue::Number(round4(th.total_heat_radiated_w)),
+        );
+    }
     m.insert(
         "solve_time_ms".into(),
         JsonValue::Number(round4(th.solve_time_ms)),

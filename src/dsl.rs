@@ -178,6 +178,11 @@ pub enum DslStatement {
         h_w_m2k: f64,
         ambient_c: f64,
     },
+    Radiation {
+        anchor: String,
+        emissivity: f64,
+        ambient_c: f64,
+    },
     PointMass {
         anchor: String,
         mass_kg: f64,
@@ -786,6 +791,36 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
                         ambient_c,
                     });
                 }
+                "radiation" => {
+                    let anchor = get_anchor(&args, line_no + 1)?;
+                    let eps_str = args
+                        .get("emissivity")
+                        .or_else(|| args.get("eps"))
+                        .or_else(|| args.get("e"))
+                        .ok_or_else(|| {
+                            VoigtError::Parse(format!(
+                                "Line {}: radiation() missing emissivity",
+                                line_no + 1
+                            ))
+                        })?;
+                    let amb_str = args
+                        .get("t_amb")
+                        .or_else(|| args.get("ambient"))
+                        .or_else(|| args.get("t_inf"))
+                        .ok_or_else(|| {
+                            VoigtError::Parse(format!(
+                                "Line {}: radiation() missing t_amb / ambient",
+                                line_no + 1
+                            ))
+                        })?;
+                    let emissivity = parse_value_with_unit(eps_str, line_no + 1)?;
+                    let ambient_c = parse_value_with_unit(amb_str, line_no + 1)?;
+                    statements.push(DslStatement::Radiation {
+                        anchor,
+                        emissivity,
+                        ambient_c,
+                    });
+                }
                 "point_mass" => {
                     let anchor = get_anchor(&args, line_no + 1)?;
                     let m_str = args.get("mass").or_else(|| args.get("value")).ok_or_else(|| {
@@ -1200,6 +1235,18 @@ fn run_solve_on_mesh(
                 thermal_bcs.push(ThermalBC::Convection {
                     face_indices: faces,
                     h_w_m2k: *h_w_m2k,
+                    ambient_c: *ambient_c,
+                });
+            }
+            DslStatement::Radiation {
+                anchor,
+                emissivity,
+                ambient_c,
+            } => {
+                let faces = resolve_anchor_faces(mesh, holes, anchor)?;
+                thermal_bcs.push(ThermalBC::Radiation {
+                    face_indices: faces,
+                    emissivity: *emissivity,
                     ambient_c: *ambient_c,
                 });
             }
