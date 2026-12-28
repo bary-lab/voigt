@@ -9,8 +9,8 @@ use crate::export::{
     electro_thermal_summary_json, fatigue_summary_json, fracture_result_to_json,
     hertz_result_to_json, hyperelastic_summary_json, laminate_audit_to_json,
     material_regions_json, param_optimize_summary_json, piezo_summary_json,
-    port_stiffness_summary_json, psd_fatigue_summary_json, response_spectrum_summary_json,
-    thermal_shock_summary_json,
+    poroelastic_summary_json, port_stiffness_summary_json, psd_fatigue_summary_json,
+    response_spectrum_summary_json, thermal_shock_summary_json,
 };
 use crate::geometry::NamedHole;
 use crate::harmonic::{FatigueResult, FractureResult, HarmonicResult, HertzResult, evaluate_fatigue};
@@ -27,7 +27,9 @@ use crate::structural::{
     AnchorReaction, LoadcaseEnvelopeResult, MaterialRegionSummary, PortStiffnessResult,
     StaticResult, StressLinearizationResult,
 };
-use crate::thermal::{DarcyResult, ElectroThermalResult, ThermalResult, ThermalShockResult};
+use crate::thermal::{
+    DarcyResult, ElectroThermalResult, PoroelasticResult, ThermalResult, ThermalShockResult,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuditVerdict {
@@ -162,6 +164,7 @@ pub struct EngineeringAudit {
     pub acoustic: Option<Box<AcousticResult>>,
     pub port_stiffness: Option<Box<PortStiffnessResult>>,
     pub darcy_seepage: Option<Box<DarcyResult>>,
+    pub poroelastic: Option<Box<PoroelasticResult>>,
     pub param_optimize: Option<Box<ParamOptResult>>,
     pub psd_fatigue: Option<Box<PsdFatigueResult>>,
     pub thermal_shock: Option<Box<ThermalShockResult>>,
@@ -216,6 +219,7 @@ impl EngineeringAudit {
             acoustic: None,
             port_stiffness: None,
             darcy_seepage: None,
+            poroelastic: None,
             param_optimize: None,
             psd_fatigue: None,
             thermal_shock: None,
@@ -344,6 +348,9 @@ impl EngineeringAudit {
         }
         if let Some(ref dr) = self.darcy_seepage {
             j_val(&mut m, "darcy_seepage", darcy_summary_json(dr));
+        }
+        if let Some(ref pe) = self.poroelastic {
+            j_val(&mut m, "poroelastic", poroelastic_summary_json(pe));
         }
         if let Some(ref po) = self.param_optimize {
             j_val(&mut m, "param_optimize", param_optimize_summary_json(po));
@@ -590,6 +597,27 @@ pub fn audit_executed_simulation(exec: &ExecutedSimulation) -> EngineeringAudit 
         SimulationOutcome::Acoustic(ac) => audit_acoustic(&exec.spec.name, ac),
         SimulationOutcome::PortStiffness(ps) => audit_port_stiffness(&exec.spec.name, ps),
         SimulationOutcome::Darcy(dr) => audit_darcy(&exec.spec.name, dr),
+        SimulationOutcome::Poroelastic(pe) => {
+            let target = match exec.spec.solve {
+                SolveSpec::Poroelastic { target_fos, .. } => target_fos,
+                _ => 2.0,
+            };
+            let mut a = audit_static(
+                &exec.spec.name,
+                &exec.mesh,
+                &exec.material,
+                &pe.static_result,
+                target,
+            );
+            a.analysis = if pe.is_transient {
+                "terzaghi_consolidation"
+            } else {
+                "biot_poroelastic"
+            }
+            .into();
+            a.poroelastic = Some(pe.clone());
+            a
+        }
         SimulationOutcome::Harmonic(hm) => audit_harmonic(&exec.spec.name, hm),
         SimulationOutcome::TransientDynamic(td) => {
             let target = match exec.spec.solve {
@@ -2108,6 +2136,7 @@ fn outcome_mass_kg(exec: &ExecutedSimulation) -> f64 {
         SimulationOutcome::Acoustic(ac) => ac.cavity_volume_m3 * 1.204,
         SimulationOutcome::PortStiffness(ps) => ps.total_mass_kg,
         SimulationOutcome::Darcy(dr) => dr.total_volume_m3 * 1000.0,
+        SimulationOutcome::Poroelastic(pe) => pe.static_result.total_mass_kg,
         SimulationOutcome::Harmonic(hm) => hm.total_mass_kg,
         SimulationOutcome::TransientDynamic(td) => td.total_mass_kg,
         SimulationOutcome::RandomVibration(rv) => rv.total_mass_kg,

@@ -661,7 +661,7 @@ pub fn run_topology_optimization(
                     });
                 }
             }
-            StructuralLoad::ThermalField { .. } => {}
+            StructuralLoad::ThermalField { .. } | StructuralLoad::PorePressure { .. } => {}
         }
     }
 

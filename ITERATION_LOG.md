@@ -635,3 +635,21 @@
     - **双材料串联拉伸杆与串联导热基准（`Al6061_T6` + `Steel_4140`）**：轴向伸长 `0.193918 mm`（误差 **`0.00000%`**）、双区各自安全系数 `Al=2.7600x / Steel=6.5500x`（误差 **`0.00000%`**）、强钢根部/弱铝端悬臂梁验证逐材料 FoS 独立准确评定、串联热流 `Q=13.5767 W` 与界面温度 `T_mid=79.6756 C`（误差全部 **`0.00000%`**）；
     - 同步验证 `.vgt` DSL `material_region(...)` + VTU `MaterialId` + JSON `material_regions` + `wasm_api` + 零 CDN HTML5 + MCP `voigt_eval` 全链路贯通。
   - 全量验收：`#![forbid(unsafe_code)]`、`PRODUCTION_UNWRAP_EXPECT_COUNT=0`、全库 **0 `HashMap`/`HashSet`**、唯一依赖 `flate2`、`cargo clippy --all-targets -- -D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings` 零警告、`wasm32-unknown-unknown` 零警告、`cargo test` **83/83 全绿**（33 unit + **44 项黄金解析基准** + 6 chaos）、`release-lite` **`1,108 KB`**（`1,134,480 bytes` / `1.082 MiB`，较 `v3.6.23` 净降 `-32.5 KB`，严格满足 `<= 1,110 KB` 目标与 `<= 1.15 MiB` 红线）、`release` **`1.61 MiB`**（`1,692,848 bytes`，净降 `-32.3 KB`）。
+
+
+## v3.6.25 — 3D Biot 多孔弹性流-固耦合与 Terzaghi 瞬态固结沉降求解器（`solve: poroelastic(...)`，正式达成第 45 项黄金解析基准里程碑！）
+- **零重复复用 3D Biot 多孔弹性与 Terzaghi 瞬态固结引擎（`src/element.rs`, `src/structural.rs`, `src/thermal.rs`）**：
+  - 将 `src/element.rs` 的 `element_thermal_load` 抽象为通用标量应力载荷积分 `element_scalar_stress_load`（零重复代码），新增 `element_pore_pressure_load` 与 `StructuralLoad::PorePressure` 精确集成 Biot 孔压体积载荷 $\mathbf{F}_{\text{pore}} = \int_\Omega \mathbf{B}^T (\alpha_B p(\mathbf{x})\mathbf{m})\,dV$（覆盖 `TET4`/`TET10`/`HEX8`），使 `StaticResult` 直接给出精确 **Terzaghi 有效骨架应力** $\boldsymbol{\sigma}' = \mathbf{D}\boldsymbol{\varepsilon}$，同时后处理精确恢复 **总 Cauchy 应力** $\boldsymbol{\sigma}_{\text{total}} = \boldsymbol{\sigma}' - \alpha_B p\mathbf{I}$ 与体积平均体应变 $\varepsilon_v$。
+  - 在 `src/thermal.rs` 新增 `PoroelasticProblem`、`ConsolidationStep`、`PoroelasticResult` 与 `solve_poroelastic`：
+    - **稳态达西-Biot 多孔弹性模式**：复用 `solve_darcy_seepage` 求解 3D 渗流孔压场并耦合结构求解器；
+    - **Terzaghi 瞬态固结沉降模式**：复用 Crank-Nicolson（$\theta=0.5$）瞬态标量扩散内核求解 $S_s \frac{\partial p}{\partial t} - \nabla\cdot(\frac{\kappa}{\mu}\nabla p) = 0$，经 `solve_static_loadcases` 单次预分解 `PreparedLinearSolver` 高效回代全时程骨架沉降，基于精确体积加权平均孔压输出固结度曲线 $U(t) = 1 - \bar{p}(t)/p_0$ 与无量纲时间因子 $T_v = c_v t / H_d^2$。
+- **`.vgt` DSL 与全栈贯通（`src/dsl.rs`, `src/export.rs`, `src/audit.rs`, `src/report_gfx.rs`, `src/main.rs`）**：
+  - 新增 `solve: poroelastic(biot_alpha=0.8, permeability=..., viscosity=..., storage=..., duration=..., steps=..., initial_pressure=..., drainage_length=...)`，完整贯通 JSON（`poroelastic`）、CLI、VTU（`PorePressure_Pa`, `EffectiveVonMises_MPa`, `Displacement_m`）、2.5K QHD PNG、零 CDN HTML5 查看器、MCP 与 `wasm_api`。
+- **第 45 项黄金解析基准里程碑与 84/84 全红线验收**：
+  - 新增 `golden_3d_biot_poroelastic_and_terzaghi_consolidation`：
+    - **稳态 Biot 自由膨胀孔压块（`HEX8` & `TET10`）**：体积应变 $\varepsilon_v = 2.400000\times 10^{-4}$（精确 $\alpha_B p_0/K$，误差 **`0.00000%`**），总应力 `~10^-8 Pa`；
+    - **稳态 Biot 全约束零位移孔压块（`HEX8` & `TET10`）**：总压应力 $\sigma_{\text{total}} = -1.6000\,\text{MPa}$（精确 $-\alpha_B p_0$，误差 **`0.00000%`**），有效应力 `0.00e0 Pa`；
+    - **线性渗流孔压梯度一维侧限柱体**：轴向膨胀 $\Delta L = 0.013333\,\text{mm}$（精确 $\frac{\alpha_B p_0 L}{2(\lambda+2\mu)}$，误差 **`0.00000%`**）；
+    - **Terzaghi (1925) 一维瞬态固结沉降曲线**：$T_v = 0.2$ 时 $U = 0.50312$ vs `0.50409`（误差 **`0.191%`**）、$T_v = 0.5$ 时 $U = 0.76472$ vs `0.76395`（误差 **`0.101%`**）、$T_v = 1.0$ 时 $U = 0.93141$ vs `0.93126`（误差 **`0.016%`**），全线远优于 `< 0.5%` 门禁；
+    - 同步验证 `.vgt` DSL `solve: poroelastic(...)` + `wasm_api` + 零 CDN HTML5 + MCP `voigt_eval` 全链路贯通。
+  - 全量验收：`#![forbid(unsafe_code)]`、`PRODUCTION_UNWRAP_EXPECT_COUNT=0`、全库 **0 `HashMap`/`HashSet`**、唯一依赖 `flate2`、`cargo clippy --all-targets -- -D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings` 零警告、`wasm32-unknown-unknown` 零警告、`cargo test` **84/84 全绿**（33 unit + **45 项黄金解析基准里程碑** + 6 chaos）、`release-lite` **`1,124 KB`**（`1,151,056 bytes` / `1.098 MiB`，严格 `<= 1,130 KB` 目标与 `<= 1.15 MiB` 红线，`__DATA_CONST` 稳守 4 页 `64,880 B`）、`release` **`1.63 MiB`**（`1,709,392 bytes`）。

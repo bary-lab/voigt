@@ -1939,6 +1939,16 @@ pub fn render_executed_png(
                 view,
             )
         }
+        SimulationOutcome::Poroelastic(pe) => render_static_report_png(
+            path,
+            &format!("{name} (POROELASTIC U={:.0}%)", pe.final_consolidation_degree * 100.0),
+            &exec.mesh,
+            &exec.material,
+            &pe.static_result,
+            view,
+            cm,
+            None,
+        ),
         SimulationOutcome::Harmonic(hm) => {
             let stub = field_static_stub(
                 hm.peak_displacements.clone(),

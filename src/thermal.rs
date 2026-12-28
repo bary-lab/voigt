@@ -1856,3 +1856,356 @@ pub fn solve_darcy_seepage(mesh: &VolumeMesh, problem: &DarcyProblem) -> Result<
         solve_time_ms: t0.elapsed_ms(),
     })
 }
+
+/// One time step record in a 3D Terzaghi transient consolidation simulation.
+#[derive(Debug, Clone)]
+pub struct ConsolidationStep {
+    pub step: usize,
+    pub time_s: f64,
+    pub time_factor_tv: f64,
+    pub avg_pressure_pa: f64,
+    pub consolidation_degree: f64,
+    pub max_disp_mm: f64,
+    pub max_eff_vm_mpa: f64,
+}
+
+/// Problem specification for 3D Biot Poroelasticity & Terzaghi Transient Consolidation.
+#[derive(Debug, Clone)]
+pub struct PoroelasticProblem {
+    pub darcy: DarcyProblem,
+    pub structural: StaticProblem,
+    /// Biot-Willis effective stress coefficient alpha_B in (0, 1] (default 0.8).
+    pub biot_alpha: f64,
+    /// Specific storage S_s = 1/M [1/Pa]. `None` derives 1D drained S_s = alpha_B^2 / (lambda + 2*mu).
+    pub storage_1_pa: Option<f64>,
+    /// Optional consolidation duration [s]. `None` runs steady-state Darcy-Biot poroelasticity.
+    pub duration_s: Option<f64>,
+    /// Number of transient time steps when `duration_s` is set.
+    pub num_steps: usize,
+    /// Initial excess pore pressure p_0 [Pa] for Terzaghi consolidation.
+    pub initial_pressure_pa: Option<f64>,
+    /// Optional drainage path length H_d [m] for dimensionless time factor T_v = c_v * t / H_d^2.
+    pub drainage_length_m: Option<f64>,
+}
+
+impl PoroelasticProblem {
+    pub fn new(material: Material, permeability_m2: f64, viscosity_pa_s: f64, biot_alpha: f64) -> Self {
+        Self {
+            darcy: DarcyProblem::new(permeability_m2, viscosity_pa_s),
+            structural: StaticProblem::new(material),
+            biot_alpha,
+            storage_1_pa: None,
+            duration_s: None,
+            num_steps: 24,
+            initial_pressure_pa: None,
+            drainage_length_m: None,
+        }
+    }
+}
+
+/// Complete output of a 3D Biot Poroelastic (steady or Terzaghi transient consolidation) solve.
+#[derive(Debug, Clone)]
+pub struct PoroelasticResult {
+    pub is_transient: bool,
+    pub biot_alpha: f64,
+    pub specific_storage_1_pa: f64,
+    pub consolidation_coeff_m2_s: f64,
+    pub drainage_length_m: f64,
+    pub darcy_result: DarcyResult,
+    /// Skeleton displacement & Terzaghi effective stress (sigma' = D * eps).
+    pub static_result: StaticResult,
+    /// Total Cauchy stress at each node: sigma_total = sigma' - alpha_B * p * I.
+    pub nodal_total_stresses: Vec<crate::math::StressTensor>,
+    /// Most compressive total normal/principal stress [Pa] (equals -alpha_B * p_0 when clamped).
+    pub min_total_principal_pa: f64,
+    /// Peak Von Mises stress of total Cauchy stress tensor [Pa].
+    pub max_total_vm_pa: f64,
+    /// Volume-averaged skeleton volumetric strain eps_v = trace(eps).
+    pub volumetric_strain_avg: f64,
+    pub initial_pressure_pa: f64,
+    pub final_consolidation_degree: f64,
+    pub final_time_factor_tv: f64,
+    pub consolidation_history: Vec<ConsolidationStep>,
+    pub total_time_ms: f64,
+}
+
+#[inline(never)]
+fn volume_weighted_scalar_avg(mesh: &VolumeMesh, elem_vols: &[f64], vals: &[f64]) -> f64 {
+    let mut num = 0.0;
+    let mut den = 0.0;
+    for (elem, &v) in mesh.elements.iter().zip(elem_vols.iter()) {
+        let en = elem.nodes();
+        let avg_e: f64 = en.iter().map(|&ni| vals[ni]).sum::<f64>() / en.len().max(1) as f64;
+        num += avg_e * v;
+        den += v;
+    }
+    if den > 1e-30 { num / den } else { 0.0 }
+}
+
+/// Solve 3D Biot Poroelasticity (steady Darcy-coupled) or Terzaghi Transient Consolidation
+/// reusing existing Darcy seepage, Crank-Nicolson scalar diffusion, and shared-K `solve_static_loadcases`.
+#[inline(never)]
+pub fn solve_poroelastic(
+    mesh: &VolumeMesh,
+    problem: &PoroelasticProblem,
+) -> Result<PoroelasticResult> {
+    if !(problem.biot_alpha.is_finite() && problem.biot_alpha > 0.0 && problem.biot_alpha <= 1.0) {
+        return Err(VoigtError::inv(
+            "Biot coefficient biot_alpha must be in (0, 1]",
+        ));
+    }
+    problem.structural.material.validate()?;
+    let t_total = Timer::now();
+    let mat = &problem.structural.material;
+    let m_constrained = mat.lame_lambda() + 2.0 * mat.shear_modulus();
+    let specific_storage = problem
+        .storage_1_pa
+        .unwrap_or_else(|| (problem.biot_alpha * problem.biot_alpha) / m_constrained.max(1.0));
+    if !(specific_storage.is_finite() && specific_storage > 0.0) {
+        return Err(VoigtError::inv("Specific storage S_s must be positive finite"));
+    }
+    let mobility = problem.darcy.permeability_m2 / problem.darcy.viscosity_pa_s.max(1e-18);
+    let c_v = mobility / specific_storage;
+
+    // Infer drainage length H_d from drained fixed-pressure nodes to furthest mesh point if unset
+    let bb = mesh.bbox();
+    let span = bb.size();
+    let drainage_length_m = problem.drainage_length_m.unwrap_or_else(|| {
+        let mut drained = Vec::new();
+        for bc in &problem.darcy.bcs {
+            if let DarcyBC::FixedPressure { nodes, .. } = bc {
+                drained.extend_from_slice(nodes);
+            }
+        }
+        if drained.is_empty() {
+            span.x.max(span.y).max(span.z).max(1e-6)
+        } else {
+            let mut max_min_d = 0.0_f64;
+            for &p in &mesh.nodes {
+                let mut dmin = f64::INFINITY;
+                for &dn in &drained {
+                    dmin = dmin.min((p - mesh.nodes[dn]).norm());
+                }
+                max_min_d = max_min_d.max(dmin);
+            }
+            if max_min_d > 1e-9 {
+                max_min_d
+            } else {
+                span.x.max(span.y).max(span.z).max(1e-6)
+            }
+        }
+    });
+
+    // Ensure non-singular mechanics if completely unconstrained (e.g. free-expanding pore-pressure cube)
+    let mut base_struct = problem.structural.clone();
+    if base_struct.constraints.is_empty() && base_struct.foundations.is_empty() {
+        add_isostatic_321_pins(mesh, &mut base_struct.constraints);
+    }
+
+    let (is_transient, darcy_res, static_res, p0_pa, final_u, final_tv, history) =
+        if let Some(dur) = problem.duration_s {
+            if !(dur.is_finite() && dur > 0.0) {
+                return Err(VoigtError::inv("Consolidation duration must be positive finite"));
+            }
+            let p0 = problem.initial_pressure_pa.unwrap_or(100_000.0);
+            if !(p0.is_finite() && p0 > 0.0) {
+                return Err(VoigtError::inv(
+                    "Transient consolidation requires positive initial_pressure_pa",
+                ));
+            }
+            let n_steps = problem.num_steps.max(4);
+            // Map S_s * dp/dt - div((kappa/mu)*grad(p)) = 0 onto existing transient thermal diffusion engine!
+            let mut diff_mat = mat.clone();
+            diff_mat.thermal_conductivity = mobility;
+            diff_mat.thermal_conductivity_xyz = None;
+            diff_mat.density = 1.0;
+            diff_mat.specific_heat = specific_storage;
+            let mut diff_prob = ThermalProblem::new(diff_mat);
+            for bc in &problem.darcy.bcs {
+                match bc {
+                    DarcyBC::FixedPressure { nodes, pressure_pa } => {
+                        diff_prob.bcs.push(ThermalBC::FixedTemp {
+                            nodes: nodes.clone(),
+                            temp_c: *pressure_pa,
+                        });
+                    }
+                    DarcyBC::FlowRateIn {
+                        face_indices,
+                        flow_m3_s,
+                    } => {
+                        diff_prob.bcs.push(ThermalBC::TotalPower {
+                            face_indices: face_indices.clone(),
+                            power_w: *flow_m3_s,
+                        });
+                    }
+                }
+            }
+            let dt_s = dur / n_steps as f64;
+            // Crank-Nicolson (theta=0.5) gives O(dt^2) accuracy on Terzaghi Fourier consolidation U(Tv)!
+            let (_, snapshots) =
+                solve_thermal_transient_inner(mesh, &diff_prob, p0, dt_s, n_steps, 0.5, true)?;
+
+            // Element volumes for exact volume-weighted mean pore pressure p_bar(t)
+            let mut elem_vols = Vec::with_capacity(mesh.num_elements());
+            for elem in &mesh.elements {
+                let (_, _, v) =
+                    element_electric_field_and_joule(elem, &mesh.nodes, &snapshots[0], 1.0)?;
+                elem_vols.push(v);
+            }
+
+            // Select up to 16 evenly-spaced snapshots (always including final step) for shared-K mechanical solve
+            let stride = (n_steps / 16).max(1);
+            let mut mech_steps: Vec<usize> = (1..=n_steps)
+                .filter(|&s| s % stride == 0 || s == n_steps)
+                .collect();
+            mech_steps.dedup();
+            let mut lc_specs = Vec::with_capacity(mech_steps.len());
+            for &s in &mech_steps {
+                let mut loads = base_struct.loads.clone();
+                loads.push(StructuralLoad::PorePressure {
+                    nodal_pressure_pa: snapshots[s - 1].clone(),
+                    biot_alpha: problem.biot_alpha,
+                });
+                lc_specs.push(LoadcaseSpec {
+                    name: format!("step_{s}"),
+                    loads,
+                    prescribed_displacements: Vec::new(),
+                });
+            }
+            let mut shared_base = base_struct.clone();
+            shared_base.loads.clear();
+            let env = solve_static_loadcases(mesh, &shared_base, &lc_specs)?;
+
+            let hd2 = (drainage_length_m * drainage_length_m).max(1e-18);
+            let mut hist = Vec::with_capacity(n_steps);
+            let mut last_disp_mm = 0.0;
+            let mut last_vm_mpa = 0.0;
+            let mut m_ptr = 0usize;
+            for (idx, snap) in snapshots.iter().enumerate() {
+                let step = idx + 1;
+                let t_s = step as f64 * dt_s;
+                let tv = c_v * t_s / hd2;
+                let p_avg = volume_weighted_scalar_avg(mesh, &elem_vols, snap);
+                let u_deg = (1.0 - p_avg / p0).clamp(0.0, 1.0);
+                if m_ptr < mech_steps.len() && mech_steps[m_ptr] == step {
+                    let sr = &env.cases[m_ptr].result;
+                    last_disp_mm = sr.max_displacement * 1e3;
+                    last_vm_mpa = sr.max_von_mises * 1e-6;
+                    m_ptr += 1;
+                }
+                hist.push(ConsolidationStep {
+                    step,
+                    time_s: t_s,
+                    time_factor_tv: tv,
+                    avg_pressure_pa: p_avg,
+                    consolidation_degree: u_deg,
+                    max_disp_mm: last_disp_mm,
+                    max_eff_vm_mpa: last_vm_mpa,
+                });
+            }
+
+            let final_p = snapshots.last().cloned().unwrap_or_else(|| vec![0.0; mesh.num_nodes()]);
+            let min_p = final_p.iter().copied().fold(f64::INFINITY, f64::min);
+            let max_p = final_p.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let total_vol: f64 = elem_vols.iter().sum();
+            let d_res = DarcyResult {
+                pressures_pa: final_p,
+                element_velocities_m_s: vec![Vec3::ZERO; mesh.num_elements()],
+                nodal_velocities_m_s: vec![Vec3::ZERO; mesh.num_nodes()],
+                min_pressure_pa: min_p,
+                max_pressure_pa: max_p,
+                pressure_drop_pa: (max_p - min_p).max(0.0),
+                total_flow_m3_s: 0.0,
+                total_flow_lpm: 0.0,
+                max_darcy_velocity_m_s: 0.0,
+                effective_permeability_m2: problem.darcy.permeability_m2,
+                max_hydraulic_gradient: 0.0,
+                critical_hydraulic_gradient: problem.darcy.critical_hydraulic_gradient,
+                piping_safety_factor: 999.0,
+                piping_passes: true,
+                medium: problem.darcy.medium_name.clone(),
+                viscosity_pa_s: problem.darcy.viscosity_pa_s,
+                total_volume_m3: total_vol,
+                solve_time_ms: 0.0,
+            };
+            let final_st = env
+                .cases
+                .into_iter()
+                .last()
+                .map(|c| c.result)
+                .ok_or_else(|| VoigtError::inv("Consolidation produced no mechanical steps"))?;
+            let (fu, ftv) = hist
+                .last()
+                .map(|h| (h.consolidation_degree, h.time_factor_tv))
+                .unwrap_or((0.0, 0.0));
+            (true, d_res, final_st, p0, fu, ftv, hist)
+        } else {
+            let d_res = solve_darcy_seepage(mesh, &problem.darcy)?;
+            let mut st_prob = base_struct;
+            st_prob.loads.push(StructuralLoad::PorePressure {
+                nodal_pressure_pa: d_res.pressures_pa.clone(),
+                biot_alpha: problem.biot_alpha,
+            });
+            let st_res = solve_static(mesh, &st_prob)?;
+            let p_max = d_res.max_pressure_pa;
+            (false, d_res, st_res, p_max, 1.0, 0.0, Vec::new())
+        };
+
+    // Recover exact total Cauchy stress sigma_total = sigma' - alpha_B * p * I
+    let mut nodal_total_stresses = Vec::with_capacity(mesh.num_nodes());
+    let mut min_total_principal_pa = f64::INFINITY;
+    let mut max_total_vm_pa = 0.0_f64;
+    for (se, &p) in static_res
+        .nodal_stresses
+        .iter()
+        .zip(darcy_res.pressures_pa.iter())
+    {
+        let mut v = se.voigt;
+        let bp = problem.biot_alpha * p;
+        v[0] -= bp;
+        v[1] -= bp;
+        v[2] -= bp;
+        let stot = crate::math::StressTensor::from_voigt(v);
+        let ps = stot.principal_stresses();
+        min_total_principal_pa = min_total_principal_pa.min(ps[2]);
+        max_total_vm_pa = max_total_vm_pa.max(stot.von_mises());
+        nodal_total_stresses.push(stot);
+    }
+
+    // Exact volume-averaged volumetric strain eps_v = trace(sigma') / (3*K) per element
+    let mut vol_eps_num = 0.0;
+    let mut vol_den = 0.0;
+    for (ei, elem) in mesh.elements.iter().enumerate() {
+        let (_, _, vol_e) =
+            element_electric_field_and_joule(elem, &mesh.nodes, &darcy_res.pressures_pa, 1.0)?;
+        let mat_e = mesh.material_for_element(ei, mat);
+        let s_e = &static_res.element_stresses[ei].voigt;
+        let eps_v_e = (s_e[0] + s_e[1] + s_e[2]) / (3.0 * mat_e.bulk_modulus());
+        vol_eps_num += eps_v_e * vol_e;
+        vol_den += vol_e;
+    }
+    let volumetric_strain_avg = if vol_den > 1e-30 {
+        vol_eps_num / vol_den
+    } else {
+        0.0
+    };
+
+    Ok(PoroelasticResult {
+        is_transient,
+        biot_alpha: problem.biot_alpha,
+        specific_storage_1_pa: specific_storage,
+        consolidation_coeff_m2_s: c_v,
+        drainage_length_m,
+        darcy_result: darcy_res,
+        static_result: static_res,
+        nodal_total_stresses,
+        min_total_principal_pa,
+        max_total_vm_pa,
+        volumetric_strain_avg,
+        initial_pressure_pa: p0_pa,
+        final_consolidation_degree: final_u,
+        final_time_factor_tv: final_tv,
+        consolidation_history: history,
+        total_time_ms: t_total.elapsed_ms(),
+    })
+}

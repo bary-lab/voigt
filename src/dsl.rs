@@ -48,9 +48,10 @@ use crate::structural::{
 };
 use crate::thermal::{
     DarcyBC, DarcyProblem, DarcyResult, ElectricalBC, ElectroThermalProblem, ElectroThermalResult,
-    ThermalBC, ThermalProblem, ThermalResult, ThermalShockProblem, ThermalShockResult,
-    darcy_medium_permeability, solve_darcy_seepage, solve_electro_thermal, solve_thermal_shock,
-    solve_thermal_steady, solve_thermo_elastic,
+    PoroelasticProblem, PoroelasticResult, ThermalBC, ThermalProblem, ThermalResult,
+    ThermalShockProblem, ThermalShockResult, darcy_medium_permeability, solve_darcy_seepage,
+    solve_electro_thermal, solve_poroelastic, solve_thermal_shock, solve_thermal_steady,
+    solve_thermo_elastic,
 };
 use crate::topopt::{TopOptConfig, TopOptResult, run_topology_optimization};
 
@@ -130,6 +131,18 @@ pub enum SolveSpec {
         viscosity_pa_s: f64,
         medium: String,
         critical_gradient: f64,
+    },
+    Poroelastic {
+        biot_alpha: f64,
+        permeability_m2: f64,
+        viscosity_pa_s: f64,
+        medium: String,
+        storage_1_pa: Option<f64>,
+        duration_s: Option<f64>,
+        num_steps: usize,
+        initial_pressure_pa: Option<f64>,
+        drainage_length_m: Option<f64>,
+        target_fos: f64,
     },
     Harmonic {
         freq_min_hz: f64,
@@ -421,6 +434,7 @@ pub enum SimulationOutcome {
     Acoustic(Box<AcousticResult>),
     PortStiffness(Box<PortStiffnessResult>),
     Darcy(Box<DarcyResult>),
+    Poroelastic(Box<PoroelasticResult>),
     Harmonic(Box<HarmonicResult>),
     TransientDynamic(Box<TransientDynamicResult>),
     RandomVibration(Box<RandomVibResult>),
@@ -896,6 +910,10 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
                 }
                 "darcy" | "seepage" | "porous" => {
                     solve = parse_darcy_spec(&args, line_no + 1)?;
+                    explicit_solve = true;
+                }
+                "poroelastic" | "biot" | "consolidation" => {
+                    solve = parse_poroelastic_spec(&args, line_no + 1)?;
                     explicit_solve = true;
                 }
                 "piezo" | "piezoelectric" => {
@@ -1706,6 +1724,7 @@ pub fn primary_static_result(outcome: &SimulationOutcome) -> Option<&StaticResul
         SimulationOutcome::ThermalShock(ts) => Some(&ts.peak_static),
         SimulationOutcome::ElectroThermal(et) => et.static_result.as_ref(),
         SimulationOutcome::Piezo(pz) => Some(&pz.static_result),
+        SimulationOutcome::Poroelastic(pe) => Some(&pe.static_result),
         SimulationOutcome::PrestressedModal(pm) => Some(&pm.preload_static),
         SimulationOutcome::TopOpt(tp) => Some(&tp.optimized_static),
         SimulationOutcome::ParamOptimize(po) => Some(&po.optimized_static),
@@ -2217,6 +2236,37 @@ fn run_solve_on_mesh(
                 prob.element_permeability_m2 = Some(ep);
             }
             SimulationOutcome::Darcy(Box::new(solve_darcy_seepage(mesh, &prob)?))
+        }
+        SolveSpec::Poroelastic {
+            biot_alpha,
+            permeability_m2,
+            viscosity_pa_s,
+            medium,
+            storage_1_pa,
+            duration_s,
+            num_steps,
+            initial_pressure_pa,
+            drainage_length_m,
+            ..
+        } => {
+            let mut prob = PoroelasticProblem::new(
+                material.clone(),
+                *permeability_m2,
+                *viscosity_pa_s,
+                *biot_alpha,
+            );
+            prob.darcy.medium_name = medium.clone();
+            prob.darcy.bcs = darcy_bcs;
+            prob.structural.constraints = constraints;
+            prob.structural.reaction_groups = reaction_groups;
+            prob.structural.foundations = foundations;
+            prob.structural.loads = struct_loads;
+            prob.storage_1_pa = *storage_1_pa;
+            prob.duration_s = *duration_s;
+            prob.num_steps = *num_steps;
+            prob.initial_pressure_pa = *initial_pressure_pa;
+            prob.drainage_length_m = *drainage_length_m;
+            SimulationOutcome::Poroelastic(Box::new(solve_poroelastic(mesh, &prob)?))
         }
         SolveSpec::Harmonic {
             freq_min_hz,
@@ -3387,6 +3437,7 @@ fn parse_solve_expr(val: &str, params: &[DslParam], line_no: usize) -> Result<So
                 Ok(SolveSpec::PortStiffness { port_anchor })
             }
             "darcy" | "seepage" | "porous" => parse_darcy_spec(&map, line_no),
+            "poroelastic" | "biot" | "consolidation" => parse_poroelastic_spec(&map, line_no),
             "optimize" | "param_optimize" | "size_optimize" => {
                 Ok(SolveSpec::ParamOptimize(parse_optimize_spec(&map, params, line_no)?))
             }
@@ -3645,6 +3696,38 @@ fn parse_darcy_spec(
         viscosity_pa_s: visc,
         medium,
         critical_gradient: ic,
+    })
+}
+
+#[inline(never)]
+fn parse_poroelastic_spec(map: &ArgMap, line_no: usize) -> Result<SolveSpec> {
+    let SolveSpec::Darcy {
+        permeability_m2,
+        viscosity_pa_s,
+        medium,
+        ..
+    } = parse_darcy_spec(map, line_no)?
+    else {
+        return Err(parse_err_line(line_no, "invalid poroelastic darcy spec"));
+    };
+    let biot_alpha = opt_arg_f64(map, "biot_alpha|alpha_b|biot|alpha", line_no)?.unwrap_or(0.8);
+    let storage_1_pa = opt_arg_f64(map, "storage|ss|specific_storage", line_no)?;
+    let duration_s = opt_arg_f64(map, "duration|time|t_end", line_no)?;
+    let num_steps = opt_arg_f64(map, "steps|n", line_no)?.unwrap_or(24.0) as usize;
+    let initial_pressure_pa = opt_arg_f64(map, "initial_pressure|p0|p_init", line_no)?;
+    let drainage_length_m = opt_arg_f64(map, "drainage_length|hd|h_d", line_no)?;
+    let target_fos = opt_arg_f64(map, "safety_factor|fos", line_no)?.unwrap_or(2.0);
+    Ok(SolveSpec::Poroelastic {
+        biot_alpha,
+        permeability_m2,
+        viscosity_pa_s,
+        medium,
+        storage_1_pa,
+        duration_s,
+        num_steps: num_steps.max(4),
+        initial_pressure_pa,
+        drainage_length_m,
+        target_fos,
     })
 }
 
@@ -4067,6 +4150,7 @@ pub fn inspect_dsl(dsl_text: &str, _base_dir: Option<&Path>) -> Result<DslDiagno
         SolveSpec::Acoustic { .. } => "acoustic",
         SolveSpec::PortStiffness { .. } => "port_stiffness",
         SolveSpec::Darcy { .. } => "darcy_seepage",
+        SolveSpec::Poroelastic { .. } => "poroelastic",
         SolveSpec::Harmonic { .. } => "harmonic",
         SolveSpec::TransientDynamic { .. } => "transient_dynamic",
         SolveSpec::RandomVibration { .. } => "random_vibration",

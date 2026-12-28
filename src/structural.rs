@@ -2,8 +2,9 @@ use crate::parallel::Timer;
 
 use crate::amg::AmgPreconditioner;
 use crate::element::{
-    compute_zz_error_estimator, element_centrifugal_load, element_stress_recovery,
-    element_structural_stiffness, element_thermal_load, hex8_shape, jacobian_from_dn, tet10_shape,
+    compute_zz_error_estimator, element_centrifugal_load, element_pore_pressure_load,
+    element_stress_recovery, element_structural_stiffness, element_thermal_load, hex8_shape,
+    jacobian_from_dn, tet10_shape,
 };
 use crate::error::{Result, VoigtError};
 use crate::material::Material;
@@ -125,6 +126,11 @@ pub enum StructuralLoad {
     ThermalField {
         nodal_temp_c: Vec<f64>,
         ref_temp_c: f64,
+    },
+    /// Biot poroelastic internal pore-pressure volumetric load: F_pore = int B^T * (alpha_B * p * m) dV.
+    PorePressure {
+        nodal_pressure_pa: Vec<f64>,
+        biot_alpha: f64,
     },
 }
 
@@ -764,6 +770,31 @@ pub fn assemble_structural_rhs(
                     }
                 }
                 nodal_dt = Some(dt);
+            }
+            StructuralLoad::PorePressure {
+                nodal_pressure_pa,
+                biot_alpha,
+            } => {
+                if nodal_pressure_pa.len() != n_nodes {
+                    return Err(VoigtError::InvalidInput(format!(
+                        "PorePressure length {} != num_nodes {}",
+                        nodal_pressure_pa.len(),
+                        n_nodes
+                    )));
+                }
+                for (ei, elem) in mesh.elements.iter().enumerate() {
+                    let scale = scale_per_elem.map(|s| s[ei]).unwrap_or(1.0);
+                    let f_p =
+                        element_pore_pressure_load(elem, &mesh.nodes, *biot_alpha, nodal_pressure_pa)?;
+                    for (local_i, &ni) in elem.nodes().iter().enumerate() {
+                        for (dst, &src) in rhs[3 * ni..3 * ni + 3]
+                            .iter_mut()
+                            .zip(&f_p[3 * local_i..3 * local_i + 3])
+                        {
+                            *dst += src * scale;
+                        }
+                    }
+                }
             }
         }
     }

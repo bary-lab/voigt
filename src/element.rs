@@ -380,8 +380,32 @@ pub fn element_thermal_load(
 ) -> Result<Vec<f64>> {
     let d = mat.elasticity_matrix_voigt();
     let alpha = mat.thermal_expansion;
-    // s_unit = D * [alpha, alpha, alpha, 0, 0, 0]^T
     let s_unit: [f64; 6] = std::array::from_fn(|r| (d[r][0] + d[r][1] + d[r][2]) * alpha);
+    element_scalar_stress_load(elem, nodes, s_unit, nodal_delta_t)
+}
+
+/// Compute Biot poroelastic volumetric pore-pressure load f_pore = integral(B^T * (alpha_B * p * m)) dV.
+pub fn element_pore_pressure_load(
+    elem: &Element,
+    nodes: &[Vec3],
+    biot_alpha: f64,
+    nodal_pressure_pa: &[f64],
+) -> Result<Vec<f64>> {
+    element_scalar_stress_load(
+        elem,
+        nodes,
+        [biot_alpha, biot_alpha, biot_alpha, 0.0, 0.0, 0.0],
+        nodal_pressure_pa,
+    )
+}
+
+#[inline(never)]
+fn element_scalar_stress_load(
+    elem: &Element,
+    nodes: &[Vec3],
+    s_unit: [f64; 6],
+    nodal_scalar: &[f64],
+) -> Result<Vec<f64>> {
     let accum_bts = |f: &mut [f64], i: usize, g: [f64; 3], scale: f64| {
         f[3 * i] += (g[0] * s_unit[0] + g[1] * s_unit[3] + g[2] * s_unit[5]) * scale;
         f[3 * i + 1] += (g[1] * s_unit[1] + g[0] * s_unit[3] + g[2] * s_unit[4]) * scale;
@@ -398,11 +422,11 @@ pub fn element_thermal_load(
             ];
             let (j_inv, det) = jacobian_from_dn(&p, &dn_ref)
                 .inverse()
-                .ok_or_else(|| VoigtError::mesh("Degenerate TET4 in thermal load"))?;
+                .ok_or_else(|| VoigtError::mesh("Degenerate TET4 in scalar stress load"))?;
             let vol = det / 6.0;
-            let dt_avg =
-                0.25 * (nodal_delta_t[n[0]] + nodal_delta_t[n[1]] + nodal_delta_t[n[2]] + nodal_delta_t[n[3]]);
-            let scale = dt_avg * vol;
+            let avg =
+                0.25 * (nodal_scalar[n[0]] + nodal_scalar[n[1]] + nodal_scalar[n[2]] + nodal_scalar[n[3]]);
+            let scale = avg * vol;
             let mut f = vec![0.0; 12];
             for (i, dn) in dn_ref.iter().enumerate() {
                 accum_bts(&mut f, i, j_inv.mul_vec(*dn), scale);
@@ -416,12 +440,12 @@ pub fn element_thermal_load(
                 let (sf, dn) = tet10_shape(gp[0], gp[1], gp[2]);
                 let (j_inv, det) = jacobian_from_dn(&p, &dn)
                     .inverse()
-                    .ok_or_else(|| VoigtError::mesh("Degenerate TET10 in thermal load"))?;
-                let mut dt = 0.0;
-                for i in 0..10 {
-                    dt += sf[i] * nodal_delta_t[n[i]];
+                    .ok_or_else(|| VoigtError::mesh("Degenerate TET10 in scalar stress load"))?;
+                let mut val = 0.0;
+                for (&sfi, &ni) in sf.iter().zip(n.iter()) {
+                    val += sfi * nodal_scalar[ni];
                 }
-                let scale = dt * det * w;
+                let scale = val * det * w;
                 for (i, dnv) in dn.iter().enumerate() {
                     accum_bts(&mut f, i, j_inv.mul_vec(*dnv), scale);
                 }
@@ -438,13 +462,13 @@ pub fn element_thermal_load(
                         let (j_inv, det) = jacobian_from_dn(&p, &dn)
                             .inverse()
                             .ok_or_else(|| {
-                                VoigtError::mesh("Degenerate HEX8 in thermal load")
+                                VoigtError::mesh("Degenerate HEX8 in scalar stress load")
                             })?;
-                        let mut dt = 0.0;
-                        for i in 0..8 {
-                            dt += sf[i] * nodal_delta_t[n[i]];
+                        let mut val = 0.0;
+                        for (&sfi, &ni) in sf.iter().zip(n.iter()) {
+                            val += sfi * nodal_scalar[ni];
                         }
-                        let scale = dt * det;
+                        let scale = val * det;
                         for (i, dnv) in dn.iter().enumerate() {
                             accum_bts(&mut f, i, j_inv.mul_vec(*dnv), scale);
                         }

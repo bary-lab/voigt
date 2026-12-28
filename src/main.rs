@@ -424,6 +424,18 @@ fn run_cli() -> Result<()> {
                         dr.solve_time_ms
                     );
                 }
+                SimulationOutcome::Poroelastic(pe) => {
+                    println!(
+                        "  [Biot Poroelastic (aB={:.2})] max_p={:.2} kPa | disp={:.4} mm | eff_VM={:.2} MPa | U={:.1}% (Tv={:.2}) ({:.1} ms)",
+                        pe.biot_alpha,
+                        pe.darcy_result.max_pressure_pa * 1e-3,
+                        pe.static_result.max_displacement * 1e3,
+                        pe.static_result.max_von_mises * 1e-6,
+                        pe.final_consolidation_degree * 100.0,
+                        pe.final_time_factor_tv,
+                        pe.total_time_ms
+                    );
+                }
                 SimulationOutcome::Harmonic(hm) => {
                     println!(
                         "  [Harmonic FRF] peak={:.2} Hz | peak_amp={:.4} mm | static={:.4} mm | Q={:.1}x (zeta={:.3}, {} pts, {:.1} ms)",

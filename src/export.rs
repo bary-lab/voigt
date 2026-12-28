@@ -22,7 +22,9 @@ use crate::structural::{
     LoadcaseEnvelopeResult, MaterialRegionSummary, PortStiffnessResult, StaticResult,
     StressLinearizationResult, SubmodelResult,
 };
-use crate::thermal::{DarcyResult, ElectroThermalResult, ThermalResult, ThermalShockResult};
+use crate::thermal::{
+    DarcyResult, ElectroThermalResult, PoroelasticResult, ThermalResult, ThermalShockResult,
+};
 use crate::topopt::TopOptResult;
 
 /// Named point/cell data bundle for VTK XML `.vtu` UnstructuredGrid export (ParaView native).
@@ -1817,6 +1819,35 @@ pub fn format_html_for_executed(exec: &ExecutedSimulation) -> String {
             );
             format_html_viewer(&exec.mesh, &p_kpa, None, &meta)
         }
+        SimulationOutcome::Poroelastic(pe) => {
+            let p_kpa = scale_slice(&pe.darcy_result.pressures_pa, 1e-3);
+            let r = &pe.static_result;
+            let meta = html_meta(
+                title,
+                if pe.is_transient {
+                    format!("3D Terzaghi Consolidation (U={:.1}%, Tv={:.2})", pe.final_consolidation_degree * 100.0, pe.final_time_factor_tv)
+                } else {
+                    format!("3D Biot Poroelasticity (alpha_B={:.2})", pe.biot_alpha)
+                },
+                mat_id,
+                "Pore Pressure",
+                "kPa",
+                pe.darcy_result.min_pressure_pa * 1e-3,
+                (pe.darcy_result.max_pressure_pa * 1e-3).max(pe.darcy_result.min_pressure_pa * 1e-3 + 1e-6),
+                Some(r.min_safety_factor),
+                Some(r.zz_error_pct),
+                r.max_displacement,
+                r.max_von_mises_pos,
+                auto_deform_scale(&exec.mesh, r.max_displacement),
+                "3D Biot Poroelastic Coupled FEA".into(),
+                Some((
+                    "Eff VM / U(t)".into(),
+                    format!("{:.2} MPa | {:.1}%", r.max_von_mises * 1e-6, pe.final_consolidation_degree * 100.0),
+                )),
+                None,
+            );
+            format_html_viewer(&exec.mesh, &p_kpa, Some(&r.displacements), &meta)
+        }
         SimulationOutcome::PrestressedModal(pm) => {
             let m1 = &pm.prestressed_modal.modes[0];
             let mag = norm_scale_slice(&m1.displacements, 1.0);
@@ -2475,6 +2506,76 @@ pub fn darcy_summary_json(dr: &DarcyResult) -> JsonValue {
     JsonValue::Object(m)
 }
 
+/// Build VTU fields for 3D Biot Poroelasticity / Terzaghi Consolidation.
+pub fn vtu_fields_from_poroelastic(pe: &PoroelasticResult) -> VtuFields {
+    VtuFields {
+        point_scalars: vec![
+            ("PorePressure_Pa".into(), pe.darcy_result.pressures_pa.clone()),
+            (
+                "EffectiveVonMises_MPa".into(),
+                scale_slice(&pe.static_result.nodal_von_mises, 1e-6),
+            ),
+        ],
+        point_vectors: vec![("Displacement_m".into(), pe.static_result.displacements.clone())],
+        cell_scalars: vec![(
+            "ElementEffVonMises_MPa".into(),
+            scale_slice(&pe.static_result.element_von_mises, 1e-6),
+        )],
+    }
+}
+
+/// Compact structured JSON summary for 3D Biot Poroelasticity & Terzaghi Consolidation.
+#[inline(never)]
+pub fn poroelastic_summary_json(pe: &PoroelasticResult) -> JsonValue {
+    let mut m = BTreeMap::new();
+    j_bool(&mut m, "is_transient", pe.is_transient);
+    j_r4(&mut m, "biot_alpha", pe.biot_alpha);
+    j_num(&mut m, "specific_storage_1_pa", pe.specific_storage_1_pa);
+    j_num(&mut m, "consolidation_coeff_m2_s", pe.consolidation_coeff_m2_s);
+    j_r4(&mut m, "drainage_length_m", pe.drainage_length_m);
+    j_r4(&mut m, "max_pore_pressure_pa", pe.darcy_result.max_pressure_pa);
+    j_r6(&mut m, "max_displacement_mm", pe.static_result.max_displacement * 1e3);
+    j_r4(&mut m, "max_effective_vm_mpa", pe.static_result.max_von_mises * 1e-6);
+    j_r4(&mut m, "max_total_vm_mpa", pe.max_total_vm_pa * 1e-6);
+    j_r4(&mut m, "min_total_principal_mpa", pe.min_total_principal_pa * 1e-6);
+    j_num(&mut m, "volumetric_strain_avg", pe.volumetric_strain_avg);
+    j_r4(&mut m, "min_safety_factor", pe.static_result.min_safety_factor);
+    j_r4(&mut m, "final_consolidation_degree", pe.final_consolidation_degree);
+    j_r4(&mut m, "final_time_factor_tv", pe.final_time_factor_tv);
+    if !pe.consolidation_history.is_empty() {
+        let hist: Vec<JsonValue> = pe
+            .consolidation_history
+            .iter()
+            .map(|s| {
+                let mut sm = BTreeMap::new();
+                j_num(&mut sm, "step", s.step as f64);
+                j_r4(&mut sm, "time_s", s.time_s);
+                j_r4(&mut sm, "time_factor_tv", s.time_factor_tv);
+                j_r4(&mut sm, "avg_pressure_pa", s.avg_pressure_pa);
+                j_r4(&mut sm, "consolidation_degree", s.consolidation_degree);
+                j_r6(&mut sm, "max_disp_mm", s.max_disp_mm);
+                JsonValue::Object(sm)
+            })
+            .collect();
+        j_val(&mut m, "consolidation_history", JsonValue::Array(hist));
+    }
+    JsonValue::Object(m)
+}
+
+/// Full JSON report for 3D Biot Poroelasticity & Terzaghi Consolidation.
+pub fn poroelastic_result_to_json(
+    model_name: &str,
+    mesh: &VolumeMesh,
+    mat: &Material,
+    pe: &PoroelasticResult,
+) -> JsonValue {
+    let mut m = report_header("poroelastic", model_name, Some(mat), Some(mesh));
+    j_r6(&mut m, "total_mass_kg", pe.static_result.total_mass_kg);
+    j_val(&mut m, "poroelastic", poroelastic_summary_json(pe));
+    j_r4(&mut m, "solve_time_ms", pe.total_time_ms);
+    JsonValue::Object(m)
+}
+
 /// Full JSON report for a 3D Darcy Porous Media Seepage solve.
 pub fn darcy_result_to_json(
     model_name: &str,
@@ -2728,6 +2829,7 @@ pub fn write_vtu_for_executed(path: &Path, exec: &ExecutedSimulation) -> Result<
         SimulationOutcome::Acoustic(ac) => (&exec.mesh, vtu_fields_from_acoustic(ac)),
         SimulationOutcome::PortStiffness(ps) => (&exec.mesh, vtu_fields_from_port_stiffness(ps)),
         SimulationOutcome::Darcy(dr) => (&exec.mesh, vtu_fields_from_darcy(dr)),
+        SimulationOutcome::Poroelastic(pe) => (&exec.mesh, vtu_fields_from_poroelastic(pe)),
         SimulationOutcome::Harmonic(hm) => (&exec.mesh, vtu_fields_from_harmonic(hm)),
         SimulationOutcome::TransientDynamic(td) => (&exec.mesh, vtu_fields_from_dynamic(td)),
         SimulationOutcome::RandomVibration(rv) => (&exec.mesh, vtu_fields_from_random_vib(rv)),
@@ -2792,6 +2894,9 @@ pub fn executed_simulation_to_json(exec: &ExecutedSimulation) -> JsonValue {
             port_stiffness_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, ps)
         }
         SimulationOutcome::Darcy(dr) => darcy_result_to_json(&exec.spec.name, &exec.mesh, dr),
+        SimulationOutcome::Poroelastic(pe) => {
+            poroelastic_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, pe)
+        }
         SimulationOutcome::Harmonic(hm) => {
             harmonic_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, hm)
         }

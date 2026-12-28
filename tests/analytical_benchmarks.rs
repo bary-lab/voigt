@@ -6898,3 +6898,231 @@ fn golden_multimaterial_timoshenko_bimetal_and_series_bar() {
     assert!(!resp.contains("\"isError\":true"));
     assert!(resp.contains("material_regions") && resp.contains("Copper_C110"));
 }
+
+#[test]
+fn golden_3d_biot_poroelastic_and_terzaghi_consolidation() {
+    use std::f64::consts::PI;
+    use voigt::dsl::{SimulationOutcome, execute_spec, parse_dsl};
+    use voigt::mcp::handle_mcp_message;
+    use voigt::structural::NodeConstraint;
+    use voigt::thermal::{DarcyBC, PoroelasticProblem, solve_poroelastic};
+    use voigt::wasm_api::{eval_dsl_json, export_html_viewer, solve_dsl_json};
+
+    // Elastic porous skeleton (sandstone-like: E = 10 GPa, nu = 0.25, Biot alpha_B = 0.8)
+    let mut rock = lookup_material("Al6061_T6").unwrap();
+    rock.id = "Berea_Sandstone".into();
+    rock.youngs_modulus = 10.0e9;
+    rock.poissons_ratio = 0.25;
+    rock.yield_strength = 40.0e6;
+    let alpha_b = 0.8_f64;
+    let p0 = 2.0e6_f64; // 2 MPa pore pressure
+    let kappa = 1.0e-12_f64;
+    let mu_f = 1.0e-3_f64;
+
+    // -------------------------------------------------------------------------
+    // Part 1: Steady-State Biot Poroelasticity — 3 Exact Analytical Benchmarks (HEX8 & TET10)
+    // -------------------------------------------------------------------------
+    let cube_hex = VolumeMesh::structured_hex8_box(Vec3::ZERO, Vec3::new(0.10, 0.10, 0.10), 2, 2, 2);
+    let cube_tet10 =
+        VolumeMesh::structured_tet10_box(Vec3::ZERO, Vec3::new(0.10, 0.10, 0.10), 2, 2, 2);
+    let eps_v_exact = alpha_b * p0 / rock.bulk_modulus();
+    let sigma_tot_clamped_exact = -alpha_b * p0;
+
+    for (label, mesh) in [("HEX8", &cube_hex), ("TET10", &cube_tet10)] {
+        let all_nodes: Vec<usize> = (0..mesh.num_nodes()).collect();
+        // 1a. Free-expanding pore-pressure cube -> exact volumetric strain eps_v = alpha_B * p0 / K (0.00000%)
+        let mut p_free = PoroelasticProblem::new(rock.clone(), kappa, mu_f, alpha_b);
+        p_free.darcy.bcs.push(DarcyBC::FixedPressure {
+            nodes: all_nodes.clone(),
+            pressure_pa: p0,
+        });
+        let r_free = solve_poroelastic(mesh, &p_free).unwrap();
+        let err_ev = (r_free.volumetric_strain_avg - eps_v_exact).abs() / eps_v_exact;
+        println!(
+            "[Biot Free Cube {label}] eps_v={:.6e} (exact {:.6e}, err={:.5}%) | max_total_VM={:.2e} Pa",
+            r_free.volumetric_strain_avg,
+            eps_v_exact,
+            err_ev * 100.0,
+            r_free.max_total_vm_pa
+        );
+        assert!(err_ev < 1e-6, "{label} free volumetric strain err {:.6}%", err_ev * 100.0);
+        assert!(
+            r_free.max_total_vm_pa < 1.0,
+            "{label} free cube total stress must vanish, got {:.3} Pa",
+            r_free.max_total_vm_pa
+        );
+
+        // 1b. Fully clamped zero-displacement cube -> exact total compressive stress sigma_total = -alpha_B * p0 (0.00000%)
+        let mut p_clamp = PoroelasticProblem::new(rock.clone(), kappa, mu_f, alpha_b);
+        p_clamp.darcy.bcs.push(DarcyBC::FixedPressure {
+            nodes: all_nodes.clone(),
+            pressure_pa: p0,
+        });
+        p_clamp.structural.fix_nodes(&all_nodes);
+        let r_clamp = solve_poroelastic(mesh, &p_clamp).unwrap();
+        let err_st =
+            (r_clamp.min_total_principal_pa - sigma_tot_clamped_exact).abs() / sigma_tot_clamped_exact.abs();
+        println!(
+            "[Biot Clamped Cube {label}] sigma_total={:.4} MPa (exact {:.4} MPa, err={:.5}%) | eff_VM={:.2e} Pa",
+            r_clamp.min_total_principal_pa * 1e-6,
+            sigma_tot_clamped_exact * 1e-6,
+            err_st * 100.0,
+            r_clamp.static_result.max_von_mises
+        );
+        assert!(err_st < 1e-6, "{label} clamped total stress err {:.6}%", err_st * 100.0);
+        assert!(r_clamp.static_result.max_von_mises < 1e-3);
+    }
+
+    // 1c. 1D Laterally Confined Seepage Column with Linear Pressure Gradient p(x) = p0*(1 - x/L):
+    //     Exact axial expansion: Delta L = alpha_B * p0 * L / (2 * (lambda + 2*mu))
+    let l_col = 0.20_f64;
+    let w_col = 0.04_f64;
+    let col_hex = VolumeMesh::structured_hex8_box(Vec3::ZERO, Vec3::new(l_col, w_col, w_col), 8, 2, 2);
+    let mut p_grad = PoroelasticProblem::new(rock.clone(), kappa, mu_f, alpha_b);
+    p_grad.darcy.bcs.push(DarcyBC::FixedPressure {
+        nodes: col_hex.select_nodes(|_, p| p.x.abs() < 1e-9),
+        pressure_pa: p0,
+    });
+    p_grad.darcy.bcs.push(DarcyBC::FixedPressure {
+        nodes: col_hex.select_nodes(|_, p| (p.x - l_col).abs() < 1e-9),
+        pressure_pa: 0.0,
+    });
+    for ni in col_hex.select_nodes(|_, p| p.x.abs() < 1e-9) {
+        p_grad.structural.constraints.push(NodeConstraint::roller_x(ni));
+    }
+    for ni in col_hex.select_nodes(|_, p| p.y.abs() < 1e-9 || (p.y - w_col).abs() < 1e-9) {
+        p_grad.structural.constraints.push(NodeConstraint::roller_y(ni));
+    }
+    for ni in col_hex.select_nodes(|_, p| p.z.abs() < 1e-9 || (p.z - w_col).abs() < 1e-9) {
+        p_grad.structural.constraints.push(NodeConstraint::roller_z(ni));
+    }
+    let r_grad = solve_poroelastic(&col_hex, &p_grad).unwrap();
+    let tip_nodes = col_hex.select_nodes(|_, p| (p.x - l_col).abs() < 1e-9);
+    let dl_fea = tip_nodes
+        .iter()
+        .map(|&ni| r_grad.static_result.displacements[ni].x)
+        .sum::<f64>()
+        / tip_nodes.len() as f64;
+    let m_mod = rock.lame_lambda() + 2.0 * rock.shear_modulus();
+    let dl_exact = alpha_b * p0 * l_col / (2.0 * m_mod);
+    let err_dl = (dl_fea - dl_exact).abs() / dl_exact;
+    println!(
+        "[Biot Linear Seepage Column] dL={:.6} mm (exact {:.6} mm, err={:.5}%)",
+        dl_fea * 1e3,
+        dl_exact * 1e3,
+        err_dl * 100.0
+    );
+    assert!(err_dl < 1e-6, "Linear seepage column dL err {:.6}%", err_dl * 100.0);
+
+    // -------------------------------------------------------------------------
+    // Part 2: Terzaghi (1925) 1D Transient Consolidation Curve U(Tv) at Tv = 0.2, 0.5, 1.0
+    //   Exact Fourier series: U(Tv) = 1 - (8/pi^2) * sum_{n=0..inf} exp(-((2n+1)*pi/2)^2 * Tv) / (2n+1)^2
+    // -------------------------------------------------------------------------
+    let terzaghi_u_exact = |tv: f64| -> f64 {
+        let mut s = 0.0;
+        for n in 0..80 {
+            let k = (2 * n + 1) as f64;
+            s += (-0.25 * k * k * PI * PI * tv).exp() / (k * k);
+        }
+        1.0 - (8.0 / (PI * PI)) * s
+    };
+
+    let h_soil = 1.0_f64;
+    let soil_mesh = VolumeMesh::structured_hex8_box(Vec3::ZERO, Vec3::new(0.2, h_soil, 0.2), 1, 20, 1);
+    // Choose kappa/mu = 1e-5, S_s = 1e-4 => c_v = 0.1 m^2/s, H_d = 1.0 m => t = 10.0 s corresponds to Tv = 1.0 exact!
+    let mut p_cons = PoroelasticProblem::new(rock.clone(), 1.0e-8, 1.0e-3, 1.0);
+    p_cons.storage_1_pa = Some(1.0e-4);
+    p_cons.duration_s = Some(10.0);
+    p_cons.num_steps = 50; // dt = 0.2 s => exact steps at Tv = 0.2 (step 10), 0.5 (step 25), 1.0 (step 50)!
+    p_cons.initial_pressure_pa = Some(100_000.0);
+    p_cons.drainage_length_m = Some(h_soil);
+    // Top face y = H_soil drained (p = 0), bottom y = 0 impermeable (natural Neumann)
+    p_cons.darcy.bcs.push(DarcyBC::FixedPressure {
+        nodes: soil_mesh.select_nodes(|_, p| (p.y - h_soil).abs() < 1e-9),
+        pressure_pa: 0.0,
+    });
+    for ni in soil_mesh.select_nodes(|_, p| p.y.abs() < 1e-9) {
+        p_cons.structural.constraints.push(NodeConstraint::roller_y(ni));
+    }
+    for ni in soil_mesh.select_nodes(|_, p| p.x.abs() < 1e-9 || (p.x - 0.2).abs() < 1e-9) {
+        p_cons.structural.constraints.push(NodeConstraint::roller_x(ni));
+    }
+    for ni in soil_mesh.select_nodes(|_, p| p.z.abs() < 1e-9 || (p.z - 0.2).abs() < 1e-9) {
+        p_cons.structural.constraints.push(NodeConstraint::roller_z(ni));
+    }
+    let r_cons = solve_poroelastic(&soil_mesh, &p_cons).unwrap();
+    for &(step_idx, tv_target) in &[(9usize, 0.2_f64), (24usize, 0.5_f64), (49usize, 1.0_f64)] {
+        let rec = &r_cons.consolidation_history[step_idx];
+        let u_ex = terzaghi_u_exact(tv_target);
+        let err = (rec.consolidation_degree - u_ex).abs() / u_ex;
+        println!(
+            "[Terzaghi Consolidation Tv={:.1}] U_fea={:.5} (exact {:.5}, err={:.3}%)",
+            rec.time_factor_tv,
+            rec.consolidation_degree,
+            u_ex,
+            err * 100.0
+        );
+        assert!(
+            (rec.time_factor_tv - tv_target).abs() < 1e-9,
+            "Tv mismatch {} vs {}",
+            rec.time_factor_tv,
+            tv_target
+        );
+        assert!(
+            err < 0.005,
+            "Terzaghi U(Tv={tv_target}) error {:.3}% >= 0.5%",
+            err * 100.0
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Part 3: End-to-End `.vgt` DSL (`solve: poroelastic(...)`) + WASM + HTML5 + MCP
+    // -------------------------------------------------------------------------
+    let dsl_poro = r#"model "terzaghi_clay_consolidation" {
+  geometry: box(200mm, 1000mm, 200mm)
+  mesh: hex8(size=100mm)
+  material: Al6061_T6
+  fix(face="bottom", axes="y")
+  fix(face="left", axes="x")
+  fix(face="right", axes="x")
+  fix(face="back", axes="z")
+  fix(face="front", axes="z")
+  fluid_pressure(face="top", pa=0Pa)
+  solve: poroelastic(biot_alpha=0.85, permeability=1e-8, viscosity=1e-3, storage=1e-4, duration=10s, steps=20, initial_pressure=100kPa)
+}"#;
+    let exec = execute_spec(parse_dsl(dsl_poro).unwrap(), None).unwrap();
+    match &exec.outcome {
+        SimulationOutcome::Poroelastic(pe) => {
+            assert!(pe.is_transient);
+            assert_eq!(pe.consolidation_history.len(), 20);
+            assert!(pe.final_consolidation_degree > 0.90);
+        }
+        _ => panic!("Expected SimulationOutcome::Poroelastic"),
+    }
+
+    let s_json = solve_dsl_json(dsl_poro);
+    assert!(s_json.contains("\"ok\":true") && s_json.contains("\"poroelastic\""));
+    assert!(
+        s_json.contains("\"final_consolidation_degree\"")
+            && s_json.contains("\"consolidation_history\"")
+            && s_json.contains("\"biot_alpha\"")
+    );
+
+    let e_json = eval_dsl_json(dsl_poro);
+    assert!(e_json.contains("\"ok\":true") && e_json.contains("\"poroelastic\""));
+
+    let html = export_html_viewer(dsl_poro).unwrap();
+    assert!(html.contains("3D Terzaghi Consolidation") && html.contains("Pore Pressure"));
+    assert!(!html.contains("https://") && !html.contains("http://"));
+
+    let escaped = dsl_poro
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n");
+    let req = format!(
+        r#"{{"jsonrpc":"2.0","id":250,"method":"tools/call","params":{{"name":"voigt_eval","arguments":{{"dsl":"{escaped}"}}}}}}"#
+    );
+    let resp = handle_mcp_message(&req).unwrap().to_json_string();
+    assert!(!resp.contains("\"isError\":true"));
+    assert!(resp.contains("poroelastic") && resp.contains("final_consolidation_degree"));
+}
