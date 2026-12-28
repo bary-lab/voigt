@@ -12,7 +12,8 @@ use crate::sparse::{
     BlockJacobi3Preconditioner, CsrMatrix, Ic0Preconditioner, PcgConfig, SkylineLdlt, pcg_solve,
 };
 use crate::structural::{
-    NodeConstraint, StructuralLoad, assemble_structural_rhs, assemble_structural_stiffness,
+    ElasticFoundation, NodeConstraint, StructuralLoad, assemble_foundation_stiffness,
+    assemble_structural_rhs, assemble_structural_stiffness,
 };
 
 /// Time-varying external load envelope g(t) multiplying the spatial load vector F_0.
@@ -65,6 +66,7 @@ impl DynamicLoadProfile {
 pub struct TransientDynamicProblem {
     pub material: Material,
     pub constraints: Vec<NodeConstraint>,
+    pub foundations: Vec<ElasticFoundation>,
     pub loads: Vec<StructuralLoad>,
     pub point_masses: Vec<PointMass>,
     /// Total simulated physical duration [s].
@@ -98,6 +100,7 @@ impl TransientDynamicProblem {
         Self {
             material,
             constraints: Vec::new(),
+            foundations: Vec::new(),
             loads: Vec::new(),
             point_masses: Vec::new(),
             duration_s: duration_s.max(1e-6),
@@ -274,12 +277,18 @@ pub fn solve_transient_dynamic(
     }
 
     let t0 = Timer::now();
-    let (k_orig, _vol) = assemble_structural_stiffness(
+    let (k_struct, _vol) = assemble_structural_stiffness(
         mesh,
         &problem.material,
         problem.incompatible_modes,
         None,
     )?;
+    let (k_found, found_dofs, _) = assemble_foundation_stiffness(mesh, &problem.foundations)?;
+    let k_orig = if problem.foundations.is_empty() {
+        k_struct
+    } else {
+        k_struct.add_scaled(1.0, &k_found, 1.0)
+    };
     let (m_orig, total_mass_kg) = assemble_structural_mass(
         mesh,
         &problem.material,
@@ -311,7 +320,9 @@ pub fn solve_transient_dynamic(
             fixed_dofs.push(dof);
         }
     }
-    k_orig.check_constraint_sufficiency(3, &fixed_dofs)?;
+    let mut check_dofs = fixed_dofs.clone();
+    check_dofs.extend_from_slice(&found_dofs);
+    k_orig.check_constraint_sufficiency(3, &check_dofs)?;
 
     // Determine Rayleigh damping coefficients (alpha_M, beta_K)
     let (alpha_m, beta_k) = if let (Some(am), Some(bk)) =
@@ -321,6 +332,7 @@ pub fn solve_transient_dynamic(
     } else if problem.damping_ratio > 0.0 {
         let mut mp = ModalProblem::new(problem.material.clone(), 1);
         mp.constraints = problem.constraints.clone();
+        mp.foundations = problem.foundations.clone();
         mp.point_masses = problem.point_masses.clone();
         mp.incompatible_modes = problem.incompatible_modes;
         mp.lumped_mass = problem.lumped_mass;

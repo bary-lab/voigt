@@ -305,3 +305,16 @@
     - 简支细长梁轴向预应力模态：$+1.0 P_{\text{cr}}$ 受拉频移比 `1.4128` vs 精确解 $\sqrt{2} = 1.4142$（误差 **0.10%**）；$-0.5 P_{\text{cr}}$ 受压频移比 `0.7086` vs 精确解 $\sqrt{0.5} = 0.7071$（误差 **0.21%**）；
     - ASME VIII-2 应力线性化：纯拉杆 `Pm = 100.000 MPa, Pb = 0.0000 MPa, Peak F = 0.0000 MPa`；纯弯梁 `Pm = 0.0006 MPa (~0), Pb = 37.502 MPa` vs 精确 `37.500 MPa`（误差 **0.00%**），并打通高速旋转叶片 `spin() + scl() + solve: prestressed_modal` → MCP `voigt_solve`/`voigt_eval` + 零 CDN HTML5 闭环。
   - 全量验收：`#![forbid(unsafe_code)]`、`PRODUCTION_UNWRAP_EXPECT_COUNT=0`、唯一依赖 `flate2`、`cargo clippy --all-targets -- -D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings` 零警告、`wasm32-unknown-unknown` 零警告、`cargo test` **61/61 全绿**、`release-lite` **978 KB**（`1,001,888 bytes` / `0.96 MB`，严格 `<= 1.05 MB`）、`release` **1.46 MB**（`1,527,328 bytes`）。
+
+
+## v3.6.4 — Winkler 弹性地基/表面弹簧支座（`foundation()`）与语义设计版本对比 CLI（`voigt diff`）
+- **Winkler 弹性地基 / 表面弹簧支座（`src/structural.rs`, `src/modal.rs`, `src/harmonic.rs`, `src/random_vib.rs`, `src/dynamics.rs`, `src/nonlinear.rs`, `src/plastic.rs`, `src/dsl.rs`）**：
+  - 在 `src/structural.rs` 新增 `ElasticFoundation` 与 `assemble_foundation_stiffness`：在 HEX8（2×2 高斯）、TET4（解析 $\frac{A}{12}(1+\delta_{ab})$）与 TET10（7 点 5 阶 Cowper/Dunavant 对称三角求积）边界面上精确积分一致表面弹簧刚度矩阵 $\mathbf{K}_f = \int_\Gamma k_n(\mathbf{n}\otimes\mathbf{n}) + k_t(\mathbf{I}-\mathbf{n}\otimes\mathbf{n})\,d\Gamma$，同时支持法向与切向隔振刚度，无需硬固支 Dirichlet 约束即可自然稳定全部 6 个刚体模态并输出精确弹簧支反力平衡。
+  - 全链路接入 `.vgt` DSL（`foundation(face="bottom", k=1e8, kt=2e7)`，新增 `N/m3`、`Pa/m`、`kPa/m`、`MPa/m`、`N/mm3` 单位解析）及静力学、多工况包络、模态、预应力模态、谐响应、随机振动、瞬态动力学、Total Lagrangian 大变形与 J2 弹塑性全求解器。
+- **语义 FEA 设计版本对比与 CI 门禁（`voigt diff <old.vgt> <new.vgt> [--json]`）**：
+  - 在 `src/audit.rs` 新增 `DiffStatus`、`DesignDiff` 与 `diff_simulations`，在 `src/main.rs` 接入 `voigt diff <old.vgt> <new.vgt> [--json]`（补齐 `kirch`/`rugor`/`strath`/`tendo`/`voigt` 5/5 全套件语义 `diff` 能力）：自动对比质量（kg & %）、最大 Von Mises 应力、最小安全系数、最大变形、ZZ 离散误差、一阶固有频率、材料与网格变更，并输出确定性 `IMPROVED` / `REGRESSED` / `UNCHANGED` CI 门禁状态与 `voigt.diff.v1` JSON 报告。
+- **黄金解析基准与全红线验收**：
+  - 新增 `golden_winkler_foundation_and_design_diff`：
+    - 零硬固支钢块置于软橡胶 Winkler 弹性地基（HEX8 / TET4 / TET10 全覆盖）：静力沉降 `-10.000000 mm` vs 精确解 $u=F/(k_n A)=-10.000000\,\text{mm}$（误差 **0.0000%**，平衡残差 `3.88e-11`），垂直跳动固有频率 `17.7940 Hz` vs 精确解 $\frac{1}{2\pi}\sqrt{k_n A/m} = 17.7941\,\text{Hz}$（误差 **0.000%**）；
+    - 验证 `diff_simulations` 精准识别 `IMPROVED` / `UNCHANGED` / `REGRESSED`，并实测 `voigt diff a.vgt b.vgt --json` CLI 子进程返回完整 `voigt.diff.v1` 报告。
+  - 全量验收：`#![forbid(unsafe_code)]`、`PRODUCTION_UNWRAP_EXPECT_COUNT=0`、唯一依赖 `flate2`、`cargo clippy --all-targets -- -D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings` 零警告、`wasm32-unknown-unknown` 零警告、`cargo test` **62/62 全绿**、`release-lite` **995 KB**（`1,018,480 bytes` / `0.97 MB`，严格 `<= 1.08 MB`）、`release` **1.49 MB**（`1,560,368 bytes`）。

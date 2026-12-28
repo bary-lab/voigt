@@ -6,13 +6,16 @@ use crate::material::Material;
 use crate::math::Vec3;
 use crate::mesh::VolumeMesh;
 use crate::modal::{ModalProblem, PointMass, solve_modal};
-use crate::structural::{NodeConstraint, StructuralLoad, assemble_structural_rhs};
+use crate::structural::{
+    ElasticFoundation, NodeConstraint, StructuralLoad, assemble_structural_rhs,
+};
 
 /// Specification for Modal-Superposition Harmonic Frequency Response (FRF) analysis.
 #[derive(Debug, Clone)]
 pub struct HarmonicProblem {
     pub material: Material,
     pub constraints: Vec<NodeConstraint>,
+    pub foundations: Vec<ElasticFoundation>,
     pub loads: Vec<StructuralLoad>,
     pub point_masses: Vec<PointMass>,
     /// Start sweep frequency [Hz].
@@ -33,6 +36,7 @@ impl HarmonicProblem {
         Self {
             material,
             constraints: Vec::new(),
+            foundations: Vec::new(),
             loads: Vec::new(),
             point_masses: Vec::new(),
             freq_min_hz: freq_min_hz.max(0.0),
@@ -93,6 +97,7 @@ pub fn solve_harmonic(mesh: &VolumeMesh, problem: &HarmonicProblem) -> Result<Ha
     let t0 = Timer::now();
     let mut modal_prob = ModalProblem::new(problem.material.clone(), problem.num_modes.max(1));
     modal_prob.constraints = problem.constraints.clone();
+    modal_prob.foundations = problem.foundations.clone();
     modal_prob.point_masses = problem.point_masses.clone();
     modal_prob.incompatible_modes = problem.incompatible_modes;
 

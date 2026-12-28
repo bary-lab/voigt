@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process;
 
-use voigt::audit::audit_executed_simulation;
+use voigt::audit::{audit_executed_simulation, diff_simulations};
 use voigt::dsl::{SimulationOutcome, SolveSpec, execute_spec, parse_dsl};
 use voigt::element::audit_mesh_quality;
 use voigt::error::Result;
@@ -539,6 +539,88 @@ fn run_cli() -> Result<()> {
                 fs::write(path_j, report_json.to_json_pretty())?;
             }
         }
+        "diff" => {
+            let old_file = args.get(2).ok_or_else(|| {
+                voigt::error::VoigtError::InvalidInput(
+                    "Usage: voigt diff <old.vgt> <new.vgt> [--json]".into(),
+                )
+            })?;
+            let new_file = args.get(3).ok_or_else(|| {
+                voigt::error::VoigtError::InvalidInput(
+                    "Usage: voigt diff <old.vgt> <new.vgt> [--json]".into(),
+                )
+            })?;
+            let p_old = Path::new(old_file);
+            let p_new = Path::new(new_file);
+            let exec_old = execute_spec(parse_dsl(&fs::read_to_string(p_old)?)?, p_old.parent())?;
+            let exec_new = execute_spec(parse_dsl(&fs::read_to_string(p_new)?)?, p_new.parent())?;
+            let diff = diff_simulations(&exec_old, &exec_new);
+            if args.iter().any(|a| a == "--json") {
+                println!("{}", diff.to_json().to_json_pretty());
+            } else {
+                println!(
+                    "=== VOIGT DESIGN DIFF: {} -> {} [{}] ===",
+                    diff.model_old,
+                    diff.model_new,
+                    diff.status.as_str()
+                );
+                println!(
+                    "Verdict:  {} -> {}",
+                    diff.verdict_old.as_str(),
+                    diff.verdict_new.as_str()
+                );
+                println!(
+                    "Material: {} -> {}{}",
+                    diff.material_old,
+                    diff.material_new,
+                    if diff.material_changed { " (CHANGED)" } else { "" }
+                );
+                println!(
+                    "Mesh:     {} elems ({} nodes) -> {} elems ({} nodes)",
+                    diff.elements_old, diff.nodes_old, diff.elements_new, diff.nodes_new
+                );
+                println!(
+                    "Mass:     {:.4} -> {:.4} kg ({:+.4} kg, {:+.2}%)",
+                    diff.mass_old_kg, diff.mass_new_kg, diff.mass_delta_kg, diff.mass_delta_pct
+                );
+                if let (Some(o), Some(n), Some(d)) = (
+                    diff.max_vm_old_mpa,
+                    diff.max_vm_new_mpa,
+                    diff.max_vm_delta_mpa,
+                ) {
+                    println!("Max VM:   {o:.2} -> {n:.2} MPa ({d:+.2} MPa)");
+                }
+                if let (Some(o), Some(n), Some(d)) =
+                    (diff.min_fos_old, diff.min_fos_new, diff.min_fos_delta)
+                {
+                    println!("Min FoS:  {o:.2}x -> {n:.2}x ({d:+.2}x)");
+                }
+                if let (Some(o), Some(n), Some(d)) = (
+                    diff.max_disp_old_mm,
+                    diff.max_disp_new_mm,
+                    diff.max_disp_delta_mm,
+                ) {
+                    println!("Max Disp: {o:.4} -> {n:.4} mm ({d:+.4} mm)");
+                }
+                if let (Some(o), Some(n), Some(d)) = (
+                    diff.zz_error_old_pct,
+                    diff.zz_error_new_pct,
+                    diff.zz_error_delta_pct,
+                ) {
+                    println!("ZZ Error: {o:.2}% -> {n:.2}% ({d:+.2}%)");
+                }
+                if let (Some(o), Some(n), Some(d)) = (
+                    diff.first_freq_old_hz,
+                    diff.first_freq_new_hz,
+                    diff.first_freq_delta_hz,
+                ) {
+                    println!("Mode 1:   {o:.2} -> {n:.2} Hz ({d:+.2} Hz)");
+                }
+                for r in &diff.reasons {
+                    println!("  * {r}");
+                }
+            }
+        }
         "eval" => {
             let file = args
                 .get(2)
@@ -651,6 +733,7 @@ fn run_cli() -> Result<()> {
             println!("Commands:");
             println!("  run <file.vgt>      Run DSL simulation (--out-png, --out-html, --out-vtu, --out-json, --out-stl)");
             println!("  eval <file.vgt>     Run deterministic AI structural audit & redesign advisor (--json)");
+            println!("  diff <old.vgt> <new.vgt>  Compare two FEA revisions for CI sign-off (--json)");
             println!("  inspect <target>    Inspect STL/OBJ/STEP(.stp)/bary file or built-in parametric part");
             println!("  bench [10k|50k|200k|all]  Run 10k/50k/200k DOF scaling & analytical accuracy benchmarks");
             println!("  materials           List 14 built-in engineering materials (isotropic & 3D orthotropic SI)");

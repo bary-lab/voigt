@@ -1344,6 +1344,357 @@ fn r4(v: f64) -> f64 {
     (v * 1e4).round() / 1e4
 }
 
+/// CI gate classification for comparing two FEA design revisions (`voigt diff`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiffStatus {
+    Improved,
+    Regressed,
+    Unchanged,
+}
+
+impl DiffStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            DiffStatus::Improved => "IMPROVED",
+            DiffStatus::Regressed => "REGRESSED",
+            DiffStatus::Unchanged => "UNCHANGED",
+        }
+    }
+}
+
+/// Semantic FEA design revision diff comparing two executed `.vgt` simulations.
+#[derive(Debug, Clone)]
+pub struct DesignDiff {
+    pub status: DiffStatus,
+    pub model_old: String,
+    pub model_new: String,
+    pub analysis_old: String,
+    pub analysis_new: String,
+    pub verdict_old: AuditVerdict,
+    pub verdict_new: AuditVerdict,
+    pub material_old: String,
+    pub material_new: String,
+    pub material_changed: bool,
+    pub elements_old: usize,
+    pub elements_new: usize,
+    pub nodes_old: usize,
+    pub nodes_new: usize,
+    pub mesh_changed: bool,
+    pub mass_old_kg: f64,
+    pub mass_new_kg: f64,
+    pub mass_delta_kg: f64,
+    pub mass_delta_pct: f64,
+    pub max_vm_old_mpa: Option<f64>,
+    pub max_vm_new_mpa: Option<f64>,
+    pub max_vm_delta_mpa: Option<f64>,
+    pub min_fos_old: Option<f64>,
+    pub min_fos_new: Option<f64>,
+    pub min_fos_delta: Option<f64>,
+    pub max_disp_old_mm: Option<f64>,
+    pub max_disp_new_mm: Option<f64>,
+    pub max_disp_delta_mm: Option<f64>,
+    pub zz_error_old_pct: Option<f64>,
+    pub zz_error_new_pct: Option<f64>,
+    pub zz_error_delta_pct: Option<f64>,
+    pub first_freq_old_hz: Option<f64>,
+    pub first_freq_new_hz: Option<f64>,
+    pub first_freq_delta_hz: Option<f64>,
+    pub reasons: Vec<String>,
+}
+
+fn outcome_mass_kg(exec: &ExecutedSimulation) -> f64 {
+    match &exec.outcome {
+        SimulationOutcome::Static(r) => r.total_mass_kg,
+        SimulationOutcome::LoadcaseEnvelope(env) => env
+            .cases
+            .get(env.governing_loadcase_idx)
+            .map(|c| c.result.total_mass_kg)
+            .unwrap_or(0.0),
+        SimulationOutcome::NonlinearStatic(nl) => nl.static_result.total_mass_kg,
+        SimulationOutcome::Plastic(pl) => pl.static_result.total_mass_kg,
+        SimulationOutcome::ThermoElastic(_, st) => st.total_mass_kg,
+        SimulationOutcome::Modal(md) => md.total_mass_kg,
+        SimulationOutcome::PrestressedModal(pm) => pm.prestressed_modal.total_mass_kg,
+        SimulationOutcome::Harmonic(hm) => hm.total_mass_kg,
+        SimulationOutcome::TransientDynamic(td) => td.total_mass_kg,
+        SimulationOutcome::RandomVibration(rv) => rv.total_mass_kg,
+        SimulationOutcome::TopOpt(tp) => tp.optimized_static.total_mass_kg,
+        SimulationOutcome::Thermal(_) => {
+            crate::element::audit_mesh_quality(&exec.mesh).total_volume * exec.material.density
+        }
+    }
+}
+
+fn verdict_rank(v: AuditVerdict) -> i32 {
+    match v {
+        AuditVerdict::Fail => 0,
+        AuditVerdict::Warning => 1,
+        AuditVerdict::Pass => 2,
+    }
+}
+
+/// Compare two executed FEA revisions and classify engineering impact as `IMPROVED`, `REGRESSED`, or `UNCHANGED`.
+pub fn diff_simulations(old_exec: &ExecutedSimulation, new_exec: &ExecutedSimulation) -> DesignDiff {
+    let a_old = audit_executed_simulation(old_exec);
+    let a_new = audit_executed_simulation(new_exec);
+
+    let mass_old = outcome_mass_kg(old_exec);
+    let mass_new = outcome_mass_kg(new_exec);
+    let mass_delta = mass_new - mass_old;
+    let mass_delta_pct = if mass_old > 1e-12 {
+        (mass_delta / mass_old) * 100.0
+    } else {
+        0.0
+    };
+
+    let vm_delta = match (a_old.max_von_mises_mpa, a_new.max_von_mises_mpa) {
+        (Some(o), Some(n)) => Some(n - o),
+        _ => None,
+    };
+    let fos_delta = match (a_old.min_safety_factor, a_new.min_safety_factor) {
+        (Some(o), Some(n)) => Some(n - o),
+        _ => None,
+    };
+    let disp_delta = match (a_old.max_displacement_mm, a_new.max_displacement_mm) {
+        (Some(o), Some(n)) => Some(n - o),
+        _ => None,
+    };
+    let zz_delta = match (a_old.zz_error_pct, a_new.zz_error_pct) {
+        (Some(o), Some(n)) => Some(n - o),
+        _ => None,
+    };
+    let freq_delta = match (a_old.first_natural_freq_hz, a_new.first_natural_freq_hz) {
+        (Some(o), Some(n)) => Some(n - o),
+        _ => None,
+    };
+
+    let material_changed = old_exec.material.id != new_exec.material.id
+        || old_exec.material.orientation_deg != new_exec.material.orientation_deg;
+    let mesh_changed = old_exec.mesh.num_elements() != new_exec.mesh.num_elements()
+        || old_exec.mesh.num_nodes() != new_exec.mesh.num_nodes();
+
+    let mut reasons = Vec::new();
+    let r_old = verdict_rank(a_old.verdict);
+    let r_new = verdict_rank(a_new.verdict);
+
+    let status = if r_new < r_old {
+        reasons.push(format!(
+            "Audit verdict regressed: {} -> {}",
+            a_old.verdict.as_str(),
+            a_new.verdict.as_str()
+        ));
+        DiffStatus::Regressed
+    } else if r_new > r_old {
+        reasons.push(format!(
+            "Audit verdict improved: {} -> {}",
+            a_old.verdict.as_str(),
+            a_new.verdict.as_str()
+        ));
+        DiffStatus::Improved
+    } else {
+        let fos_rel = match (a_old.min_safety_factor, fos_delta) {
+            (Some(o), Some(d)) if o > 1e-6 => d / o,
+            _ => 0.0,
+        };
+        let vm_rel = match (a_old.max_von_mises_mpa, vm_delta) {
+            (Some(o), Some(d)) if o > 1e-6 => d / o,
+            _ => 0.0,
+        };
+        let disp_rel = match (a_old.max_displacement_mm, disp_delta) {
+            (Some(o), Some(d)) if o > 1e-6 => d / o,
+            _ => 0.0,
+        };
+        if fos_rel < -0.01 {
+            reasons.push(format!(
+                "Safety factor decreased by {:.1}%",
+                fos_rel * 100.0
+            ));
+            DiffStatus::Regressed
+        } else if vm_rel > 0.01 && fos_rel <= 0.01 {
+            reasons.push(format!(
+                "Peak Von Mises stress increased by +{:.1}%",
+                vm_rel * 100.0
+            ));
+            DiffStatus::Regressed
+        } else if fos_rel > 0.01 {
+            reasons.push(format!(
+                "Safety factor increased by +{:.1}%",
+                fos_rel * 100.0
+            ));
+            DiffStatus::Improved
+        } else if mass_delta_pct < -1.0 {
+            reasons.push(format!(
+                "Mass reduced by {:.1}% without safety regression",
+                mass_delta_pct
+            ));
+            DiffStatus::Improved
+        } else if disp_rel < -0.01 {
+            reasons.push(format!(
+                "Max displacement reduced by {:.1}%",
+                disp_rel * 100.0
+            ));
+            DiffStatus::Improved
+        } else if let (Some(fo), Some(fd)) = (a_old.first_natural_freq_hz, freq_delta) {
+            if fo > 1e-6 && fd / fo > 0.01 {
+                reasons.push(format!(
+                    "Fundamental frequency increased by +{:.1}%",
+                    (fd / fo) * 100.0
+                ));
+                DiffStatus::Improved
+            } else if fo > 1e-6 && fd / fo < -0.01 {
+                reasons.push(format!(
+                    "Fundamental frequency dropped by {:.1}%",
+                    (fd / fo) * 100.0
+                ));
+                DiffStatus::Regressed
+            } else {
+                reasons.push("Key engineering metrics within 1% tolerance".into());
+                DiffStatus::Unchanged
+            }
+        } else {
+            reasons.push("Key engineering metrics within 1% tolerance".into());
+            DiffStatus::Unchanged
+        }
+    };
+
+    if material_changed {
+        reasons.push(format!(
+            "Material changed: {} -> {}",
+            old_exec.material.id, new_exec.material.id
+        ));
+    }
+    if mesh_changed {
+        reasons.push(format!(
+            "Mesh changed: {} -> {} elements",
+            old_exec.mesh.num_elements(),
+            new_exec.mesh.num_elements()
+        ));
+    }
+
+    DesignDiff {
+        status,
+        model_old: old_exec.spec.name.clone(),
+        model_new: new_exec.spec.name.clone(),
+        analysis_old: a_old.analysis,
+        analysis_new: a_new.analysis,
+        verdict_old: a_old.verdict,
+        verdict_new: a_new.verdict,
+        material_old: old_exec.material.id.clone(),
+        material_new: new_exec.material.id.clone(),
+        material_changed,
+        elements_old: old_exec.mesh.num_elements(),
+        elements_new: new_exec.mesh.num_elements(),
+        nodes_old: old_exec.mesh.num_nodes(),
+        nodes_new: new_exec.mesh.num_nodes(),
+        mesh_changed,
+        mass_old_kg: mass_old,
+        mass_new_kg: mass_new,
+        mass_delta_kg: mass_delta,
+        mass_delta_pct,
+        max_vm_old_mpa: a_old.max_von_mises_mpa,
+        max_vm_new_mpa: a_new.max_von_mises_mpa,
+        max_vm_delta_mpa: vm_delta,
+        min_fos_old: a_old.min_safety_factor,
+        min_fos_new: a_new.min_safety_factor,
+        min_fos_delta: fos_delta,
+        max_disp_old_mm: a_old.max_displacement_mm,
+        max_disp_new_mm: a_new.max_displacement_mm,
+        max_disp_delta_mm: disp_delta,
+        zz_error_old_pct: a_old.zz_error_pct,
+        zz_error_new_pct: a_new.zz_error_pct,
+        zz_error_delta_pct: zz_delta,
+        first_freq_old_hz: a_old.first_natural_freq_hz,
+        first_freq_new_hz: a_new.first_natural_freq_hz,
+        first_freq_delta_hz: freq_delta,
+        reasons,
+    }
+}
+
+impl DesignDiff {
+    pub fn to_json(&self) -> JsonValue {
+        let mut m = BTreeMap::new();
+        m.insert("schema".into(), JsonValue::String("voigt.diff.v1".into()));
+        m.insert("status".into(), JsonValue::String(self.status.as_str().into()));
+        m.insert("model_old".into(), JsonValue::String(self.model_old.clone()));
+        m.insert("model_new".into(), JsonValue::String(self.model_new.clone()));
+        m.insert("analysis_old".into(), JsonValue::String(self.analysis_old.clone()));
+        m.insert("analysis_new".into(), JsonValue::String(self.analysis_new.clone()));
+        m.insert(
+            "verdict_old".into(),
+            JsonValue::String(self.verdict_old.as_str().into()),
+        );
+        m.insert(
+            "verdict_new".into(),
+            JsonValue::String(self.verdict_new.as_str().into()),
+        );
+        m.insert("material_old".into(), JsonValue::String(self.material_old.clone()));
+        m.insert("material_new".into(), JsonValue::String(self.material_new.clone()));
+        m.insert("material_changed".into(), JsonValue::Bool(self.material_changed));
+        m.insert("elements_old".into(), JsonValue::Number(self.elements_old as f64));
+        m.insert("elements_new".into(), JsonValue::Number(self.elements_new as f64));
+        m.insert("nodes_old".into(), JsonValue::Number(self.nodes_old as f64));
+        m.insert("nodes_new".into(), JsonValue::Number(self.nodes_new as f64));
+        m.insert("mesh_changed".into(), JsonValue::Bool(self.mesh_changed));
+        m.insert("mass_old_kg".into(), JsonValue::Number(r4(self.mass_old_kg)));
+        m.insert("mass_new_kg".into(), JsonValue::Number(r4(self.mass_new_kg)));
+        m.insert("mass_delta_kg".into(), JsonValue::Number(r4(self.mass_delta_kg)));
+        m.insert("mass_delta_pct".into(), JsonValue::Number(r2(self.mass_delta_pct)));
+        if let (Some(o), Some(n), Some(d)) = (
+            self.max_vm_old_mpa,
+            self.max_vm_new_mpa,
+            self.max_vm_delta_mpa,
+        ) {
+            m.insert("max_vm_old_mpa".into(), JsonValue::Number(r4(o)));
+            m.insert("max_vm_new_mpa".into(), JsonValue::Number(r4(n)));
+            m.insert("max_vm_delta_mpa".into(), JsonValue::Number(r4(d)));
+        }
+        if let (Some(o), Some(n), Some(d)) =
+            (self.min_fos_old, self.min_fos_new, self.min_fos_delta)
+        {
+            m.insert("min_fos_old".into(), JsonValue::Number(r4(o)));
+            m.insert("min_fos_new".into(), JsonValue::Number(r4(n)));
+            m.insert("min_fos_delta".into(), JsonValue::Number(r4(d)));
+        }
+        if let (Some(o), Some(n), Some(d)) = (
+            self.max_disp_old_mm,
+            self.max_disp_new_mm,
+            self.max_disp_delta_mm,
+        ) {
+            m.insert("max_disp_old_mm".into(), JsonValue::Number(r4(o)));
+            m.insert("max_disp_new_mm".into(), JsonValue::Number(r4(n)));
+            m.insert("max_disp_delta_mm".into(), JsonValue::Number(r4(d)));
+        }
+        if let (Some(o), Some(n), Some(d)) = (
+            self.zz_error_old_pct,
+            self.zz_error_new_pct,
+            self.zz_error_delta_pct,
+        ) {
+            m.insert("zz_error_old_pct".into(), JsonValue::Number(r4(o)));
+            m.insert("zz_error_new_pct".into(), JsonValue::Number(r4(n)));
+            m.insert("zz_error_delta_pct".into(), JsonValue::Number(r4(d)));
+        }
+        if let (Some(o), Some(n), Some(d)) = (
+            self.first_freq_old_hz,
+            self.first_freq_new_hz,
+            self.first_freq_delta_hz,
+        ) {
+            m.insert("first_freq_old_hz".into(), JsonValue::Number(r4(o)));
+            m.insert("first_freq_new_hz".into(), JsonValue::Number(r4(n)));
+            m.insert("first_freq_delta_hz".into(), JsonValue::Number(r4(d)));
+        }
+        m.insert(
+            "reasons".into(),
+            JsonValue::Array(
+                self.reasons
+                    .iter()
+                    .map(|s| JsonValue::String(s.clone()))
+                    .collect(),
+            ),
+        );
+        JsonValue::Object(m)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

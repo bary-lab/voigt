@@ -1,8 +1,8 @@
-# Voigt `v3.6.3`
+# Voigt `v3.6.4`
 
 **English** | [简体中文](./README.zh-CN.md) | [Competitor Analysis](./COMPETITOR_ANALYSIS.md) | [Benchmark Report](./BENCHMARK_REPORT.md) | [Iteration Log](./ITERATION_LOG.md)
 
-**A `978 KB` (`0.96 MB`) `#![forbid(unsafe_code)]` pure-Rust, zero-production-unwrap, WASM32-compatible, single-dependency (`flate2`), AI-native headless 3D Finite Element Analysis (FEA) engine — featuring ISO 10303-21 STEP AP242 B-Rep CAD import (planes, cylinders, cones, spheres & tori), multi-material assemblies (bi-metal CTE mismatch thermal stress), isotropic & 3D orthotropic composite statics (Tsai-Wu), multi-loadcase envelope analysis with shared $\mathbf{K}$/preconditioner reuse, ASME Section VIII Div 2 3D stress linearization (SCL), Total Lagrangian large-deformation nonlinear statics, nonlinear J2 elasto-plasticity, compression-only unilateral contact, ZZ closed-loop adaptive mesh refinement, bearing/bolt-preload/centrifugal-spin/hydrostatic-pressure mechanics, per-anchor 6-DOF reaction force & moment audit, pre-stressed/stress-stiffened modal analysis, implicit Newmark-$\beta$ transient structural dynamics, NASA GEVS / MIL-STD-810 random vibration PSD (Miles' equation + Steinberg 3-band fatigue), modal-superposition Harmonic FRF, high-cycle fatigue life (Basquin S-N + Modified Goodman/Soderberg), steady/transient heat transfer, thermo-elastic coupling, modal & linear buckling, 3D SIMP topology optimization, and zero-CDN interactive HTML5 3D result viewing.**
+**A `995 KB` (`0.97 MB`) `#![forbid(unsafe_code)]` pure-Rust, zero-production-unwrap, WASM32-compatible, single-dependency (`flate2`), AI-native headless 3D Finite Element Analysis (FEA) engine — featuring ISO 10303-21 STEP AP242 B-Rep CAD import (planes, cylinders, cones, spheres & tori), multi-material assemblies (bi-metal CTE mismatch thermal stress), isotropic & 3D orthotropic composite statics (Tsai-Wu), multi-loadcase envelope analysis with shared $\mathbf{K}$/preconditioner reuse, ASME Section VIII Div 2 3D stress linearization (SCL), Total Lagrangian large-deformation nonlinear statics, nonlinear J2 elasto-plasticity, compression-only unilateral contact, Winkler elastic foundations/spring supports, ZZ closed-loop adaptive mesh refinement, bearing/bolt-preload/centrifugal-spin/hydrostatic-pressure mechanics, per-anchor 6-DOF reaction force & moment audit, pre-stressed/stress-stiffened modal analysis, implicit Newmark-$\beta$ transient structural dynamics, NASA GEVS / MIL-STD-810 random vibration PSD (Miles' equation + Steinberg 3-band fatigue), modal-superposition Harmonic FRF, high-cycle fatigue life (Basquin S-N + Modified Goodman/Soderberg), steady/transient heat transfer, thermo-elastic coupling, modal & linear buckling, 3D SIMP topology optimization, semantic `voigt diff` CI revision gating, and zero-CDN interactive HTML5 3D result viewing.**
 
 > Replace 30–50 GB Ansys/COMSOL installations and fragile Fortran/LAPACK toolchains for 3D-printed parts, aerospace CNC mechanical brackets, skived heatsinks, drones, and robotics with a single `< 1 MB` binary that goes from **STL / OBJ / `bary.scene.v1` / Parametric CSG → 2D-Manifold-Faired Conformal 3D Volume Mesh → Real Multi-Threaded AMG-PCG Sparse Solve → Cinema-Grade 2.5K QHD (`2400×1440`, 2×2 SSAA + SSAO) PNG Reports + ParaView `.vtu` + Deterministic AI Structural Audit**.
 
@@ -10,7 +10,7 @@
 
 ## Key Highlights
 
-- **Ultra-Compact Single Binary (`978 KB` `release-lite` / `1.46 MB` `release`) & WASM32 Library Ready**: Compiler-enforced **`#![forbid(unsafe_code)]`**, **0 production `.unwrap()/.expect()`**, sole external dependency `flate2` — **zero Fortran, zero C++, zero BLAS/LAPACK/MKL/PETSc/JVM**. Ships natively across macOS arm64, Linux x86_64, Windows x86_64, AND compiles cleanly as a library to **`wasm32-unknown-unknown`** (browser/edge ready).
+- **Ultra-Compact Single Binary (`995 KB` `release-lite` / `1.49 MB` `release`) & WASM32 Library Ready**: Compiler-enforced **`#![forbid(unsafe_code)]`**, **0 production `.unwrap()/.expect()`**, sole external dependency `flate2` — **zero Fortran, zero C++, zero BLAS/LAPACK/MKL/PETSc/JVM**. Ships natively across macOS arm64, Linux x86_64, Windows x86_64, AND compiles cleanly as a library to **`wasm32-unknown-unknown`** (browser/edge ready).
 - **Native ISO 10303-21 STEP AP242 CAD Importer (`geometry: step("part.stp")`) & Multi-Material Assemblies (`region(box=[...], material=...)`)**: Zero-dependency ASCII STEP parser & analytic B-Rep tessellator supporting **`PLANE`**, **`CYLINDRICAL_SURFACE`**, **`CONICAL_SURFACE`** (tapers/chamfers), **`SPHERICAL_SURFACE`** (domes/ball joints), and **`TOROIDAL_SURFACE`** (fillets/elbows/rings) with watertight stitching and automatic bolt-hole detection, plus optional per-element multi-material assemblies across every solver.
 - **Rigorous 3D Finite Element Math Kernel**:
   - **HEX8 C3D8I** (Wilson-Taylor-Beresford incompatible modes statically condensed at the element level — eliminates bending shear locking while passing the 3D constant-strain patch test), **HEX8 $\bar{B}$** (selective reduced volumetric integration for incompressible J2 plasticity), **TET4**, and quadratic **TET10** (`C3D10`, 4-pt stiffness / 11-pt consistent mass / HRZ positive lumped mass).
@@ -20,7 +20,7 @@
   - **3D Linear, Orthotropic & Multi-Loadcase Envelope Static Structural**: Von Mises, principal stresses ($\sigma_1, \sigma_2, \sigma_3$), **ASME BPVC Section VIII Div 2 3D Stress Linearization (`scl(name="...", p0=[...], p1=[...])` decomposing through-thickness Membrane $P_m$, Bending $P_b$, $P_m+P_b$, Peak $F$ & $S_m$ checks)**, **3D Tsai-Wu Composite Failure Index & Strength Ratio**, **Zienkiewicz-Zhu (ZZ) Stress Energy-Norm Error Estimator ($\eta\%$)**, **Closed-Loop Adaptive Mesh Refinement (`adaptive(target_error=5%, max_iters=2)`)**, **Multi-Loadcase Envelope (`loadcase "cruise" { ... }` assembling $\mathbf{K}$ & AMG/IC0/LDLT ONCE)**, **Cosine Bearing Load (`bearing_load`)**, **Bolt Preload (`bolt_preload`)**, **Consistent Centrifugal Spin (`spin`)**, **Hydrostatic Fluid Pressure (`hydrostatic`)**, and **Per-Anchor 6-DOF Reaction Audit (`[Fx..Mz]`)**.
   - **Total Lagrangian Geometrically Nonlinear Large-Deformation Static Solver (`solve: nonlinear_static(steps=10)`)**: Full finite-strain deformation gradient $\mathbf{F} = \mathbf{I} + \nabla_0\mathbf{u}$, Green-Lagrange strain $\mathbf{E} = \frac{1}{2}(\mathbf{F}^T\mathbf{F}-\mathbf{I})$, Saint Venant-Kirchhoff 2nd Piola-Kirchhoff stress $\mathbf{S}=\mathbf{C}:\mathbf{E}$ (isotropic & 3D orthotropic!), true Cauchy stress $\boldsymbol{\sigma}=\frac{1}{J}\mathbf{F}\mathbf{S}\mathbf{F}^T$, and exact Total Lagrangian tangent $\mathbf{K}_T = \mathbf{K}_0 + \mathbf{K}_L + \mathbf{K}_\sigma$ with incremental Newton-Raphson & automatic bisection.
   - **Nonlinear J2 Von Mises Elasto-Plastic Solver (`solve: plastic(...)`)**: Incremental load stepping with adaptive sub-step bisection, exact 3D radial-return plasticity mapping, linear isotropic hardening ($H$ / $E_t/E$), consistent algorithmic elastoplastic tangent modulus $C^{\text{ep}}$, and equivalent plastic strain ($\varepsilon_p$) fields in JSON / VTU / 2.5K PNG.
-  - **Compression-Only Unilateral Contact Support (`support(face="...", mode="compression_only")`)**: Iterative active-set Signorini penalty contact where nodes in compression carry load and nodes in tension detach freely.
+  - **Compression-Only Unilateral Contact (`support(face="...", mode="compression_only")`) & Winkler Elastic Foundations (`foundation(face="...", k=1e8, kt=2e7)`)**: Iterative active-set Signorini penalty contact where nodes in compression carry load and nodes in tension detach freely, plus exact Gauss-integrated consistent surface spring stiffness $\mathbf{K}_f = \int_\Gamma k_n(\mathbf{n}\otimes\mathbf{n}) + k_t(\mathbf{I}-\mathbf{n}\otimes\mathbf{n})\,d\Gamma$ stabilizing rubber isolators, gaskets, and soil mounts across static, modal, harmonic, nonlinear, plastic, dynamics, and loadcase solvers without rigid clamps.
   - **Steady & Transient Heat Transfer + Thermo-Elastic Coupling**: Dirichlet temperature, heat power/flux, consistent surface-integrated Robin convection, Backward Euler / Crank-Nicolson transient stepping, and thermal expansion stress.
   - **Modal, Pre-Stressed / Stress-Stiffened Modal (`solve: prestressed_modal(modes=4)`), Implicit Newmark-$\beta$ Transient Dynamics, Aerospace Random Vibration PSD, Harmonic FRF & Linear Buckling**: Bathe inverse subspace iteration, **Pre-Stressed / Stress-Stiffened Modal $(\mathbf{K}_0 + \mathbf{K}_\sigma(\boldsymbol{\sigma}_0))\boldsymbol{\phi} = \omega^2\mathbf{M}\boldsymbol{\phi}$** capturing spin stiffening & compressive buckling softening with exact frequency shift `%`, **Implicit Newmark-$\beta$ transient dynamics**, **NASA GEVS / MIL-STD-810 Random Vibration PSD** (Miles + Steinberg 3-band fatigue), **Harmonic FRF**, and Euler linear buckling.
   - **High-Cycle Fatigue Life Auditor (`fatigue(cycles=1e6, R=-1)`)**: Marin/Shigley endurance limit $S_e$, Basquin $S$-$N$ life $N_f$, and **Modified Goodman** & **Soderberg** cyclic safety factors across all 14 built-in materials.
@@ -48,7 +48,7 @@
 
 ## Analytical Verification & Scaling Benchmarks
 
-All analytical, nonlinear, dynamic, random-vibration, fatigue, multi-material, and NAFEMS benchmarks are enforced automatically via `cargo test --test analytical_benchmarks` (**61/61** total unit + analytical + chaos tests passing):
+All analytical, nonlinear, dynamic, random-vibration, fatigue, multi-material, and NAFEMS benchmarks are enforced automatically via `cargo test --test analytical_benchmarks` (**62/62** total unit + analytical + chaos tests passing):
 
 | Verification Benchmark | Exact / Analytical Reference | Voigt Error | Status |
 | :--- | :--- | ---: | :---: |
@@ -75,6 +75,7 @@ All analytical, nonlinear, dynamic, random-vibration, fatigue, multi-material, a
 | Centrifugal Rotating Bar (`HEX8/TET4/TET10`, 15k RPM) + 6-DOF Reactions | Exact $u(L)=\frac{\rho\omega^2 L^3}{3E}$, $\sigma(0)=\frac{1}{2}\rho\omega^2 L^2$, 6-DOF `[Fx..Mz]` equilibrium | **0.003% ($u$) / 0.08% ($\sigma$) / $10^{-10}$ eq** | PASS |
 | Hydrostatic Pressure (`HEX8/TET4/TET10`) + Multi-Loadcase Envelope | Exact $F=\frac{1}{2}\rho g H^2 W$, $y_{\text{cp}}=H/3$, shared-$\mathbf{K}$ 3-case envelope vs single-case | **0.0000% ($F, y_{\text{cp}}, M_z$) / `0.00e0` diff** | PASS |
 | Pre-Stressed Modal ($\pm P_{\text{cr}}$) + ASME VIII-2 3D Stress Linearization | Exact $f_1(T)/f_1(0)=\sqrt{1+T/P_{\text{cr}}}$; pure tension $P_m$ & pure bending $P_b$ | **0.10% / 0.21% ($f_1$); 0.00% ($P_m, P_b$)** | PASS |
+| Winkler Elastic Foundation (`HEX8/TET4/TET10`, 0 clamps) + `voigt diff` | Exact settlement $u=F/(kA)$ & bounce $f=\frac{1}{2\pi}\sqrt{kA/m}$; CI `IMPROVED/REGRESSED/UNCHANGED` | **0.0000% ($u$) / 0.000% ($f$)** | PASS |
 
 ### Real Scale & OS Memory Benchmarks (`release`, `975 KB`, 8-Core Apple Silicon)
 
@@ -89,7 +90,7 @@ All analytical, nonlinear, dynamic, random-vibration, fatigue, multi-material, a
 ## Quick Start
 
 ```bash
-# Build ultra-compact single binary (978 KB release-lite or 1.46 MB release)
+# Build ultra-compact single binary (995 KB release-lite or 1.49 MB release)
 cargo build --profile release-lite
 cargo build --release
 
@@ -99,6 +100,9 @@ cargo build --release
 
 # Run deterministic AI structural engineering audit & redesign advisor
 ./target/release/voigt eval examples/01_cnc_servo_bracket.vgt
+
+# Semantic FEA revision diff for CI sign-off gates (IMPROVED / REGRESSED / UNCHANGED)
+./target/release/voigt diff rev_a.vgt rev_b.vgt --json
 
 # Run 10k / 50k / 200k DOF benchmarks
 ./target/release/voigt bench all

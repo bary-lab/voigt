@@ -23,8 +23,8 @@ use crate::random_vib::{
 };
 use crate::step_io::import_step_file;
 use crate::structural::{
-    CompressionSupport, LoadcaseEnvelopeResult, LoadcaseSpec, NodeConstraint, ReactionGroup,
-    SclSpec, StaticProblem, StaticResult, StressLinearizationResult, StructuralLoad,
+    CompressionSupport, ElasticFoundation, LoadcaseEnvelopeResult, LoadcaseSpec, NodeConstraint,
+    ReactionGroup, SclSpec, StaticProblem, StaticResult, StressLinearizationResult, StructuralLoad,
     linearize_stress_line, solve_static, solve_static_loadcases,
 };
 use crate::thermal::{
@@ -126,6 +126,11 @@ pub enum DslStatement {
     CompressionSupport {
         anchor: String,
         penalty_factor: f64,
+    },
+    Foundation {
+        anchor: String,
+        k_normal: f64,
+        k_tangent: f64,
     },
     ForceLoad {
         anchor: String,
@@ -453,6 +458,32 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
                             )));
                         }
                     }
+                }
+                "foundation" | "spring" | "elastic_support" => {
+                    let anchor = get_anchor(&args, line_no + 1)?;
+                    let kn_str = args
+                        .get("k")
+                        .or_else(|| args.get("kn"))
+                        .or_else(|| args.get("stiffness"))
+                        .ok_or_else(|| {
+                            VoigtError::Parse(format!(
+                                "Line {}: foundation() requires k=... [N/m^3]",
+                                line_no + 1
+                            ))
+                        })?;
+                    let k_normal = parse_value_with_unit(kn_str, line_no + 1)?;
+                    let k_tangent = args
+                        .get("kt")
+                        .or_else(|| args.get("k_tangent"))
+                        .or_else(|| args.get("shear"))
+                        .map(|s| parse_value_with_unit(s, line_no + 1))
+                        .transpose()?
+                        .unwrap_or(0.0);
+                    statements.push(DslStatement::Foundation {
+                        anchor,
+                        k_normal,
+                        k_tangent,
+                    });
                 }
                 "load" => {
                     let anchor = get_anchor(&args, line_no + 1)?;
@@ -1026,6 +1057,7 @@ fn run_solve_on_mesh(
     let mut constraints = Vec::new();
     let mut reaction_groups = Vec::new();
     let mut compression_supports = Vec::new();
+    let mut foundations = Vec::new();
     let mut struct_loads = Vec::new();
     let mut thermal_bcs = Vec::new();
     let mut point_masses = Vec::new();
@@ -1055,6 +1087,19 @@ fn run_solve_on_mesh(
                     face_indices: faces,
                     penalty_factor: *penalty_factor,
                 });
+            }
+            DslStatement::Foundation {
+                anchor,
+                k_normal,
+                k_tangent,
+            } => {
+                let faces = resolve_anchor_faces(mesh, holes, anchor)?;
+                let nodes = resolve_anchor_nodes(mesh, holes, anchor)?;
+                reaction_groups.push(ReactionGroup {
+                    name: format!("foundation:{anchor}"),
+                    nodes,
+                });
+                foundations.push(ElasticFoundation::new(faces, *k_normal, *k_tangent));
             }
             DslStatement::ForceLoad { anchor, force } => {
                 let faces = resolve_anchor_faces(mesh, holes, anchor)?;
@@ -1174,6 +1219,7 @@ fn run_solve_on_mesh(
             prob.constraints = constraints;
             prob.reaction_groups = reaction_groups;
             prob.compression_supports = compression_supports;
+            prob.foundations = foundations;
             prob.loads = struct_loads;
             if spec.loadcases.is_empty() {
                 SimulationOutcome::Static(solve_static(mesh, &prob)?)
@@ -1276,6 +1322,7 @@ fn run_solve_on_mesh(
             let mut prob = NonlinearStaticProblem::new(material.clone(), cfg);
             prob.constraints = constraints;
             prob.reaction_groups = reaction_groups;
+            prob.foundations = foundations;
             prob.loads = struct_loads;
             SimulationOutcome::NonlinearStatic(Box::new(solve_nonlinear_static(mesh, &prob)?))
         }
@@ -1292,6 +1339,7 @@ fn run_solve_on_mesh(
             let mut prob = PlasticProblem::new(material.clone(), cfg);
             prob.constraints = constraints;
             prob.reaction_groups = reaction_groups;
+            prob.foundations = foundations;
             prob.loads = struct_loads;
             SimulationOutcome::Plastic(Box::new(solve_plastic(mesh, &prob)?))
         }
@@ -1306,6 +1354,7 @@ fn run_solve_on_mesh(
             let mut st_prob = StaticProblem::new(material.clone());
             st_prob.constraints = constraints;
             st_prob.reaction_groups = reaction_groups;
+            st_prob.foundations = foundations;
             st_prob.loads = struct_loads;
             let (th, st) = solve_thermo_elastic(mesh, &th_prob, st_prob, *ref_temp_c)?;
             SimulationOutcome::ThermoElastic(th, st)
@@ -1313,12 +1362,14 @@ fn run_solve_on_mesh(
         SolveSpec::Modal { num_modes, .. } => {
             let mut prob = ModalProblem::new(material.clone(), *num_modes);
             prob.constraints = constraints;
+            prob.foundations = foundations;
             prob.point_masses = point_masses;
             SimulationOutcome::Modal(solve_modal(mesh, &prob)?)
         }
         SolveSpec::PrestressedModal { num_modes, .. } => {
             let mut modal = ModalProblem::new(material.clone(), *num_modes);
             modal.constraints = constraints;
+            modal.foundations = foundations;
             modal.point_masses = point_masses;
             let prob = PrestressedModalProblem {
                 modal,
@@ -1341,6 +1392,7 @@ fn run_solve_on_mesh(
                 *damping_ratio,
             );
             prob.constraints = constraints;
+            prob.foundations = foundations;
             prob.loads = struct_loads;
             prob.point_masses = point_masses;
             prob.num_points = *num_points;
@@ -1362,6 +1414,7 @@ fn run_solve_on_mesh(
                 *damping_ratio,
             );
             prob.constraints = constraints;
+            prob.foundations = foundations;
             prob.loads = struct_loads;
             prob.point_masses = point_masses;
             SimulationOutcome::TransientDynamic(Box::new(solve_transient_dynamic(mesh, &prob)?))
@@ -1381,6 +1434,7 @@ fn run_solve_on_mesh(
                 *duration_s,
             );
             prob.constraints = constraints;
+            prob.foundations = foundations;
             prob.point_masses = point_masses;
             prob.excitation_dir = *excitation_dir;
             prob.num_modes = *num_modes;
@@ -2229,12 +2283,12 @@ pub fn parse_value_with_unit(raw: &str, line_no: usize) -> Result<f64> {
     let unit = s[num_end..].trim();
     let mult = match unit {
         "" | "m" | "s" | "N" | "Pa" | "W" | "C" | "degC" | "K" | "kg" | "Hz" | "W/m2" | "W/m2K"
-        | "deg" | "%" | "kg/m3" | "m/s2" | "rpm" | "rad/s" => 1.0,
+        | "deg" | "%" | "kg/m3" | "m/s2" | "rpm" | "rad/s" | "N/m3" | "Pa/m" => 1.0,
         "mm" | "ms" | "mN" | "g" => 1e-3,
         "cm" => 1e-2,
-        "kN" | "kPa" | "kW" => 1e3,
-        "MPa" => 1e6,
-        "GPa" => 1e9,
+        "kN" | "kPa" | "kW" | "kPa/m" => 1e3,
+        "MPa" | "MPa/m" => 1e6,
+        "GPa" | "N/mm3" => 1e9,
         other => {
             return Err(VoigtError::Parse(format!(
                 "Line {line_no}: unknown unit suffix '{other}' in '{raw}'"

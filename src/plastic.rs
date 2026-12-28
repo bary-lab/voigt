@@ -11,8 +11,9 @@ use crate::mesh::{Element, VolumeMesh};
 use crate::parallel::parallel_range_map;
 use crate::sparse::CsrMatrix;
 use crate::structural::{
-    LinearSolverChoice, NodeConstraint, ReactionGroup, StaticResult, StructuralLoad,
-    assemble_structural_rhs, compute_anchor_reactions, solve_linear_system,
+    ElasticFoundation, LinearSolverChoice, NodeConstraint, ReactionGroup, StaticResult,
+    StructuralLoad, assemble_foundation_stiffness, assemble_structural_rhs,
+    compute_anchor_reactions, solve_linear_system,
 };
 
 /// Configuration for 3D J2 Von Mises Elasto-Plastic incremental Newton-Raphson solver.
@@ -65,6 +66,7 @@ pub struct PlasticProblem {
     pub material: Material,
     pub constraints: Vec<NodeConstraint>,
     pub reaction_groups: Vec<ReactionGroup>,
+    pub foundations: Vec<ElasticFoundation>,
     pub loads: Vec<StructuralLoad>,
     pub config: PlasticConfig,
 }
@@ -75,6 +77,7 @@ impl PlasticProblem {
             material,
             constraints: Vec::new(),
             reaction_groups: Vec::new(),
+            foundations: Vec::new(),
             loads: Vec::new(),
             config,
         }
@@ -701,6 +704,10 @@ pub fn solve_plastic(mesh: &VolumeMesh, problem: &PlasticProblem) -> Result<Plas
 
     let mut committed = vec![GaussPlasticState::default(); total_gp];
     let mut u = vec![0.0; n_dof];
+    let (k_found, found_dofs, _) = assemble_foundation_stiffness(mesh, &problem.foundations)?;
+    let has_found = !problem.foundations.is_empty();
+    let mut check_dofs = fixed_dofs.clone();
+    check_dofs.extend_from_slice(&found_dofs);
     {
         let (k0, _, _, _) = assemble_tangent_and_fint(
             mesh,
@@ -713,7 +720,7 @@ pub fn solve_plastic(mesh: &VolumeMesh, problem: &PlasticProblem) -> Result<Plas
             &problem.material,
             h_mod,
         );
-        k0.check_constraint_sufficiency(3, &fixed_dofs)?;
+        k0.check_constraint_sufficiency(3, &check_dofs)?;
     }
     let assembly_time_ms = t_asm.elapsed_ms();
 
@@ -765,7 +772,7 @@ pub fn solve_plastic(mesh: &VolumeMesh, problem: &PlasticProblem) -> Result<Plas
 
         for iter in 0..problem.config.max_nr_iters {
             step_iters = iter + 1;
-            let (mut kt, f_int, trial_st, gp_sig) = assemble_tangent_and_fint(
+            let (mut kt, mut f_int, trial_st, gp_sig) = assemble_tangent_and_fint(
                 mesh,
                 &kin,
                 &node_nbrs,
@@ -776,6 +783,13 @@ pub fn solve_plastic(mesh: &VolumeMesh, problem: &PlasticProblem) -> Result<Plas
                 &problem.material,
                 h_mod,
             );
+            if has_found {
+                let f_sp = k_found.mul_vec(&u_trial);
+                for (fi, &fs) in f_int.iter_mut().zip(f_sp.iter()) {
+                    *fi += fs;
+                }
+                kt = kt.add_scaled(1.0, &k_found, 1.0);
+            }
 
             let mut residual = vec![0.0; n_dof];
             for dof in 0..n_dof {

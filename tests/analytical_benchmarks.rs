@@ -2594,3 +2594,155 @@ fn golden_prestressed_modal_and_asme_stress_linearization() {
     assert!(resp_eval.contains("prestressed_modal"));
     assert!(resp_eval.contains("stress_linearization"));
 }
+
+#[test]
+fn golden_winkler_foundation_and_design_diff() {
+    use std::f64::consts::PI;
+    use voigt::audit::{DiffStatus, diff_simulations};
+    use voigt::dsl::{SimulationOutcome, execute_spec, parse_dsl};
+    use voigt::modal::{ModalProblem, solve_modal};
+    use voigt::structural::ElasticFoundation;
+
+    // 1. Uniformly loaded rigid-like steel block on a soft rubber Winkler elastic foundation
+    //    (ZERO hard Dirichlet constraints — stabilized purely by foundation k_n and k_t!):
+    //    Block: 0.20 x 0.10 x 0.20 m (A = 0.04 m^2, V = 0.004 m^3, Steel_304 E=193 GPa, rho=8000 kg/m^3 -> m = 32 kg)
+    //    Foundation: k_n = 1.0e7 N/m^3 (k_n*A = 4.0e5 N/m << E*A/h = 7.72e10 N/m -> pure rigid settlement & bounce!)
+    //                k_t = 2.0e6 N/m^3 (lateral isolator shear stiffness)
+    //    Exact settlement under F = -4000 N: u_y = -F / (k_n * A) = -0.010000 m (-10.000 mm)!
+    //    Exact bounce natural frequency: f_bounce = (1 / 2pi) * sqrt(k_n * A / m) = 17.7941 Hz!
+    let (lx, ly, lz) = (0.20_f64, 0.10_f64, 0.20_f64);
+    let area = lx * lz;
+    let mat = lookup_material("Steel_304").unwrap();
+    let kn = 1.0e7_f64;
+    let kt = 2.0e6_f64;
+    let f_down = -4000.0_f64;
+    let u_exact = f_down / (kn * area); // -0.010 m
+    let mass_exact = lx * ly * lz * mat.density; // 32.0 kg
+    let f_bounce_exact = (kn * area / mass_exact).sqrt() / (2.0 * PI);
+
+    let hex_mesh = VolumeMesh::structured_hex8_box(Vec3::ZERO, Vec3::new(lx, ly, lz), 2, 2, 2);
+    let tet4_mesh = VolumeMesh::structured_tet4_box(Vec3::ZERO, Vec3::new(lx, ly, lz), 2, 2, 2);
+    let tet10_mesh = VolumeMesh::structured_tet10_box(Vec3::ZERO, Vec3::new(lx, ly, lz), 2, 1, 2);
+
+    for (label, mesh) in [
+        ("HEX8", &hex_mesh),
+        ("TET4", &tet4_mesh),
+        ("TET10", &tet10_mesh),
+    ] {
+        let bot_faces = mesh.select_faces(|f| f.centroid.y.abs() < 1e-6 && f.normal.y < -0.5);
+        let top_faces =
+            mesh.select_faces(|f| (f.centroid.y - ly).abs() < 1e-6 && f.normal.y > 0.5);
+
+        // 1a) Static settlement with ZERO Dirichlet constraints!
+        let mut prob = StaticProblem::new(mat.clone());
+        prob.foundations
+            .push(ElasticFoundation::new(bot_faces.clone(), kn, kt));
+        prob.loads.push(StructuralLoad::TotalFaceForce {
+            face_indices: top_faces,
+            total_force: Vec3::new(0.0, f_down, 0.0),
+        });
+        let st = solve_static(mesh, &prob).unwrap();
+
+        let bot_nodes = mesh.select_nodes(|_, p| p.y.abs() < 1e-9);
+        let u_bot_avg = bot_nodes
+            .iter()
+            .map(|&ni| st.displacements[ni].y)
+            .sum::<f64>()
+            / bot_nodes.len() as f64;
+        let err_u = (u_bot_avg - u_exact).abs() / u_exact.abs();
+        let eq_err = (st.applied_force_sum + st.reaction_force_sum).norm() / f_down.abs();
+
+        // 1b) Modal bounce frequency on Winkler foundation (ZERO Dirichlet constraints!)
+        let mut mprob = ModalProblem::new(mat.clone(), 6);
+        mprob.foundations.push(ElasticFoundation::new(bot_faces, kn, kt));
+        let mres = solve_modal(mesh, &mprob).unwrap();
+        // Identify the pure vertical Y bounce mode (dominant Y participation)
+        let bounce_mode = mres
+            .modes
+            .iter()
+            .max_by(|a, b| a.participation_ratios[1].total_cmp(&b.participation_ratios[1]))
+            .unwrap();
+        let err_f = (bounce_mode.frequency_hz - f_bounce_exact).abs() / f_bounce_exact;
+
+        println!(
+            "[Winkler {label}] u_bot={:.6}mm (exact {:.6}mm, err={:.4}%, eq={:.2e}) | f_bounce={:.4}Hz (exact {:.4}Hz, err={:.3}%)",
+            u_bot_avg * 1e3,
+            u_exact * 1e3,
+            err_u * 100.0,
+            eq_err,
+            bounce_mode.frequency_hz,
+            f_bounce_exact,
+            err_f * 100.0
+        );
+        assert!(
+            err_u < 0.0005,
+            "{label} Winkler settlement error {:.4}% >= 0.05%",
+            err_u * 100.0
+        );
+        assert!(eq_err < 1e-6, "{label} Winkler force equilibrium error {eq_err:.2e}");
+        assert!(
+            err_f < 0.005,
+            "{label} Winkler bounce frequency error {:.3}% >= 0.5%",
+            err_f * 100.0
+        );
+    }
+
+    // 2. DSL foundation() + Semantic FEA Design Revision Diff (`diff_simulations`):
+    //    Rev A (PLA bracket -> low FoS) vs Rev B (Al6061_T6 -> IMPROVED),
+    //    Rev B vs Rev B (UNCHANGED), Rev B vs Rev A (REGRESSED).
+    let dsl_old = r#"model "mount_rev_a" {
+  geometry: box(160mm, 20mm, 40mm)
+  mesh: hex8(size=20mm)
+  material: PLA
+  foundation(face="bottom", k=1e8, kt=2e7)
+  load(face="top", force=[0, -2000N, 0])
+  solve: static(safety_factor=2.0)
+}"#;
+    let dsl_new = r#"model "mount_rev_b" {
+  geometry: box(160mm, 20mm, 40mm)
+  mesh: hex8(size=20mm)
+  material: Al6061_T6
+  foundation(face="bottom", k=1e8, kt=2e7)
+  load(face="top", force=[0, -2000N, 0])
+  solve: static(safety_factor=2.0)
+}"#;
+    let exec_old = execute_spec(parse_dsl(dsl_old).unwrap(), None).unwrap();
+    let exec_new = execute_spec(parse_dsl(dsl_new).unwrap(), None).unwrap();
+    assert!(matches!(exec_old.outcome, SimulationOutcome::Static(_)));
+    assert!(matches!(exec_new.outcome, SimulationOutcome::Static(_)));
+
+    let diff_imp = diff_simulations(&exec_old, &exec_new);
+    assert_eq!(diff_imp.status, DiffStatus::Improved);
+    assert!(diff_imp.material_changed);
+    assert!(diff_imp.min_fos_delta.unwrap() > 1.0);
+    let diff_json = diff_imp.to_json().to_json_pretty();
+    assert!(diff_json.contains("voigt.diff.v1"));
+    assert!(diff_json.contains("\"IMPROVED\""));
+
+    let diff_same = diff_simulations(&exec_new, &exec_new);
+    assert_eq!(diff_same.status, DiffStatus::Unchanged);
+
+    let diff_reg = diff_simulations(&exec_new, &exec_old);
+    assert_eq!(diff_reg.status, DiffStatus::Regressed);
+
+    // 3. Verify `voigt diff` CLI binary invocation check via temp .vgt files (library + CLI parity)
+    let tmp_a = std::env::temp_dir().join("voigt_v364_diff_a.vgt");
+    let tmp_b = std::env::temp_dir().join("voigt_v364_diff_b.vgt");
+    std::fs::write(&tmp_a, dsl_old).unwrap();
+    std::fs::write(&tmp_b, dsl_new).unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_voigt"))
+        .args(["diff", &tmp_a.to_string_lossy(), &tmp_b.to_string_lossy(), "--json"])
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_file(&tmp_a);
+    let _ = std::fs::remove_file(&tmp_b);
+    assert!(
+        out.status.success(),
+        "voigt diff CLI failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("\"voigt.diff.v1\""));
+    assert!(stdout.contains("\"IMPROVED\""));
+    assert!(stdout.contains("\"mass_delta_kg\""));
+}

@@ -11,7 +11,8 @@ use crate::math::{GAUSS_2_PTS, Mat3, StressTensor, Vec3};
 use crate::mesh::{Element, VolumeMesh};
 use crate::parallel::parallel_range_map;
 use crate::sparse::{
-    BlockJacobi3Preconditioner, CsrMatrix, Ic0Preconditioner, PcgConfig, SkylineLdlt, pcg_solve,
+    BlockJacobi3Preconditioner, CsrMatrix, Ic0Preconditioner, PcgConfig, SkylineLdlt,
+    TripletBuilder, pcg_solve,
 };
 
 /// Dirichlet displacement constraint on a node.
@@ -174,6 +175,28 @@ impl AnchorReaction {
     }
 }
 
+/// Winkler elastic foundation / consistent surface spring support on boundary faces:
+/// `K_f = int_Gamma N^T (k_n * (n x n) + k_t * (I - n x n)) N dGamma`.
+/// Naturally stabilizes rigid-body modes without infinitely rigid Dirichlet clamps.
+#[derive(Debug, Clone)]
+pub struct ElasticFoundation {
+    pub face_indices: Vec<usize>,
+    /// Normal spring stiffness per unit area [N/m^3 = Pa/m].
+    pub k_normal: f64,
+    /// Tangential shear spring stiffness per unit area [N/m^3 = Pa/m] (default 0.0).
+    pub k_tangent: f64,
+}
+
+impl ElasticFoundation {
+    pub fn new(face_indices: Vec<usize>, k_normal: f64, k_tangent: f64) -> Self {
+        Self {
+            face_indices,
+            k_normal,
+            k_tangent,
+        }
+    }
+}
+
 /// Complete specification for a 3D linear static structural simulation.
 #[derive(Debug, Clone)]
 pub struct StaticProblem {
@@ -183,6 +206,8 @@ pub struct StaticProblem {
     pub reaction_groups: Vec<ReactionGroup>,
     /// Optional nonlinear compression-only unilateral supports (active-set penalty contact).
     pub compression_supports: Vec<CompressionSupport>,
+    /// Optional Winkler elastic foundations / surface spring supports.
+    pub foundations: Vec<ElasticFoundation>,
     pub loads: Vec<StructuralLoad>,
     /// Enable Wilson-Taylor-Beresford C3D8I incompatible modes for HEX8 elements (default: true).
     pub incompatible_modes: bool,
@@ -202,6 +227,7 @@ impl StaticProblem {
             constraints: Vec::new(),
             reaction_groups: Vec::new(),
             compression_supports: Vec::new(),
+            foundations: Vec::new(),
             loads: Vec::new(),
             incompatible_modes: true,
             solver: LinearSolverChoice::Auto,
@@ -1254,6 +1280,240 @@ fn build_compression_contact_nodes(
     Ok(out)
 }
 
+/// Assemble exact Gauss-integrated Winkler elastic foundation surface spring stiffness matrix
+/// `K_f = int_Gamma N^T (k_n * (n x n) + k_t * (I - n x n)) N dGamma` across HEX8, TET4, and TET10 faces.
+/// Returns `(K_f, stabilized_dofs, is_foundation_node)`.
+pub fn assemble_foundation_stiffness(
+    mesh: &VolumeMesh,
+    foundations: &[ElasticFoundation],
+) -> Result<(CsrMatrix, Vec<usize>, Vec<bool>)> {
+    let n_nodes = mesh.num_nodes();
+    let n_dof = 3 * n_nodes;
+    let mut is_found_node = vec![false; n_nodes];
+    if foundations.is_empty() {
+        return Ok((
+            CsrMatrix {
+                nrows: n_dof,
+                ncols: n_dof,
+                row_ptr: vec![0; n_dof + 1],
+                col_idx: Vec::new(),
+                values: Vec::new(),
+            },
+            Vec::new(),
+            is_found_node,
+        ));
+    }
+
+    let est_entries: usize = foundations.iter().map(|f| f.face_indices.len() * 144).sum();
+    let mut builder = TripletBuilder::with_capacity(n_dof, n_dof, est_entries.max(64));
+    let mut stabilized_mask = vec![false; n_dof];
+
+    for fd in foundations {
+        if !(fd.k_normal.is_finite()
+            && fd.k_tangent.is_finite()
+            && fd.k_normal >= 0.0
+            && fd.k_tangent >= 0.0)
+        {
+            return Err(VoigtError::InvalidInput(
+                "Elastic foundation stiffness k_normal and k_tangent must be finite non-negative"
+                    .into(),
+            ));
+        }
+        if fd.k_normal == 0.0 && fd.k_tangent == 0.0 {
+            continue;
+        }
+        let kn = fd.k_normal;
+        let kt = fd.k_tangent;
+
+        for &fi in &fd.face_indices {
+            let face = mesh.surface_faces.get(fi).ok_or_else(|| {
+                VoigtError::InvalidInput(format!("ElasticFoundation face {fi} out of range"))
+            })?;
+            let n = face.normal.to_array();
+            // 3x3 symmetric surface spring tensor D_s = k_n (n x n) + k_t (I - n x n)
+            let mut ds = [[0.0; 3]; 3];
+            for (i, row) in ds.iter_mut().enumerate() {
+                for (j, slot) in row.iter_mut().enumerate() {
+                    let delta = if i == j { 1.0 } else { 0.0 };
+                    *slot = (kn - kt) * n[i] * n[j] + kt * delta;
+                }
+            }
+
+            let mark_node = |ni: usize, mask: &mut [bool], fnode: &mut [bool]| {
+                fnode[ni] = true;
+                for (ax, &nc) in n.iter().enumerate() {
+                    if kt > 0.0 || (kn > 0.0 && nc.abs() > 0.1) {
+                        mask[3 * ni + ax] = true;
+                    }
+                }
+            };
+
+            if face.nodes.len() == 4 {
+                let fnodes = [face.nodes[0], face.nodes[1], face.nodes[2], face.nodes[3]];
+                let pts = [
+                    mesh.nodes[fnodes[0]],
+                    mesh.nodes[fnodes[1]],
+                    mesh.nodes[fnodes[2]],
+                    mesh.nodes[fnodes[3]],
+                ];
+                for &ni in &fnodes {
+                    mark_node(ni, &mut stabilized_mask, &mut is_found_node);
+                }
+                const QUAD_CORNERS: [[f64; 2]; 4] =
+                    [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]];
+                let mut m_ab = [[0.0; 4]; 4];
+                for &xi in &GAUSS_2_PTS {
+                    for &eta in &GAUSS_2_PTS {
+                        let mut sf = [0.0; 4];
+                        let mut dx_dxi = Vec3::ZERO;
+                        let mut dx_deta = Vec3::ZERO;
+                        for (a, &[si, ei]) in QUAD_CORNERS.iter().enumerate() {
+                            sf[a] = 0.25 * (1.0 + si * xi) * (1.0 + ei * eta);
+                            dx_dxi += pts[a] * (0.25 * si * (1.0 + ei * eta));
+                            dx_deta += pts[a] * (0.25 * (1.0 + si * xi) * ei);
+                        }
+                        let da = dx_dxi.cross(dx_deta).norm();
+                        for (a, &sa) in sf.iter().enumerate() {
+                            for (b, &sb) in sf.iter().enumerate() {
+                                m_ab[a][b] += sa * sb * da;
+                            }
+                        }
+                    }
+                }
+                for (a, &na) in fnodes.iter().enumerate() {
+                    for (b, &nb) in fnodes.iter().enumerate() {
+                        let c = m_ab[a][b];
+                        if c.abs() <= 1e-30 {
+                            continue;
+                        }
+                        for (ia, row) in ds.iter().enumerate() {
+                            for (ib, &dval) in row.iter().enumerate() {
+                                let v = c * dval;
+                                if v != 0.0 {
+                                    builder.add(3 * na + ia, 3 * nb + ib, v);
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if face.nodes.len() == 3 {
+                let c0 = face.nodes[0];
+                let c1 = face.nodes[1];
+                let c2 = face.nodes[2];
+                let area = face.area;
+
+                if let Element::Tet10(en) = mesh.elements[face.element_idx] {
+                    let edges = [
+                        (0usize, 1usize, 4usize),
+                        (1, 2, 5),
+                        (2, 0, 6),
+                        (0, 3, 7),
+                        (1, 3, 8),
+                        (2, 3, 9),
+                    ];
+                    let find_mid = |u: usize, v: usize| -> Option<usize> {
+                        for (ea, eb, ms) in edges {
+                            let na = en[ea];
+                            let nb = en[eb];
+                            if (na == u && nb == v) || (na == v && nb == u) {
+                                return Some(en[ms]);
+                            }
+                        }
+                        None
+                    };
+                    if let (Some(m01), Some(m12), Some(m20)) = (
+                        find_mid(c0, c1),
+                        find_mid(c1, c2),
+                        find_mid(c2, c0),
+                    ) {
+                        let n6 = [c0, c1, c2, m01, m12, m20];
+                        for &ni in &n6 {
+                            mark_node(ni, &mut stabilized_mask, &mut is_found_node);
+                        }
+                        // Exact 7-point degree-5 symmetric Cowper/Dunavant triangle quadrature rule
+                        const A1: f64 = 0.059_715_871_789_770;
+                        const B1: f64 = 0.470_142_064_105_115;
+                        const A2: f64 = 0.797_426_985_353_087;
+                        const B2: f64 = 0.101_286_507_323_456;
+                        const W0: f64 = 0.225;
+                        const W1: f64 = 0.132_394_152_788_506;
+                        const W2: f64 = 0.125_939_180_544_827;
+                        const TRI_7: [([f64; 3], f64); 7] = [
+                            ([1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0], W0),
+                            ([A1, B1, B1], W1),
+                            ([B1, A1, B1], W1),
+                            ([B1, B1, A1], W1),
+                            ([A2, B2, B2], W2),
+                            ([B2, A2, B2], W2),
+                            ([B2, B2, A2], W2),
+                        ];
+                        let mut m_ab = [[0.0; 6]; 6];
+                        for ([l0, l1, l2], w) in TRI_7 {
+                            let sf6 = [
+                                l0 * (2.0 * l0 - 1.0),
+                                l1 * (2.0 * l1 - 1.0),
+                                l2 * (2.0 * l2 - 1.0),
+                                4.0 * l0 * l1,
+                                4.0 * l1 * l2,
+                                4.0 * l2 * l0,
+                            ];
+                            let da = area * w;
+                            for (a, &sa) in sf6.iter().enumerate() {
+                                for (b, &sb) in sf6.iter().enumerate() {
+                                    m_ab[a][b] += sa * sb * da;
+                                }
+                            }
+                        }
+                        for (a, &na) in n6.iter().enumerate() {
+                            for (b, &nb) in n6.iter().enumerate() {
+                                let c = m_ab[a][b];
+                                if c.abs() <= 1e-30 {
+                                    continue;
+                                }
+                                for (ia, row) in ds.iter().enumerate() {
+                                    for (ib, &dval) in row.iter().enumerate() {
+                                        let v = c * dval;
+                                        if v != 0.0 {
+                                            builder.add(3 * na + ia, 3 * nb + ib, v);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                }
+
+                // Exact analytical integral of N_a * N_b on a linear triangle: A/12 * (1 + delta_ab)
+                let tri = [c0, c1, c2];
+                for &ni in &tri {
+                    mark_node(ni, &mut stabilized_mask, &mut is_found_node);
+                }
+                for (a, &na) in tri.iter().enumerate() {
+                    for (b, &nb) in tri.iter().enumerate() {
+                        let c = if a == b { area / 6.0 } else { area / 12.0 };
+                        for (ia, row) in ds.iter().enumerate() {
+                            for (ib, &dval) in row.iter().enumerate() {
+                                let v = c * dval;
+                                if v != 0.0 {
+                                    builder.add(3 * na + ia, 3 * nb + ib, v);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let stabilized_dofs: Vec<usize> = stabilized_mask
+        .iter()
+        .enumerate()
+        .filter_map(|(d, &s)| if s { Some(d) } else { None })
+        .collect();
+    Ok((builder.build_csr(), stabilized_dofs, is_found_node))
+}
+
 /// Solve a 3D static structural problem (linear elastic, orthotropic composite, or unilateral
 /// compression-only active-set contact) end-to-end with ZZ error estimation & Tsai-Wu failure evaluation.
 pub fn solve_static(mesh: &VolumeMesh, problem: &StaticProblem) -> Result<StaticResult> {
@@ -1262,12 +1522,19 @@ pub fn solve_static(mesh: &VolumeMesh, problem: &StaticProblem) -> Result<Static
     let n_dof = 3 * n_nodes;
 
     let t_asm = Timer::now();
-    let (k_orig, total_volume) = assemble_structural_stiffness(
+    let (k_struct, total_volume) = assemble_structural_stiffness(
         mesh,
         &problem.material,
         problem.incompatible_modes,
         problem.element_stiffness_scale.as_deref(),
     )?;
+    let (k_found, found_dofs, is_found_node) =
+        assemble_foundation_stiffness(mesh, &problem.foundations)?;
+    let k_orig = if problem.foundations.is_empty() {
+        k_struct.clone()
+    } else {
+        k_struct.add_scaled(1.0, &k_found, 1.0)
+    };
     let (f_orig, nodal_dt) = assemble_structural_rhs(
         mesh,
         &problem.material,
@@ -1305,8 +1572,9 @@ pub fn solve_static(mesh: &VolumeMesh, problem: &StaticProblem) -> Result<Static
         build_compression_contact_nodes(mesh, &problem.compression_supports, &k_orig)?
     };
 
-    // Singularity & rigid-body constraint check BEFORE solving (including active contact normal DOFs)
+    // Singularity & rigid-body constraint check BEFORE solving (including foundation & active contact DOFs)
     let mut check_dofs = fixed_dofs.clone();
+    check_dofs.extend_from_slice(&found_dofs);
     for cn in &contact_nodes {
         let n_arr = cn.normal.to_array();
         for (axis, &nc) in n_arr.iter().enumerate() {
@@ -1417,11 +1685,16 @@ pub fn solve_static(mesh: &VolumeMesh, problem: &StaticProblem) -> Result<Static
             is_active_contact_node[cn.node] = true;
         }
     }
+    for (ni, &is_f) in is_found_node.iter().enumerate() {
+        if is_f {
+            is_active_contact_node[ni] = true;
+        }
+    }
 
     postprocess_static_solution(
         mesh,
         problem,
-        &k_orig,
+        &k_struct,
         &f_orig,
         nodal_dt.as_deref(),
         &fixed_map,
@@ -1476,12 +1749,19 @@ pub fn solve_static_loadcases(
         }
         solver_name = cases[0].result.solver_name.clone();
     } else {
-        let (k_orig, total_volume) = assemble_structural_stiffness(
+        let (k_struct, total_volume) = assemble_structural_stiffness(
             mesh,
             &base_problem.material,
             base_problem.incompatible_modes,
             base_problem.element_stiffness_scale.as_deref(),
         )?;
+        let (k_found, found_dofs, is_found_node) =
+            assemble_foundation_stiffness(mesh, &base_problem.foundations)?;
+        let k_orig = if base_problem.foundations.is_empty() {
+            k_struct.clone()
+        } else {
+            k_struct.add_scaled(1.0, &k_found, 1.0)
+        };
 
         let mut fixed_map = vec![None::<f64>; n_dof];
         for c in &base_problem.constraints {
@@ -1506,7 +1786,9 @@ pub fn solve_static_loadcases(
             }
         }
 
-        k_orig.check_constraint_sufficiency(3, &fixed_dofs)?;
+        let mut check_dofs = fixed_dofs.clone();
+        check_dofs.extend_from_slice(&found_dofs);
+        k_orig.check_constraint_sufficiency(3, &check_dofs)?;
 
         // Apply Dirichlet elimination to K ONCE and pre-build the reusable solver/preconditioner!
         let mut k_bc = k_orig.clone();
@@ -1527,7 +1809,6 @@ pub fn solve_static_loadcases(
             Vec::new()
         };
 
-        let no_contact = vec![false; n_nodes];
         for lc in loadcases {
             let t_case = Timer::now();
             let mut combined_loads = base_problem.loads.clone();
@@ -1565,11 +1846,11 @@ pub fn solve_static_loadcases(
             let res = postprocess_static_solution(
                 mesh,
                 base_problem,
-                &k_orig,
+                &k_struct,
                 &f_orig,
                 nodal_dt.as_deref(),
                 &fixed_map,
-                &no_contact,
+                &is_found_node,
                 0,
                 0,
                 0,

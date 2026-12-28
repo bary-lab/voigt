@@ -9,8 +9,8 @@ use crate::mesh::VolumeMesh;
 use crate::parallel::parallel_range_map;
 use crate::sparse::{CsrMatrix, PcgConfig, SkylineLdlt, TripletBuilder, pcg_solve};
 use crate::structural::{
-    CompressionSupport, NodeConstraint, StaticProblem, StaticResult, StructuralLoad,
-    assemble_structural_stiffness, solve_static,
+    CompressionSupport, ElasticFoundation, NodeConstraint, StaticProblem, StaticResult,
+    StructuralLoad, assemble_foundation_stiffness, assemble_structural_stiffness, solve_static,
 };
 
 /// Optional lumped point mass attached to a node (e.g., drone brushless motor, sensor payload).
@@ -24,6 +24,7 @@ pub struct PointMass {
 pub struct ModalProblem {
     pub material: Material,
     pub constraints: Vec<NodeConstraint>,
+    pub foundations: Vec<ElasticFoundation>,
     pub point_masses: Vec<PointMass>,
     pub num_modes: usize,
     pub incompatible_modes: bool,
@@ -37,6 +38,7 @@ impl ModalProblem {
         Self {
             material,
             constraints: Vec::new(),
+            foundations: Vec::new(),
             point_masses: Vec::new(),
             num_modes: num_modes.max(1),
             incompatible_modes: true,
@@ -378,15 +380,29 @@ pub struct PrestressedModalResult {
 pub fn solve_modal(mesh: &VolumeMesh, problem: &ModalProblem) -> Result<ModalResult> {
     mesh.validate_materials(&problem.material)?;
     let t0 = Timer::now();
-    let (k_full, _vol) =
+    let (k_struct, _vol) =
         assemble_structural_stiffness(mesh, &problem.material, problem.incompatible_modes, None)?;
+    let (k_found, found_dofs, _) = assemble_foundation_stiffness(mesh, &problem.foundations)?;
+    let k_full = if problem.foundations.is_empty() {
+        k_struct
+    } else {
+        k_struct.add_scaled(1.0, &k_found, 1.0)
+    };
     let (m_full, total_mass) = assemble_structural_mass(
         mesh,
         &problem.material,
         problem.lumped_mass,
         &problem.point_masses,
     )?;
-    solve_modal_with_matrices(mesh, problem, &k_full, &m_full, total_mass, t0.elapsed_ms())
+    solve_modal_with_matrices(
+        mesh,
+        problem,
+        &k_full,
+        &m_full,
+        &found_dofs,
+        total_mass,
+        t0.elapsed_ms(),
+    )
 }
 
 /// Solve 3D Pre-Stressed / Stress-Stiffened Modal Analysis:
@@ -405,19 +421,26 @@ pub fn solve_prestressed_modal(
     // 1. Solve static preload state
     let mut static_prob = StaticProblem::new(problem.modal.material.clone());
     static_prob.constraints = problem.modal.constraints.clone();
+    static_prob.foundations = problem.modal.foundations.clone();
     static_prob.compression_supports = problem.compression_supports.clone();
     static_prob.loads = problem.preload_loads.clone();
     static_prob.incompatible_modes = problem.modal.incompatible_modes;
     let preload_static = solve_static(mesh, &static_prob)?;
 
-    // 2. Assemble elastic stiffness K_0, consistent mass M, and geometric stress-stiffness K_sigma
+    // 2. Assemble elastic stiffness K_0 (+ elastic foundation), consistent mass M, and geometric stress-stiffness K_sigma
     let t_asm = Timer::now();
-    let (k0_full, _vol) = assemble_structural_stiffness(
+    let (k_struct, _vol) = assemble_structural_stiffness(
         mesh,
         &problem.modal.material,
         problem.modal.incompatible_modes,
         None,
     )?;
+    let (k_found, found_dofs, _) = assemble_foundation_stiffness(mesh, &problem.modal.foundations)?;
+    let k0_full = if problem.modal.foundations.is_empty() {
+        k_struct
+    } else {
+        k_struct.add_scaled(1.0, &k_found, 1.0)
+    };
     let (m_full, total_mass) = assemble_structural_mass(
         mesh,
         &problem.modal.material,
@@ -448,13 +471,21 @@ pub fn solve_prestressed_modal(
     let asm_ms = t_asm.elapsed_ms();
 
     // 3. Solve base (unstressed) and pre-stressed eigenproblems
-    let base_modal =
-        solve_modal_with_matrices(mesh, &problem.modal, &k0_full, &m_full, total_mass, asm_ms)?;
+    let base_modal = solve_modal_with_matrices(
+        mesh,
+        &problem.modal,
+        &k0_full,
+        &m_full,
+        &found_dofs,
+        total_mass,
+        asm_ms,
+    )?;
     let prestressed_modal = solve_modal_with_matrices(
         mesh,
         &problem.modal,
         &k_eff_full,
         &m_full,
+        &found_dofs,
         total_mass,
         asm_ms,
     )
@@ -498,6 +529,7 @@ fn solve_modal_with_matrices(
     problem: &ModalProblem,
     k_full: &CsrMatrix,
     m_full: &CsrMatrix,
+    foundation_dofs: &[usize],
     total_mass: f64,
     assembly_time_ms: f64,
 ) -> Result<ModalResult> {
@@ -515,12 +547,13 @@ fn solve_modal_with_matrices(
             }
         }
     }
-    let fixed_dofs: Vec<usize> = is_fixed
+    let mut check_dofs: Vec<usize> = is_fixed
         .iter()
         .enumerate()
         .filter_map(|(i, &f)| if f { Some(i) } else { None })
         .collect();
-    k_full.check_constraint_sufficiency(3, &fixed_dofs)?;
+    check_dofs.extend_from_slice(foundation_dofs);
+    k_full.check_constraint_sufficiency(3, &check_dofs)?;
 
     let mut free_to_dof = Vec::new();
     let mut dof_to_free = vec![None; n_dof];

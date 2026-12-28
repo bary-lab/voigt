@@ -8,7 +8,7 @@ use crate::math::{StressTensor, Vec3};
 use crate::mesh::VolumeMesh;
 use crate::modal::{ModalProblem, PointMass, assemble_structural_mass, solve_modal};
 use crate::parallel::Timer;
-use crate::structural::NodeConstraint;
+use crate::structural::{ElasticFoundation, NodeConstraint};
 
 /// Standard gravity [m/s^2] for converting PSD from g^2/Hz to (m/s^2)^2/Hz.
 pub const STD_GRAVITY: f64 = 9.80665;
@@ -48,6 +48,7 @@ pub fn nasa_gevs_psd() -> Vec<PsdPoint> {
 pub struct RandomVibProblem {
     pub material: Material,
     pub constraints: Vec<NodeConstraint>,
+    pub foundations: Vec<ElasticFoundation>,
     pub point_masses: Vec<PointMass>,
     /// Log-log piecewise base-acceleration PSD breakpoints `(freq_hz, g^2/Hz)`.
     pub psd_curve: Vec<PsdPoint>,
@@ -67,6 +68,7 @@ impl RandomVibProblem {
         Self {
             material,
             constraints: Vec::new(),
+            foundations: Vec::new(),
             point_masses: Vec::new(),
             psd_curve,
             excitation_dir: Vec3::new(0.0, 1.0, 0.0),
@@ -318,6 +320,7 @@ pub fn solve_random_vibration(
     // 1. Solve natural modes & assemble consistent mass matrix for exact modal participation Gamma_r
     let mut modal_prob = ModalProblem::new(problem.material.clone(), problem.num_modes.max(1));
     modal_prob.constraints = problem.constraints.clone();
+    modal_prob.foundations = problem.foundations.clone();
     modal_prob.point_masses = problem.point_masses.clone();
     modal_prob.incompatible_modes = problem.incompatible_modes;
 

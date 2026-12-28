@@ -9,8 +9,9 @@ use crate::parallel::parallel_range_map;
 use crate::plastic::build_nodal_csr_pattern;
 use crate::sparse::CsrMatrix;
 use crate::structural::{
-    LinearSolverChoice, NodeConstraint, ReactionGroup, StaticResult, StructuralLoad,
-    assemble_structural_rhs, compute_anchor_reactions, solve_linear_system,
+    ElasticFoundation, LinearSolverChoice, NodeConstraint, ReactionGroup, StaticResult,
+    StructuralLoad, assemble_foundation_stiffness, assemble_structural_rhs,
+    compute_anchor_reactions, solve_linear_system,
 };
 
 /// Configuration for 3D Total Lagrangian Geometrically Nonlinear Large-Deformation Static Solver.
@@ -47,6 +48,7 @@ pub struct NonlinearStaticProblem {
     pub material: Material,
     pub constraints: Vec<NodeConstraint>,
     pub reaction_groups: Vec<ReactionGroup>,
+    pub foundations: Vec<ElasticFoundation>,
     pub loads: Vec<StructuralLoad>,
     pub config: NonlinearStaticConfig,
 }
@@ -57,6 +59,7 @@ impl NonlinearStaticProblem {
             material,
             constraints: Vec::new(),
             reaction_groups: Vec::new(),
+            foundations: Vec::new(),
             loads: Vec::new(),
             config,
         }
@@ -587,12 +590,16 @@ pub fn solve_nonlinear_static(
         }
     }
 
+    let (k_found, found_dofs, _) = assemble_foundation_stiffness(mesh, &problem.foundations)?;
+    let has_found = !problem.foundations.is_empty();
     let mut u = vec![0.0; n_dof];
     {
         let init_asm = assemble_tl_system(
             mesh, &kin, &node_nbrs, &row_ptr, &col_idx, &u, &d_table, total_gp,
         );
-        init_asm.kt.check_constraint_sufficiency(3, &fixed_dofs)?;
+        let mut check_dofs = fixed_dofs.clone();
+        check_dofs.extend_from_slice(&found_dofs);
+        init_asm.kt.check_constraint_sufficiency(3, &check_dofs)?;
     }
     let assembly_time_ms = t_asm.elapsed_ms();
 
@@ -642,6 +649,13 @@ pub fn solve_nonlinear_static(
             let mut asm = assemble_tl_system(
                 mesh, &kin, &node_nbrs, &row_ptr, &col_idx, &u_trial, &d_table, total_gp,
             );
+            if has_found {
+                let f_sp = k_found.mul_vec(&u_trial);
+                for (fi, &fs) in asm.f_int.iter_mut().zip(f_sp.iter()) {
+                    *fi += fs;
+                }
+                asm.kt = asm.kt.add_scaled(1.0, &k_found, 1.0);
+            }
             if asm.min_det_f <= 1e-6 || !asm.min_det_f.is_finite() {
                 converged = false;
                 break;
