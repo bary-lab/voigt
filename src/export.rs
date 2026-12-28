@@ -12,7 +12,7 @@ use crate::json::{JsonValue, j_bool, j_num, j_r4, j_r6, j_str, j_val};
 use crate::material::{LaminateAudit, Material};
 use crate::math::Vec3;
 use crate::mesh::{Element, VolumeMesh};
-use crate::modal::{AcousticResult, ModalResult, PrestressedModalResult};
+use crate::modal::{AcousticResult, CampbellResult, ModalResult, PrestressedModalResult};
 use crate::nonlinear::NonlinearStaticResult;
 use crate::piezo::PiezoResult;
 use crate::plastic::{CreepResult, PlasticResult};
@@ -1751,6 +1751,40 @@ pub fn format_html_for_executed(exec: &ExecutedSimulation) -> String {
             );
             format_html_viewer(&exec.mesh, &mag, Some(&m1.displacements), &meta)
         }
+        SimulationOutcome::Campbell(cb) => {
+            let m1 = &cb.base_modal.modes[0];
+            let mag = norm_scale_slice(&m1.displacements, 1.0);
+            let max_m = mag.iter().copied().fold(0.0_f64, f64::max).max(1e-6);
+            let kpi = if let Some(cs) = cb.critical_speeds.first() {
+                format!(
+                    "{:.0} RPM ({}X M{})",
+                    cs.critical_rpm, cs.engine_order, cs.mode_index
+                )
+            } else {
+                "Sub-Critical".into()
+            };
+            let meta = html_meta(
+                title,
+                format!(
+                    "Campbell Diagram ({:.0}..{:.0} RPM)",
+                    cb.rpm_min, cb.rpm_max
+                ),
+                mat_id,
+                "Mode 1 Shape",
+                "norm",
+                0.0,
+                max_m,
+                None,
+                None,
+                max_m,
+                Vec3::ZERO,
+                auto_deform_scale(&exec.mesh, max_m),
+                "Rotordynamics Campbell Solver".into(),
+                Some(("1st Critical".into(), kpi)),
+                Some(build_campbell_svg(cb)),
+            );
+            format_html_viewer(&exec.mesh, &mag, Some(&m1.displacements), &meta)
+        }
         SimulationOutcome::Acoustic(ac) => {
             let m1 = ac.modes.first();
             let p_field = m1.map(|m| m.pressures.clone()).unwrap_or_else(|| vec![0.0; exec.mesh.num_nodes()]);
@@ -2562,6 +2596,123 @@ pub fn poroelastic_summary_json(pe: &PoroelasticResult) -> JsonValue {
     JsonValue::Object(m)
 }
 
+/// Compact inline SVG Campbell Diagram (natural frequency vs RPM + 1X & 2X synchronous rays).
+#[inline(never)]
+fn build_campbell_svg(cb: &CampbellResult) -> String {
+    let (w, h, pad) = (268.0_f64, 128.0_f64, 24.0_f64);
+    let r_max = cb.rpm_max.max(1.0);
+    let mut f_max = (2.0 * r_max / 60.0).max(1.0);
+    for sp in &cb.speed_points {
+        for &f in &sp.frequencies_hz {
+            f_max = f_max.max(f);
+        }
+    }
+    f_max *= 1.08;
+    let sx = |rpm: f64| pad + (rpm / r_max).clamp(0.0, 1.0) * (w - 2.0 * pad);
+    let sy = |hz: f64| (h - pad) - (hz / f_max).clamp(0.0, 1.0) * (h - 2.0 * pad);
+    let mut svg = String::with_capacity(1400);
+    let _ = write!(
+        svg,
+        "<svg width=\"100%\" viewBox=\"0 0 268 128\" style=\"background:#0a1222;border-radius:6px;margin-top:6px\">\
+         <text x=\"6\" y=\"12\" fill=\"#94a3b8\" font-size=\"8\">Campbell Diagram (Hz vs RPM, 1X/2X)</text>"
+    );
+    // 1X & 2X excitation rays
+    for (ord, col) in [(1.0_f64, "#f59e0b"), (2.0_f64, "#fb7185")] {
+        let f_end = ord * r_max / 60.0;
+        let _ = write!(
+            svg,
+            "<line x1=\"{:.1}\" y1=\"{:.1}\" x2=\"{:.1}\" y2=\"{:.1}\" stroke=\"{col}\" stroke-width=\"1\" stroke-dasharray=\"3,2\"/>",
+            sx(0.0), sy(0.0), sx(r_max), sy(f_end)
+        );
+    }
+    let cols = ["#38bdf8", "#34d399", "#a78bfa", "#facc15"];
+    let n_modes = cb
+        .speed_points
+        .first()
+        .map(|p| p.frequencies_hz.len())
+        .unwrap_or(0);
+    for mk in 0..n_modes.min(4) {
+        let mut pts = String::new();
+        for sp in &cb.speed_points {
+            let f = sp.frequencies_hz.get(mk).copied().unwrap_or(0.0);
+            let _ = write!(pts, "{:.1},{:.1} ", sx(sp.rpm), sy(f));
+        }
+        let _ = write!(
+            svg,
+            "<polyline fill=\"none\" stroke=\"{}\" stroke-width=\"1.5\" points=\"{pts}\"/>",
+            cols[mk % cols.len()]
+        );
+    }
+    for cs in &cb.critical_speeds {
+        let _ = write!(
+            svg,
+            "<circle cx=\"{:.1}\" cy=\"{:.1}\" r=\"3\" fill=\"#ef4444\"/>",
+            sx(cs.critical_rpm),
+            sy(cs.frequency_hz)
+        );
+    }
+    svg.push_str("</svg>");
+    svg
+}
+
+/// Compact structured JSON summary for 3D Rotordynamics Campbell Diagram & Critical Speeds.
+#[inline(never)]
+pub fn campbell_summary_json(cb: &CampbellResult) -> JsonValue {
+    let mut m = BTreeMap::new();
+    j_vec3_r4(&mut m, "axis", cb.axis, 1.0);
+    j_r4(&mut m, "rpm_min", cb.rpm_min);
+    j_r4(&mut m, "rpm_max", cb.rpm_max);
+    if let Some(op) = cb.operating_rpm {
+        j_r4(&mut m, "operating_rpm", op);
+    }
+    if let Some(margin) = cb.min_separation_margin_pct {
+        j_r4(&mut m, "min_separation_margin_pct", margin);
+    }
+    if let Some(nr) = cb.nearest_critical_rpm {
+        j_r4(&mut m, "nearest_critical_rpm", nr);
+    }
+    j_bool(&mut m, "critical_speed_risk", cb.critical_speed_risk);
+    let sp_arr: Vec<JsonValue> = cb
+        .speed_points
+        .iter()
+        .map(|sp| {
+            let mut sm = BTreeMap::new();
+            j_r4(&mut sm, "rpm", sp.rpm);
+            j_slice_r4(&mut sm, "frequencies_hz", &sp.frequencies_hz);
+            JsonValue::Object(sm)
+        })
+        .collect();
+    j_val(&mut m, "speed_points", JsonValue::Array(sp_arr));
+    let cs_arr: Vec<JsonValue> = cb
+        .critical_speeds
+        .iter()
+        .map(|cs| {
+            let mut cm = BTreeMap::new();
+            j_num(&mut cm, "mode", cs.mode_index as f64);
+            j_num(&mut cm, "order", cs.engine_order as f64);
+            j_r4(&mut cm, "critical_rpm", cs.critical_rpm);
+            j_r4(&mut cm, "frequency_hz", cs.frequency_hz);
+            JsonValue::Object(cm)
+        })
+        .collect();
+    j_val(&mut m, "critical_rpms", JsonValue::Array(cs_arr));
+    JsonValue::Object(m)
+}
+
+/// Full JSON report for 3D Rotordynamics Campbell Diagram.
+pub fn campbell_result_to_json(
+    model_name: &str,
+    mesh: &VolumeMesh,
+    mat: &Material,
+    cb: &CampbellResult,
+) -> JsonValue {
+    let mut m = report_header("rotordynamics_campbell", model_name, Some(mat), Some(mesh));
+    j_r6(&mut m, "total_mass_kg", cb.total_mass_kg);
+    j_val(&mut m, "campbell", campbell_summary_json(cb));
+    j_r4(&mut m, "solve_time_ms", cb.total_time_ms);
+    JsonValue::Object(m)
+}
+
 /// Full JSON report for 3D Biot Poroelasticity & Terzaghi Consolidation.
 pub fn poroelastic_result_to_json(
     model_name: &str,
@@ -2826,6 +2977,7 @@ pub fn write_vtu_for_executed(path: &Path, exec: &ExecutedSimulation) -> Result<
         SimulationOutcome::Piezo(pz) => (&exec.mesh, vtu_fields_from_piezo(pz)),
         SimulationOutcome::Modal(md) => (&exec.mesh, vtu_fields_from_modal(md)),
         SimulationOutcome::PrestressedModal(pm) => (&exec.mesh, vtu_fields_from_modal(&pm.prestressed_modal)),
+        SimulationOutcome::Campbell(cb) => (&exec.mesh, vtu_fields_from_modal(&cb.base_modal)),
         SimulationOutcome::Acoustic(ac) => (&exec.mesh, vtu_fields_from_acoustic(ac)),
         SimulationOutcome::PortStiffness(ps) => (&exec.mesh, vtu_fields_from_port_stiffness(ps)),
         SimulationOutcome::Darcy(dr) => (&exec.mesh, vtu_fields_from_darcy(dr)),
@@ -2888,6 +3040,9 @@ pub fn executed_simulation_to_json(exec: &ExecutedSimulation) -> JsonValue {
         }
         SimulationOutcome::PrestressedModal(pm) => {
             prestressed_modal_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, pm)
+        }
+        SimulationOutcome::Campbell(cb) => {
+            campbell_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, cb)
         }
         SimulationOutcome::Acoustic(ac) => acoustic_result_to_json(&exec.spec.name, &exec.mesh, ac),
         SimulationOutcome::PortStiffness(ps) => {

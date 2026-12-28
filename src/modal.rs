@@ -415,6 +415,407 @@ pub fn solve_modal(mesh: &VolumeMesh, problem: &ModalProblem) -> Result<ModalRes
     )
 }
 
+/// One speed slice in a 3D Rotordynamics Campbell Diagram sweep.
+#[derive(Debug, Clone)]
+pub struct CampbellSpeedPoint {
+    pub rpm: f64,
+    pub omega_rad_s: f64,
+    pub frequencies_hz: Vec<f64>,
+}
+
+/// Detected 1X or 2X synchronous critical speed intersection on the Campbell Diagram.
+#[derive(Debug, Clone)]
+pub struct CriticalSpeed {
+    pub mode_index: usize,
+    pub engine_order: u8,
+    pub critical_rpm: f64,
+    pub frequency_hz: f64,
+}
+
+/// Problem specification for 3D Rotordynamics Campbell Diagram & Critical Speed Analysis.
+#[derive(Debug, Clone)]
+pub struct CampbellProblem {
+    pub modal: ModalProblem,
+    pub axis: Vec3,
+    pub origin: Vec3,
+    pub rpm_min: f64,
+    pub rpm_max: f64,
+    pub steps: usize,
+    pub operating_rpm: Option<f64>,
+    pub include_stress_stiffening: bool,
+    pub include_spin_softening: bool,
+    pub preload_loads: Vec<StructuralLoad>,
+}
+
+impl CampbellProblem {
+    pub fn new(material: Material, num_modes: usize, axis: Vec3, rpm_max: f64) -> Self {
+        Self {
+            modal: ModalProblem::new(material, num_modes),
+            axis,
+            origin: Vec3::ZERO,
+            rpm_min: 0.0,
+            rpm_max,
+            steps: 6,
+            operating_rpm: None,
+            include_stress_stiffening: true,
+            include_spin_softening: true,
+            preload_loads: Vec::new(),
+        }
+    }
+}
+
+/// Complete 3D Rotordynamics Campbell Diagram & Critical Speed Separation Margin Report.
+#[derive(Debug, Clone)]
+pub struct CampbellResult {
+    pub axis: Vec3,
+    pub origin: Vec3,
+    pub rpm_min: f64,
+    pub rpm_max: f64,
+    pub operating_rpm: Option<f64>,
+    pub speed_points: Vec<CampbellSpeedPoint>,
+    pub critical_speeds: Vec<CriticalSpeed>,
+    pub min_separation_margin_pct: Option<f64>,
+    pub nearest_critical_rpm: Option<f64>,
+    pub nearest_critical_order: Option<u8>,
+    pub critical_speed_risk: bool,
+    pub base_modal: ModalResult,
+    pub total_mass_kg: f64,
+    pub total_time_ms: f64,
+}
+
+#[inline(never)]
+fn assemble_geometric_stiffness_csr(
+    mesh: &VolumeMesh,
+    elem_stresses: &[crate::math::StressTensor],
+) -> Result<CsrMatrix> {
+    let n_dof = 3 * mesh.num_nodes();
+    let mut kg_builder = TripletBuilder::with_capacity(n_dof, n_dof, mesh.num_elements() * 128);
+    for (ei, elem) in mesh.elements.iter().enumerate() {
+        let kg = element_geometric_stiffness(elem, &mesh.nodes, &elem_stresses[ei])?;
+        let en = elem.nodes();
+        let dim = 3 * en.len();
+        for (a, &na) in en.iter().enumerate() {
+            for (b, &nb) in en.iter().enumerate() {
+                for ia in 0..3 {
+                    for ib in 0..3 {
+                        let v = kg[(3 * a + ia) * dim + (3 * b + ib)];
+                        if v != 0.0 {
+                            kg_builder.add(3 * na + ia, 3 * nb + ib, v);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(kg_builder.build_csr())
+}
+
+/// Build exact 3D spin-softening matrix M_perp from scalar-block mass matrix M and unit spin axis a:
+///   (M_perp)_{ab} = m_{ab} * (I_3 - a * a^T)
+#[inline(never)]
+fn assemble_spin_softening_mass(m_full: &CsrMatrix, axis_unit: Vec3) -> CsrMatrix {
+    let n_dof = m_full.nrows;
+    let a = axis_unit.to_array();
+    let mut p_perp = [[0.0; 3]; 3];
+    for i in 0..3 {
+        for j in 0..3 {
+            p_perp[i][j] = (if i == j { 1.0 } else { 0.0 }) - a[i] * a[j];
+        }
+    }
+    let mut bld = TripletBuilder::with_capacity(n_dof, n_dof, m_full.nnz());
+    for node_a in 0..(n_dof / 3) {
+        let r0 = 3 * node_a;
+        let rng = m_full.row_ptr[r0]..m_full.row_ptr[r0 + 1];
+        for (&col, &m_ab) in m_full.col_idx[rng.clone()]
+            .iter()
+            .zip(m_full.values[rng].iter())
+        {
+            if col % 3 != 0 || m_ab == 0.0 {
+                continue;
+            }
+            let c0 = col;
+            for (i, row_p) in p_perp.iter().enumerate() {
+                for (j, &pij) in row_p.iter().enumerate() {
+                    let v = m_ab * pij;
+                    if v.abs() > 1e-30 {
+                        bld.add(r0 + i, c0 + j, v);
+                    }
+                }
+            }
+        }
+    }
+    bld.build_csr()
+}
+
+/// Solve 3D Rotordynamics Campbell Diagram `(K_0 + (Omega/Omega_ref)^2 K_G - Omega^2 M_perp) phi = omega^2 M phi`
+/// with ONE reference centrifugal prestress solve, exact Southwell-quadratic 1X/2X critical speed crossings,
+/// and API 617 +-15% separation margin auditing.
+#[inline(never)]
+pub fn solve_campbell(mesh: &VolumeMesh, problem: &CampbellProblem) -> Result<CampbellResult> {
+    mesh.validate_materials(&problem.modal.material)?;
+    if !(problem.rpm_min.is_finite()
+        && problem.rpm_max.is_finite()
+        && problem.rpm_min >= 0.0
+        && problem.rpm_max > problem.rpm_min)
+    {
+        return Err(VoigtError::inv(
+            "Campbell diagram requires finite 0 <= rpm_min < rpm_max",
+        ));
+    }
+    let axis_unit = problem.axis.normalized();
+    if axis_unit.norm() < 0.5 {
+        return Err(VoigtError::inv("Campbell spin axis cannot be zero"));
+    }
+
+    let t_total = Timer::now();
+    let t_asm = Timer::now();
+    let (k_struct, _vol) = assemble_structural_stiffness(
+        mesh,
+        &problem.modal.material,
+        problem.modal.incompatible_modes,
+        None,
+    )?;
+    let (k_found, found_dofs, _) = assemble_foundation_stiffness(mesh, &problem.modal.foundations)?;
+    let k0_full = if problem.modal.foundations.is_empty() {
+        k_struct
+    } else {
+        k_struct.add_scaled(1.0, &k_found, 1.0)
+    };
+    let (m_full, total_mass) = assemble_structural_mass(
+        mesh,
+        &problem.modal.material,
+        problem.modal.lumped_mass,
+        &problem.modal.point_masses,
+    )?;
+
+    // ONE reference centrifugal static solve at omega_ref to obtain K_G(omega_ref)!
+    let omega_ref = (problem.rpm_max * std::f64::consts::TAU / 60.0).max(100.0);
+    let kg_ref_opt = if problem.include_stress_stiffening {
+        let mut st_prob = StaticProblem::new(problem.modal.material.clone());
+        st_prob.constraints = problem.modal.constraints.clone();
+        st_prob.foundations = problem.modal.foundations.clone();
+        st_prob.loads = problem.preload_loads.clone();
+        st_prob.loads.push(StructuralLoad::Centrifugal {
+            omega_rad_s: omega_ref,
+            axis: axis_unit,
+            origin: problem.origin,
+        });
+        st_prob.incompatible_modes = problem.modal.incompatible_modes;
+        let ref_static = solve_static(mesh, &st_prob)?;
+        Some(assemble_geometric_stiffness_csr(
+            mesh,
+            &ref_static.element_stresses,
+        )?)
+    } else {
+        None
+    };
+
+    let m_perp_opt = if problem.include_spin_softening {
+        Some(assemble_spin_softening_mass(&m_full, axis_unit))
+    } else {
+        None
+    };
+    let asm_ms = t_asm.elapsed_ms();
+
+    // Free-DOF index map for fast shifted eigen-solves across all speed points
+    let n_dof = 3 * mesh.num_nodes();
+    let mut is_fixed = vec![false; n_dof];
+    for c in &problem.modal.constraints {
+        for ax in 0..3 {
+            if c.mask[ax] {
+                is_fixed[3 * c.node + ax] = true;
+            }
+        }
+    }
+    let mut dof_to_free = vec![None; n_dof];
+    let mut n_free = 0usize;
+    for (dof, &fix) in is_fixed.iter().enumerate() {
+        if !fix {
+            dof_to_free[dof] = Some(n_free);
+            n_free += 1;
+        }
+    }
+    if n_free == 0 {
+        return Err(VoigtError::inv("Campbell analysis has 0 free DOFs"));
+    }
+    let req_modes = problem.modal.num_modes.min(n_free).max(1);
+    let m_ff = extract_free_submatrix(&m_full, &dof_to_free, n_free);
+
+    let n_steps = problem.steps.max(2);
+    let mut speed_points = Vec::with_capacity(n_steps + 1);
+    let mut base_modal_opt = None;
+
+    for s_idx in 0..=n_steps {
+        let frac = s_idx as f64 / n_steps as f64;
+        let rpm = problem.rpm_min + frac * (problem.rpm_max - problem.rpm_min);
+        let omega = rpm * std::f64::consts::TAU / 60.0;
+        let omega2 = omega * omega;
+
+        let mut k_eff = k0_full.clone();
+        if let Some(ref kg_ref) = kg_ref_opt {
+            let scale = (omega / omega_ref) * (omega / omega_ref);
+            if scale > 0.0 {
+                k_eff = k_eff.add_scaled(1.0, kg_ref, scale);
+            }
+        }
+        if let Some(ref mp) = m_perp_opt {
+            if omega2 > 0.0 {
+                k_eff = k_eff.add_scaled(1.0, mp, -omega2);
+            }
+        }
+
+        if s_idx == 0 {
+            let bm = solve_modal_with_matrices(
+                mesh,
+                &problem.modal,
+                &k_eff,
+                &m_full,
+                &found_dofs,
+                total_mass,
+                asm_ms,
+            )?;
+            let freqs: Vec<f64> = bm.modes.iter().map(|m| m.frequency_hz).collect();
+            speed_points.push(CampbellSpeedPoint {
+                rpm,
+                omega_rad_s: omega,
+                frequencies_hz: freqs,
+            });
+            base_modal_opt = Some(bm);
+        } else {
+            // Positive spectral shift guarantees SPD K_shifted even near/past spin-softening divergence!
+            let shift = if problem.include_spin_softening && omega2 > 0.0 {
+                1.5 * omega2
+            } else {
+                0.0
+            };
+            let k_shifted_full = if shift > 0.0 {
+                k_eff.add_scaled(1.0, &m_full, shift)
+            } else {
+                k_eff
+            };
+            let k_ff = extract_free_submatrix(&k_shifted_full, &dof_to_free, n_free);
+            let (evals_shifted, _, _) = solve_spd_bathe_subspace(
+                &k_ff,
+                &m_ff,
+                req_modes,
+                problem.modal.tol,
+                problem.modal.max_iters,
+            )?;
+            let freqs: Vec<f64> = evals_shifted
+                .iter()
+                .take(req_modes)
+                .map(|&lam| (lam - shift).max(0.0).sqrt() / std::f64::consts::TAU)
+                .collect();
+            speed_points.push(CampbellSpeedPoint {
+                rpm,
+                omega_rad_s: omega,
+                frequencies_hz: freqs,
+            });
+        }
+    }
+
+    // Exact Southwell-quadratic intersection with 1X (f = RPM/60) & 2X (f = 2*RPM/60) excitation rays
+    let mut critical_speeds = Vec::new();
+    for mode_k in 0..req_modes {
+        for &order in &[1u8, 2u8] {
+            let slope = order as f64 / 60.0;
+            let slope2 = slope * slope;
+            for w in speed_points.windows(2) {
+                let (ra, rb) = (w[0].rpm, w[1].rpm);
+                let (fa, fb) = (
+                    w[0].frequencies_hz.get(mode_k).copied().unwrap_or(0.0),
+                    w[1].frequencies_hz.get(mode_k).copied().unwrap_or(0.0),
+                );
+                let ga = fa - slope * ra;
+                let gb = fb - slope * rb;
+                if ga.abs() < 1e-12 && ra > 0.0 {
+                    critical_speeds.push(CriticalSpeed {
+                        mode_index: mode_k + 1,
+                        engine_order: order,
+                        critical_rpm: ra,
+                        frequency_hz: fa,
+                    });
+                    break;
+                }
+                if ga * gb <= 0.0 && (ga - gb).abs() > 1e-12 {
+                    // Exact Southwell f^2(r^2) linear interpolation: exact when omega^2 = omega0^2 + c*Omega^2!
+                    let dr2 = rb * rb - ra * ra;
+                    let s_quad = if dr2 > 1e-12 {
+                        (fb * fb - fa * fa) / dr2
+                    } else {
+                        0.0
+                    };
+                    let denom = slope2 - s_quad;
+                    let rpm_c = if denom.abs() > 1e-18 {
+                        let r2 = (fa * fa - s_quad * ra * ra) / denom;
+                        if r2 >= ra * ra - 1e-6 && r2 <= rb * rb + 1e-6 {
+                            r2.max(0.0).sqrt().clamp(ra, rb)
+                        } else {
+                            ra + (ga / (ga - gb)) * (rb - ra)
+                        }
+                    } else {
+                        ra + (ga / (ga - gb)) * (rb - ra)
+                    };
+                    if rpm_c > 1e-6 {
+                        critical_speeds.push(CriticalSpeed {
+                            mode_index: mode_k + 1,
+                            engine_order: order,
+                            critical_rpm: rpm_c,
+                            frequency_hz: slope * rpm_c,
+                        });
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    crate::math::compact_sort_by(&mut critical_speeds, |a, b| {
+        a.critical_rpm.total_cmp(&b.critical_rpm)
+    });
+
+    let (min_separation_margin_pct, nearest_critical_rpm, nearest_critical_order, critical_speed_risk) =
+        if let Some(op_rpm) = problem.operating_rpm.filter(|&r| r > 1e-6) {
+            let mut best_margin = f64::INFINITY;
+            let mut best_rpm = None;
+            let mut best_ord = None;
+            for cs in &critical_speeds {
+                let m = ((op_rpm - cs.critical_rpm).abs() / op_rpm) * 100.0;
+                if m < best_margin {
+                    best_margin = m;
+                    best_rpm = Some(cs.critical_rpm);
+                    best_ord = Some(cs.engine_order);
+                }
+            }
+            if best_rpm.is_some() {
+                (Some(best_margin), best_rpm, best_ord, best_margin < 15.0)
+            } else {
+                (None, None, None, false)
+            }
+        } else {
+            (None, None, None, false)
+        };
+
+    let base_modal = base_modal_opt
+        .ok_or_else(|| VoigtError::inv("Campbell sweep produced no base modal result"))?;
+
+    Ok(CampbellResult {
+        axis: axis_unit,
+        origin: problem.origin,
+        rpm_min: problem.rpm_min,
+        rpm_max: problem.rpm_max,
+        operating_rpm: problem.operating_rpm,
+        speed_points,
+        critical_speeds,
+        min_separation_margin_pct,
+        nearest_critical_rpm,
+        nearest_critical_order,
+        critical_speed_risk,
+        base_modal,
+        total_mass_kg: total_mass,
+        total_time_ms: t_total.elapsed_ms(),
+    })
+}
+
 /// Solve 3D Pre-Stressed / Stress-Stiffened Modal Analysis:
 /// 1) Solve static preload -> stress field `sigma_0`;
 /// 2) Assemble geometric stress-stiffness `K_sigma(sigma_0)`;
@@ -425,9 +826,6 @@ pub fn solve_prestressed_modal(
 ) -> Result<PrestressedModalResult> {
     mesh.validate_materials(&problem.modal.material)?;
     let t_total = Timer::now();
-    let n_nodes = mesh.num_nodes();
-    let n_dof = 3 * n_nodes;
-
     // 1. Solve static preload state
     let mut static_prob = StaticProblem::new(problem.modal.material.clone());
     static_prob.constraints = problem.modal.constraints.clone();
@@ -458,25 +856,7 @@ pub fn solve_prestressed_modal(
         &problem.modal.point_masses,
     )?;
 
-    let mut kg_builder = TripletBuilder::with_capacity(n_dof, n_dof, mesh.num_elements() * 128);
-    for (ei, elem) in mesh.elements.iter().enumerate() {
-        let kg = element_geometric_stiffness(elem, &mesh.nodes, &preload_static.element_stresses[ei])?;
-        let en = elem.nodes();
-        let dim = 3 * en.len();
-        for (a, &na) in en.iter().enumerate() {
-            for (b, &nb) in en.iter().enumerate() {
-                for ia in 0..3 {
-                    for ib in 0..3 {
-                        let v = kg[(3 * a + ia) * dim + (3 * b + ib)];
-                        if v != 0.0 {
-                            kg_builder.add(3 * na + ia, 3 * nb + ib, v);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    let kg_full = kg_builder.build_csr();
+    let kg_full = assemble_geometric_stiffness_csr(mesh, &preload_static.element_stresses)?;
     let k_eff_full = k0_full.add_scaled(1.0, &kg_full, 1.0);
     let asm_ms = t_asm.elapsed_ms();
 

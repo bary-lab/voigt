@@ -5,12 +5,12 @@ use crate::dsl::{
 };
 use crate::dynamics::TransientDynamicResult;
 use crate::export::{
-    acoustic_summary_json, adaptive_history_json, creep_summary_json, darcy_summary_json,
-    electro_thermal_summary_json, fatigue_summary_json, fracture_result_to_json,
-    hertz_result_to_json, hyperelastic_summary_json, laminate_audit_to_json,
-    material_regions_json, param_optimize_summary_json, piezo_summary_json,
-    poroelastic_summary_json, port_stiffness_summary_json, psd_fatigue_summary_json,
-    response_spectrum_summary_json, thermal_shock_summary_json,
+    acoustic_summary_json, adaptive_history_json, campbell_summary_json, creep_summary_json,
+    darcy_summary_json, electro_thermal_summary_json, fatigue_summary_json,
+    fracture_result_to_json, hertz_result_to_json, hyperelastic_summary_json,
+    laminate_audit_to_json, material_regions_json, param_optimize_summary_json,
+    piezo_summary_json, poroelastic_summary_json, port_stiffness_summary_json,
+    psd_fatigue_summary_json, response_spectrum_summary_json, thermal_shock_summary_json,
 };
 use crate::geometry::NamedHole;
 use crate::harmonic::{FatigueResult, FractureResult, HarmonicResult, HertzResult, evaluate_fatigue};
@@ -18,7 +18,7 @@ use crate::json::{JsonValue, j_bool, j_num, j_opt_r2, j_opt_r4, j_r2, j_r4, j_st
 use crate::material::{LaminateAudit, Material, builtin_materials};
 use crate::math::{Vec3, compact_sort_by, compact_sort_f64};
 use crate::mesh::VolumeMesh;
-use crate::modal::{AcousticResult, ModalResult, PrestressedModalResult};
+use crate::modal::{AcousticResult, CampbellResult, ModalResult, PrestressedModalResult};
 use crate::nonlinear::NonlinearStaticResult;
 use crate::piezo::PiezoResult;
 use crate::plastic::{CreepResult, PlasticResult};
@@ -162,6 +162,7 @@ pub struct EngineeringAudit {
     pub electro_thermal: Option<Box<ElectroThermalResult>>,
     pub hyperelastic: Option<Box<NonlinearStaticResult>>,
     pub acoustic: Option<Box<AcousticResult>>,
+    pub campbell: Option<Box<CampbellResult>>,
     pub port_stiffness: Option<Box<PortStiffnessResult>>,
     pub darcy_seepage: Option<Box<DarcyResult>>,
     pub poroelastic: Option<Box<PoroelasticResult>>,
@@ -217,6 +218,7 @@ impl EngineeringAudit {
             electro_thermal: None,
             hyperelastic: None,
             acoustic: None,
+            campbell: None,
             port_stiffness: None,
             darcy_seepage: None,
             poroelastic: None,
@@ -342,6 +344,9 @@ impl EngineeringAudit {
         }
         if let Some(ref ac) = self.acoustic {
             j_val(&mut m, "acoustic", acoustic_summary_json(ac));
+        }
+        if let Some(ref cb) = self.campbell {
+            j_val(&mut m, "campbell", campbell_summary_json(cb));
         }
         if let Some(ref ps) = self.port_stiffness {
             j_val(&mut m, "port_stiffness", port_stiffness_summary_json(ps));
@@ -593,6 +598,37 @@ pub fn audit_executed_simulation(exec: &ExecutedSimulation) -> EngineeringAudit 
                 _ => None,
             };
             audit_prestressed_modal(&exec.spec.name, &exec.material, pm, ex)
+        }
+        SimulationOutcome::Campbell(cb) => {
+            let mut a = EngineeringAudit::empty(&exec.spec.name, "rotordynamics_campbell");
+            a.first_natural_freq_hz = cb.base_modal.modes.first().map(|m| m.frequency_hz);
+            a.modal_mass_ratios_xyz = Some(cb.base_modal.cumulative_mass_ratios);
+            if cb.critical_speed_risk {
+                let margin = cb.min_separation_margin_pct.unwrap_or(0.0);
+                let crit_rpm = cb.nearest_critical_rpm.unwrap_or(0.0);
+                let ord = cb.nearest_critical_order.unwrap_or(1);
+                a.verdict = if margin < 5.0 {
+                    AuditVerdict::Fail
+                } else {
+                    AuditVerdict::Warning
+                };
+                a.score_0_100 = if margin < 5.0 { 30 } else { 65 };
+                prepend_rec(
+                    &mut a.recommendations,
+                    "CRITICAL_SPEED_PROXIMITY",
+                    if margin < 5.0 { "CRITICAL" } else { "RECOMMENDED" },
+                    format!(
+                        "Operating speed {:.0} RPM is within {:.1}% of {}X critical speed {:.0} RPM (< 15% API 617 margin)",
+                        cb.operating_rpm.unwrap_or(0.0),
+                        margin,
+                        ord,
+                        crit_rpm
+                    ),
+                    "Increase bearing/shaft stiffness, reduce overhung rotor mass, or shift operating speed outside the +-15% exclusion band.".into(),
+                );
+            }
+            a.campbell = Some(cb.clone());
+            a
         }
         SimulationOutcome::Acoustic(ac) => audit_acoustic(&exec.spec.name, ac),
         SimulationOutcome::PortStiffness(ps) => audit_port_stiffness(&exec.spec.name, ps),
@@ -2133,6 +2169,7 @@ fn outcome_mass_kg(exec: &ExecutedSimulation) -> f64 {
         SimulationOutcome::Piezo(pz) => pz.static_result.total_mass_kg,
         SimulationOutcome::Modal(md) => md.total_mass_kg,
         SimulationOutcome::PrestressedModal(pm) => pm.prestressed_modal.total_mass_kg,
+        SimulationOutcome::Campbell(cb) => cb.total_mass_kg,
         SimulationOutcome::Acoustic(ac) => ac.cavity_volume_m3 * 1.204,
         SimulationOutcome::PortStiffness(ps) => ps.total_mass_kg,
         SimulationOutcome::Darcy(dr) => dr.total_volume_m3 * 1000.0,

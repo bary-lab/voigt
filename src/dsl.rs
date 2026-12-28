@@ -18,9 +18,9 @@ use crate::math::Vec3;
 use crate::mesh::{BBox, ElementKind, VolumeMesh};
 use crate::mesher::{MesherConfig, mesh_parametric_part, mesh_trimesh, mesh_trimesh_clipped};
 use crate::modal::{
-    AcousticProblem, AcousticResult, ModalProblem, ModalResult, PointMass, PrestressedModalProblem,
-    PrestressedModalResult, acoustic_medium_speed, solve_acoustic_modes, solve_modal,
-    solve_prestressed_modal,
+    AcousticProblem, AcousticResult, CampbellProblem, CampbellResult, ModalProblem, ModalResult,
+    PointMass, PrestressedModalProblem, PrestressedModalResult, acoustic_medium_speed,
+    solve_acoustic_modes, solve_campbell, solve_modal, solve_prestressed_modal,
 };
 use crate::nonlinear::{
     ConstitutiveModel, NonlinearStaticConfig, NonlinearStaticProblem, NonlinearStaticResult,
@@ -117,6 +117,17 @@ pub enum SolveSpec {
     PrestressedModal {
         num_modes: usize,
         excitation_hz: Option<f64>,
+    },
+    Campbell {
+        axis: Vec3,
+        origin: Vec3,
+        rpm_min: f64,
+        rpm_max: f64,
+        steps: usize,
+        num_modes: usize,
+        operating_rpm: Option<f64>,
+        include_stress_stiffening: bool,
+        include_spin_softening: bool,
     },
     Acoustic {
         num_modes: usize,
@@ -431,6 +442,7 @@ pub enum SimulationOutcome {
     Piezo(Box<PiezoResult>),
     Modal(ModalResult),
     PrestressedModal(Box<PrestressedModalResult>),
+    Campbell(Box<CampbellResult>),
     Acoustic(Box<AcousticResult>),
     PortStiffness(Box<PortStiffnessResult>),
     Darcy(Box<DarcyResult>),
@@ -914,6 +926,10 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
                 }
                 "poroelastic" | "biot" | "consolidation" => {
                     solve = parse_poroelastic_spec(&args, line_no + 1)?;
+                    explicit_solve = true;
+                }
+                "campbell" | "rotordynamics" | "critical_speed" => {
+                    solve = parse_campbell_spec(&args, line_no + 1)?;
                     explicit_solve = true;
                 }
                 "piezo" | "piezoelectric" => {
@@ -2185,6 +2201,30 @@ fn run_solve_on_mesh(
             };
             SimulationOutcome::PrestressedModal(Box::new(solve_prestressed_modal(mesh, &prob)?))
         }
+        SolveSpec::Campbell {
+            axis,
+            origin,
+            rpm_min,
+            rpm_max,
+            steps,
+            num_modes,
+            operating_rpm,
+            include_stress_stiffening,
+            include_spin_softening,
+        } => {
+            let mut prob = CampbellProblem::new(material.clone(), *num_modes, *axis, *rpm_max);
+            prob.origin = *origin;
+            prob.rpm_min = *rpm_min;
+            prob.steps = *steps;
+            prob.operating_rpm = *operating_rpm;
+            prob.include_stress_stiffening = *include_stress_stiffening;
+            prob.include_spin_softening = *include_spin_softening;
+            prob.modal.constraints = constraints;
+            prob.modal.foundations = foundations;
+            prob.modal.point_masses = point_masses;
+            prob.preload_loads = struct_loads;
+            SimulationOutcome::Campbell(Box::new(solve_campbell(mesh, &prob)?))
+        }
         SolveSpec::Acoustic {
             num_modes,
             speed_of_sound_m_s,
@@ -3438,6 +3478,7 @@ fn parse_solve_expr(val: &str, params: &[DslParam], line_no: usize) -> Result<So
             }
             "darcy" | "seepage" | "porous" => parse_darcy_spec(&map, line_no),
             "poroelastic" | "biot" | "consolidation" => parse_poroelastic_spec(&map, line_no),
+            "campbell" | "rotordynamics" | "critical_speed" => parse_campbell_spec(&map, line_no),
             "optimize" | "param_optimize" | "size_optimize" => {
                 Ok(SolveSpec::ParamOptimize(parse_optimize_spec(&map, params, line_no)?))
             }
@@ -3628,6 +3669,44 @@ fn parse_piezo_spec(
         d15_override,
         eps_r_override,
         target_fos,
+    })
+}
+
+#[inline(never)]
+fn parse_campbell_spec(map: &ArgMap, line_no: usize) -> Result<SolveSpec> {
+    let axis = if let Some(ax_str) = map.get("axis") {
+        parse_vec3_expr(ax_str, line_no)?
+    } else {
+        Vec3::new(0.0, 0.0, 1.0)
+    };
+    let origin = if let Some(o_str) = map.get("origin").or_else(|| map.get("center")) {
+        parse_vec3_expr(o_str, line_no)?
+    } else {
+        Vec3::ZERO
+    };
+    let rpm_min = opt_arg_f64(map, "rpm_min|min_rpm", line_no)?.unwrap_or(0.0);
+    let rpm_max = opt_arg_f64(map, "rpm_max|max_rpm|rpm", line_no)?.unwrap_or(30_000.0);
+    let steps = opt_arg_f64(map, "steps|n", line_no)?.unwrap_or(6.0) as usize;
+    let num_modes = opt_arg_f64(map, "modes", line_no)?.unwrap_or(4.0) as usize;
+    let operating_rpm = opt_arg_f64(map, "operating_rpm|op_rpm|cruise_rpm", line_no)?;
+    let include_stress_stiffening = map
+        .get("stress_stiffening")
+        .map(|s| !s.eq_ignore_ascii_case("false") && s != "0")
+        .unwrap_or(true);
+    let include_spin_softening = map
+        .get("spin_softening")
+        .map(|s| !s.eq_ignore_ascii_case("false") && s != "0")
+        .unwrap_or(true);
+    Ok(SolveSpec::Campbell {
+        axis,
+        origin,
+        rpm_min: rpm_min.max(0.0),
+        rpm_max: rpm_max.max(rpm_min + 1.0),
+        steps: steps.max(2),
+        num_modes: num_modes.max(1),
+        operating_rpm,
+        include_stress_stiffening,
+        include_spin_softening,
     })
 }
 
@@ -4147,6 +4226,7 @@ pub fn inspect_dsl(dsl_text: &str, _base_dir: Option<&Path>) -> Result<DslDiagno
         SolveSpec::Piezo { .. } => "piezoelectric",
         SolveSpec::Modal { .. } => "modal",
         SolveSpec::PrestressedModal { .. } => "prestressed_modal",
+        SolveSpec::Campbell { .. } => "campbell",
         SolveSpec::Acoustic { .. } => "acoustic",
         SolveSpec::PortStiffness { .. } => "port_stiffness",
         SolveSpec::Darcy { .. } => "darcy_seepage",

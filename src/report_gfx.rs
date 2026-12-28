@@ -1893,6 +1893,15 @@ pub fn render_executed_png(
                 ex,
             )
         }
+        SimulationOutcome::Campbell(cb) => render_modal_gallery_png(
+            path,
+            &format!("{name} (CAMPBELL {:.0} RPM)", cb.rpm_max),
+            &exec.mesh,
+            &exec.material,
+            &cb.base_modal,
+            view,
+            cb.operating_rpm.map(|r| r / 60.0),
+        ),
         SimulationOutcome::Acoustic(ac) => {
             let p_field = ac
                 .modes

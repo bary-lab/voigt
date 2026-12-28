@@ -653,3 +653,21 @@
     - **Terzaghi (1925) 一维瞬态固结沉降曲线**：$T_v = 0.2$ 时 $U = 0.50312$ vs `0.50409`（误差 **`0.191%`**）、$T_v = 0.5$ 时 $U = 0.76472$ vs `0.76395`（误差 **`0.101%`**）、$T_v = 1.0$ 时 $U = 0.93141$ vs `0.93126`（误差 **`0.016%`**），全线远优于 `< 0.5%` 门禁；
     - 同步验证 `.vgt` DSL `solve: poroelastic(...)` + `wasm_api` + 零 CDN HTML5 + MCP `voigt_eval` 全链路贯通。
   - 全量验收：`#![forbid(unsafe_code)]`、`PRODUCTION_UNWRAP_EXPECT_COUNT=0`、全库 **0 `HashMap`/`HashSet`**、唯一依赖 `flate2`、`cargo clippy --all-targets -- -D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings` 零警告、`wasm32-unknown-unknown` 零警告、`cargo test` **84/84 全绿**（33 unit + **45 项黄金解析基准里程碑** + 6 chaos）、`release-lite` **`1,124 KB`**（`1,151,056 bytes` / `1.098 MiB`，严格 `<= 1,130 KB` 目标与 `<= 1.15 MiB` 红线，`__DATA_CONST` 稳守 4 页 `64,880 B`）、`release` **`1.63 MiB`**（`1,709,392 bytes`）。
+
+
+
+## v3.6.26 — 3D 旋转机械转子动力学坎贝尔图与临界转速求解器（`solve: campbell(...)`：离心刚化 + 旋转软化 + 1X/2X 临界转速 + API 617 隔离裕度审计，第 46 项黄金解析基准）
+- **一次参考离心求解全转速扫描坎贝尔图引擎（`src/modal.rs`）**：
+  - 抽离共享几何应力刚度装配函数 `assemble_geometric_stiffness_csr`，利用线弹性缩放律 $\mathbf{K}_G(\Omega) = (\Omega/\Omega_{\text{ref}})^2 \mathbf{K}_G(\Omega_{\text{ref}})$，仅执行**一次**参考高速离心静态求解即可全转速扫描；
+  - 新增精确 3D **旋转软化矩阵（Spin-Softening）** `assemble_spin_softening_mass`：在一致质量矩阵的每个 $3\times 3$ 节点块上施加垂直于旋转轴 $\hat{\mathbf{a}}$ 的平面投影 $(\mathbf{I}_3 - \hat{\mathbf{a}}\hat{\mathbf{a}}^T)$，精确求解旋转特征方程 $\bigl(\mathbf{K} + \mathbf{K}_G(\Omega) - \Omega^2\mathbf{M}_\perp\bigr)\boldsymbol{\phi}_k = \omega_k^2\mathbf{M}\boldsymbol{\phi}_k$（配合正向频移 $+1.5\Omega^2\mathbf{M}$ 鲁棒跨越旋转软化屈曲临界点）；
+  - 新增 `CampbellSpeedPoint`、`CriticalSpeed`、`CampbellProblem`、`CampbellResult` 与 `solve_campbell`：在 `[rpm_min, rpm_max]` 扫描各档转速，按精确 Southwell 二次律（$f^2$ 关于 $\text{RPM}^2$ 分段线性插值）定位各阶模态与 **1X 同步不平衡激励线**（$f = \text{RPM}/60$）及 **2X 倍频激励线**（$f = 2\cdot\text{RPM}/60$）的全部交点 `critical_rpms`；
+  - 若指定运行转速 `operating_rpm`，计算相对最近临界转速的最小隔离裕度 `min_separation_margin_pct`，按 API 617 / 航空标准落入 $\pm 15\%$ 共振危险带时自动触发 **`CRITICAL_SPEED_PROXIMITY`** 工程审计建议（`< 5%` 标记 `Fail`，`5%..15%` 标记 `Warning`）。
+- **`.vgt` DSL 与全栈贯通（`src/dsl.rs`, `src/export.rs`, `src/audit.rs`, `src/report_gfx.rs`, `src/main.rs`）**：
+  - 新增 `solve: campbell(axis=[0,0,1], origin=[...], rpm_min=0, rpm_max=30000, steps=6, modes=4, operating_rpm=...)`（同时兼容独立 `campbell(...)` 块声明），完整贯通 JSON（`campbell` 含 `speed_points`、`critical_rpms`、`min_separation_margin_pct`）、CLI、VTU、2.5K QHD PNG、零 CDN HTML5 查看器（内嵌 `build_campbell_svg` 坎贝尔频速曲线 + 1X/2X 激励射线与红色临界转速标点 SVG）、`eval` 审计、MCP 与 `wasm_api`。
+- **第 46 项黄金解析基准与 85/85 全红线验收**：
+  - 新增 `golden_rotordynamics_campbell_critical_speed`：
+    - **旋转软化（Spin-Softening）精确解析基准**（弹性支撑 3D 钢块）：零速基准 $f_0 = 39.789\,\text{Hz}$，在 `1500 RPM` 下 $f_{\text{eff}} = 30.9538\,\text{Hz}$ vs 精确解 $\sqrt{\omega_0^2 - \Omega^2}/(2\pi) = 30.9538\,\text{Hz}$（误差 **`0.0000%`**），1X 临界转速 `1688.09 RPM` vs 精确 $60 f_0 / \sqrt{2} = 1688.09\,\text{RPM}$（误差 **`0.0000%`**）；
+    - **高速旋转悬臂叶片 Southwell 离心刚化与 2X 临界转速基准**（`0..12,000 RPM`）：挥舞一阶频率由 `82.17 Hz` 刚化至 `228.94 Hz`，测得精确 Southwell 系数 $\alpha_S = \mathbf{1.1415}$（经典等截面悬臂叶片理论值 `~1.19`），2X 临界转速 `2940.36 RPM` 处直接 FEA 复算偏差仅 **`0.0271%`**；
+    - **高速旋转转轴 1X 同步临界转速基准**：1X 临界转速 `6712.46 RPM`（`111.874 Hz`）与直接 FEA 复算 `111.874 Hz` 误差 **`0.0000%`**；
+    - 同步验证 `.vgt` DSL `solve: campbell(...)`、API 617 `CRITICAL_SPEED_PROXIMITY`（近临界触发 / 远临界清除）、`wasm_api`、零 CDN HTML5 内联 Campbell SVG 与 MCP `voigt_eval` 全链路贯通。
+  - 全量验收：`#![forbid(unsafe_code)]`、`PRODUCTION_UNWRAP_EXPECT_COUNT=0`、全库 **0 `HashMap`/`HashSet`**、唯一依赖 `flate2`、`cargo clippy --all-targets -- -D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings` 零警告、`wasm32-unknown-unknown` 零警告、`cargo test` **85/85 全绿**（33 unit + **46 项黄金解析基准** + 6 chaos）、`release-lite` **`1,140 KB`**（`1,167,664 bytes` / `1.114 MiB`，严格满足 `<= 1,145 KB` 目标与 `<= 1.15 MiB` 红线，`__DATA_CONST` 稳守 4 页 `65,080 B`）、`release` **`1.65 MiB`**（`1,725,936 bytes`）。

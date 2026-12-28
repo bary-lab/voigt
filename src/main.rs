@@ -381,6 +381,22 @@ fn run_cli() -> Result<()> {
                         );
                     }
                 }
+                SimulationOutcome::Campbell(cb) => {
+                    println!(
+                        "  [Campbell {:.0}..{:.0} RPM] {} speed pts | {} critical crossings ({:.1} ms)",
+                        cb.rpm_min,
+                        cb.rpm_max,
+                        cb.speed_points.len(),
+                        cb.critical_speeds.len(),
+                        cb.total_time_ms
+                    );
+                    for cs in &cb.critical_speeds {
+                        println!(
+                            "    Critical {}X Mode {}: {:.1} RPM ({:.2} Hz)",
+                            cs.engine_order, cs.mode_index, cs.critical_rpm, cs.frequency_hz
+                        );
+                    }
+                }
                 SimulationOutcome::Acoustic(ac) => {
                     println!(
                         "  [Acoustic Helmholtz] medium={} (c={:.1} m/s) | vol={:.4} m^3 | closed={} ({:.1} ms)",

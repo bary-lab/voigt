@@ -7126,3 +7126,211 @@ fn golden_3d_biot_poroelastic_and_terzaghi_consolidation() {
     assert!(!resp.contains("\"isError\":true"));
     assert!(resp.contains("poroelastic") && resp.contains("final_consolidation_degree"));
 }
+
+#[test]
+fn golden_rotordynamics_campbell_critical_speed() {
+    use voigt::dsl::{SimulationOutcome, execute_spec, parse_dsl};
+    use voigt::mcp::handle_mcp_message;
+    use voigt::modal::{CampbellProblem, solve_campbell};
+    use voigt::structural::{ElasticFoundation, NodeConstraint};
+    use voigt::wasm_api::{eval_dsl_json, export_html_viewer, solve_dsl_json};
+
+    // -------------------------------------------------------------------------
+    // Part 1: Exact Spin-Softening Benchmark — omega_eff(Omega) = sqrt(omega_0^2 - Omega^2)
+    //   Rigid steel block on soft Winkler shear springs in XY (fixed Z), spinning about Z:
+    //   f_0 ~ 40 Hz; at Omega = 0.5*omega_0 -> f_eff = f_0 * sqrt(0.75) exact!
+    //   Exact 1X critical speed: sqrt(f_0^2 - (RPM/60)^2) = RPM/60 => RPM_c = 60*f_0 / sqrt(2)!
+    // -------------------------------------------------------------------------
+    let steel = lookup_material("Steel_304").unwrap();
+    let block = VolumeMesh::structured_hex8_box(Vec3::ZERO, Vec3::new(0.10, 0.10, 0.05), 2, 2, 1);
+    let bot_faces = block.select_faces(|f| f.centroid.z.abs() < 1e-6 && f.normal.z < -0.5);
+    let mut prob_ss = CampbellProblem::new(steel.clone(), 2, Vec3::new(0.0, 0.0, 1.0), 3000.0);
+    prob_ss.origin = Vec3::new(0.05, 0.05, 0.025);
+    prob_ss.steps = 6; // 0, 500, 1000, 1500, 2000, 2500, 3000 RPM
+    prob_ss.include_stress_stiffening = false;
+    prob_ss.include_spin_softening = true;
+    // Soft tangential Winkler stiffness kt = 2.5e7 N/m^3 -> f_0 ~ 40 Hz (2400 RPM)
+    prob_ss
+        .modal
+        .foundations
+        .push(ElasticFoundation::new(bot_faces, 5.0e9, 2.5e7));
+    for ni in 0..block.num_nodes() {
+        prob_ss.modal.constraints.push(NodeConstraint::roller_z(ni));
+    }
+    let res_ss = solve_campbell(&block, &prob_ss).unwrap();
+    let f0 = res_ss.speed_points[0].frequencies_hz[0];
+    // Verify spin-softening at 1500 RPM (25 Hz < f0)
+    let sp_mid = &res_ss.speed_points[3]; // 1500 RPM
+    let f_spin_hz = sp_mid.rpm / 60.0;
+    let f_eff_exact = (f0 * f0 - f_spin_hz * f_spin_hz).sqrt();
+    let f_eff_fea = sp_mid.frequencies_hz[0];
+    let err_ss = (f_eff_fea - f_eff_exact).abs() / f_eff_exact;
+
+    let crit_1x = res_ss
+        .critical_speeds
+        .iter()
+        .find(|c| c.mode_index == 1 && c.engine_order == 1)
+        .expect("1X critical speed must be detected");
+    let rpm_c_exact = 60.0 * f0 / 2.0_f64.sqrt();
+    let err_rpm_c = (crit_1x.critical_rpm - rpm_c_exact).abs() / rpm_c_exact;
+    println!(
+        "[Campbell Spin-Softening] f0={:.3} Hz | @1500 RPM: f_eff={:.4} Hz (exact {:.4} Hz, err={:.4}%) | 1X RPM_c={:.2} (exact {:.2}, err={:.4}%)",
+        f0,
+        f_eff_fea,
+        f_eff_exact,
+        err_ss * 100.0,
+        crit_1x.critical_rpm,
+        rpm_c_exact,
+        err_rpm_c * 100.0
+    );
+    assert!(err_ss < 0.001, "Spin-softening frequency error {:.4}% >= 0.1%", err_ss * 100.0);
+    assert!(err_rpm_c < 0.001, "Spin-softening 1X critical RPM error {:.4}% >= 0.1%", err_rpm_c * 100.0);
+
+    // -------------------------------------------------------------------------
+    // Part 2: Southwell Rotating Cantilever Blade Centrifugal Stiffening (Al6061_T6)
+    //   Blade: L = 200 mm (along +X), width = 12 mm (Y), thickness = 4 mm (Z), spinning about Z
+    //   Flapwise mode (Z-bending): f1^2(Omega) = f1^2(0) + alpha_S * (Omega/2pi)^2, alpha_S ~ 1.19!
+    // -------------------------------------------------------------------------
+    let al = lookup_material("Al6061_T6").unwrap();
+    let blade = VolumeMesh::structured_hex8_box(Vec3::ZERO, Vec3::new(0.20, 0.012, 0.004), 16, 2, 1);
+    let mut prob_blade = CampbellProblem::new(al.clone(), 2, Vec3::new(0.0, 0.0, 1.0), 12_000.0);
+    prob_blade.steps = 6; // 0, 2000, 4000, 6000, 8000, 10000, 12000 RPM
+    for ni in blade.select_nodes(|_, p| p.x.abs() < 1e-9) {
+        prob_blade.modal.constraints.push(NodeConstraint::fixed_all(ni));
+    }
+    let res_blade = solve_campbell(&blade, &prob_blade).unwrap();
+    let f1_0 = res_blade.speed_points[0].frequencies_hz[0];
+    let f1_max = res_blade.speed_points.last().unwrap().frequencies_hz[0];
+    let omega_max_hz = 12_000.0 / 60.0;
+    let alpha_southwell = (f1_max * f1_max - f1_0 * f1_0) / (omega_max_hz * omega_max_hz);
+    println!(
+        "[Campbell Southwell Blade] f1(0)={:.2} Hz -> f1(12k RPM)={:.2} Hz | Southwell alpha_S={:.4} (classic uniform blade ~1.19)",
+        f1_0, f1_max, alpha_southwell
+    );
+    // Strict monotonic centrifugal stiffening across all speeds
+    for w in res_blade.speed_points.windows(2) {
+        assert!(
+            w[1].frequencies_hz[0] > w[0].frequencies_hz[0],
+            "Flapwise blade frequency must monotonically stiffen with RPM: {} -> {}",
+            w[0].frequencies_hz[0],
+            w[1].frequencies_hz[0]
+        );
+    }
+    assert!(
+        alpha_southwell > 1.0 && alpha_southwell < 1.35,
+        "Expected Southwell coefficient alpha_S in (1.0, 1.35), got {:.4}",
+        alpha_southwell
+    );
+
+    // Note: Because alpha_S = 1.1415 > 1.0, flapwise bending outruns 1X and crosses 2X!
+    // Verify 2X flapwise critical speed crossing directly against FEA at RPM_c!
+    let blade_crit_2x = res_blade
+        .critical_speeds
+        .iter()
+        .find(|c| c.mode_index == 1 && c.engine_order == 2)
+        .expect("Blade 2X critical speed expected within 0..12000 RPM");
+    let mut prob_chk2 = CampbellProblem::new(al.clone(), 1, Vec3::new(0.0, 0.0, 1.0), blade_crit_2x.critical_rpm);
+    prob_chk2.rpm_min = blade_crit_2x.critical_rpm * 0.9999;
+    prob_chk2.steps = 2;
+    prob_chk2.modal.constraints = prob_blade.modal.constraints.clone();
+    let chk2 = solve_campbell(&blade, &prob_chk2).unwrap();
+    let f1_at_2x = chk2.speed_points.last().unwrap().frequencies_hz[0];
+    let err_2x = (f1_at_2x - 2.0 * blade_crit_2x.critical_rpm / 60.0).abs() / f1_at_2x;
+    println!(
+        "[Campbell Blade 2X Crossing] RPM_c={:.2} (2X={:.3} Hz) vs direct FEA f1(RPM_c)={:.3} Hz (err={:.4}%)",
+        blade_crit_2x.critical_rpm,
+        2.0 * blade_crit_2x.critical_rpm / 60.0,
+        f1_at_2x,
+        err_2x * 100.0
+    );
+    assert!(
+        err_2x < 0.002,
+        "2X critical speed verification error {:.4}% >= 0.2%",
+        err_2x * 100.0
+    );
+
+    // -------------------------------------------------------------------------
+    // Part 3: Spinning Cantilever Rotor Shaft (1X Critical Speed + API 617 Margin Alert)
+    //   Shaft along +X spinning about its own X axis (axis=[1,0,0]) -> pure 1X crossing!
+    //   End-to-End `.vgt` DSL (`solve: campbell(...)`) + WASM + Zero-CDN HTML5 SVG + MCP
+    // -------------------------------------------------------------------------
+    let shaft = VolumeMesh::structured_hex8_box(Vec3::ZERO, Vec3::new(0.25, 0.012, 0.012), 16, 2, 2);
+    let mut prob_shaft = CampbellProblem::new(al.clone(), 2, Vec3::new(1.0, 0.0, 0.0), 15_000.0);
+    prob_shaft.origin = Vec3::new(0.0, 0.006, 0.006);
+    prob_shaft.steps = 6;
+    for ni in shaft.select_nodes(|_, p| p.x.abs() < 1e-9) {
+        prob_shaft.modal.constraints.push(NodeConstraint::fixed_all(ni));
+    }
+    let res_shaft = solve_campbell(&shaft, &prob_shaft).unwrap();
+    let shaft_crit_1x = res_shaft
+        .critical_speeds
+        .iter()
+        .find(|c| c.mode_index == 1 && c.engine_order == 1)
+        .expect("Spinning rotor shaft 1X critical speed expected within 0..15000 RPM");
+    let mut prob_s1 = CampbellProblem::new(al.clone(), 1, Vec3::new(1.0, 0.0, 0.0), shaft_crit_1x.critical_rpm);
+    prob_s1.origin = prob_shaft.origin;
+    prob_s1.rpm_min = shaft_crit_1x.critical_rpm * 0.9999;
+    prob_s1.steps = 2;
+    prob_s1.modal.constraints = prob_shaft.modal.constraints.clone();
+    let chk1 = solve_campbell(&shaft, &prob_s1).unwrap();
+    let f1_at_1x = chk1.speed_points.last().unwrap().frequencies_hz[0];
+    let err_1x = (f1_at_1x - shaft_crit_1x.critical_rpm / 60.0).abs() / f1_at_1x;
+    println!(
+        "[Campbell Shaft 1X Crossing] RPM_c={:.2} (1X={:.3} Hz) vs direct FEA f1(RPM_c)={:.3} Hz (err={:.4}%)",
+        shaft_crit_1x.critical_rpm,
+        shaft_crit_1x.critical_rpm / 60.0,
+        f1_at_1x,
+        err_1x * 100.0
+    );
+    assert!(
+        err_1x < 0.002,
+        "1X critical speed verification error {:.4}% >= 0.2%",
+        err_1x * 100.0
+    );
+
+    let near_rpm = (shaft_crit_1x.critical_rpm * 1.03).round();
+    let safe_rpm = 1200.0;
+    let dsl_near = format!(
+        r#"model "highspeed_spindle_campbell" {{
+  geometry: box(250mm, 12mm, 12mm)
+  mesh: hex8(size=12mm)
+  material: Al6061_T6
+  fix(face="left")
+  solve: campbell(axis=[1,0,0], origin=[0mm, 6mm, 6mm], rpm_max=15000, steps=6, modes=2, operating_rpm={near_rpm})
+}}"#
+    );
+    let exec = execute_spec(parse_dsl(&dsl_near).unwrap(), None).unwrap();
+    match &exec.outcome {
+        SimulationOutcome::Campbell(cb) => {
+            assert!(cb.critical_speed_risk, "Expected CRITICAL_SPEED_PROXIMITY within +-15%");
+            assert!(cb.min_separation_margin_pct.unwrap_or(100.0) < 15.0);
+        }
+        _ => panic!("Expected SimulationOutcome::Campbell"),
+    }
+
+    let s_json = solve_dsl_json(&dsl_near);
+    assert!(s_json.contains("\"ok\":true") && s_json.contains("\"campbell\""));
+    assert!(s_json.contains("\"critical_rpms\"") && s_json.contains("\"speed_points\""));
+
+    let e_near = eval_dsl_json(&dsl_near);
+    assert!(e_near.contains("\"ok\":true") && e_near.contains("CRITICAL_SPEED_PROXIMITY"));
+
+    let dsl_safe = dsl_near.replace(&format!("operating_rpm={near_rpm}"), &format!("operating_rpm={safe_rpm}"));
+    let e_safe = eval_dsl_json(&dsl_safe);
+    assert!(e_safe.contains("\"ok\":true") && !e_safe.contains("CRITICAL_SPEED_PROXIMITY"));
+
+    let html = export_html_viewer(&dsl_near).unwrap();
+    assert!(html.contains("Campbell Diagram") && html.contains("1X/2X"));
+    assert!(!html.contains("https://") && !html.contains("http://"));
+
+    let escaped = dsl_near
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n");
+    let req = format!(
+        r#"{{"jsonrpc":"2.0","id":260,"method":"tools/call","params":{{"name":"voigt_eval","arguments":{{"dsl":"{escaped}"}}}}}}"#
+    );
+    let resp = handle_mcp_message(&req).unwrap().to_json_string();
+    assert!(!resp.contains("\"isError\":true"));
+    assert!(resp.contains("campbell") && resp.contains("CRITICAL_SPEED_PROXIMITY"));
+}
