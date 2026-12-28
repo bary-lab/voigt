@@ -3146,3 +3146,226 @@ fn golden_prescribed_displacement_and_vgt_inspect() {
     assert!(stdout.contains("\"fatigue\": true"));
     assert!(stdout.contains("\"tokens\""));
 }
+
+#[test]
+fn golden_submodeling_and_bolt_joint_audit() {
+    use voigt::audit::{audit_bolt_joints, audit_executed_simulation};
+    use voigt::dsl::{DslStatement, SimulationOutcome, execute_spec, parse_dsl};
+    use voigt::geometry::NamedHole;
+    use voigt::structural::{
+        NodeConstraint, detect_submodel_cut_faces, sample_displacement_at_point, solve_submodel,
+    };
+    use voigt::wasm_api::{eval_dsl_json, solve_dsl_json};
+
+    // 1. Submodeling Patch-Test Exactness (HEX8 & TET10):
+    //    Global uniaxial tension bar [0, 0.50] x [0, 0.04] x [0, 0.04] under sigma_0 = 100 MPa.
+    //    Cut interior submodel [0.10, 0.30] x [0, 0.04] x [0, 0.04] with 2x finer mesh!
+    let (l, h, w) = (0.50_f64, 0.04_f64, 0.04_f64);
+    let sigma_0 = 100.0e6_f64;
+    let al = lookup_material("Al6061_T6").unwrap();
+
+    let g_hex = VolumeMesh::structured_hex8_box(Vec3::ZERO, Vec3::new(l, h, w), 5, 2, 2);
+    let s_hex = VolumeMesh::structured_hex8_box(
+        Vec3::new(0.10, 0.0, 0.0),
+        Vec3::new(0.30, h, w),
+        4,
+        4,
+        4,
+    );
+    let g_tet10 = VolumeMesh::structured_tet10_box(Vec3::ZERO, Vec3::new(l, h, w), 3, 1, 1);
+    let s_tet10 = VolumeMesh::structured_tet10_box(
+        Vec3::new(0.10, 0.0, 0.0),
+        Vec3::new(0.30, h, w),
+        2,
+        2,
+        2,
+    );
+
+    for (label, g_mesh, s_mesh) in [
+        ("HEX8", &g_hex, s_hex),
+        ("TET10", &g_tet10, s_tet10),
+    ] {
+        let left = g_mesh.select_nodes(|_, p| p.x.abs() < 1e-9);
+        let bottom = g_mesh.select_nodes(|_, p| p.y.abs() < 1e-9);
+        let back = g_mesh.select_nodes(|_, p| p.z.abs() < 1e-9);
+        let right_faces = g_mesh.select_faces(|f| (f.centroid.x - l).abs() < 1e-6 && f.normal.x > 0.5);
+
+        let mut g_prob = StaticProblem::new(al.clone());
+        for &n in &left {
+            g_prob.constraints.push(NodeConstraint::roller_x(n));
+        }
+        for &n in &bottom {
+            g_prob.constraints.push(NodeConstraint::roller_y(n));
+        }
+        for &n in &back {
+            g_prob.constraints.push(NodeConstraint::roller_z(n));
+        }
+        g_prob.loads.push(StructuralLoad::SurfaceTraction {
+            face_indices: right_faces,
+            traction: Vec3::new(sigma_0, 0.0, 0.0),
+        });
+        let g_res = solve_static(g_mesh, &g_prob).unwrap();
+
+        let cut_faces = detect_submodel_cut_faces(
+            g_mesh,
+            &s_mesh,
+            Vec3::new(0.10, 0.0, 0.0),
+            Vec3::new(0.30, h, w),
+        );
+        assert!(!cut_faces.is_empty(), "{label} cut_faces must not be empty");
+
+        let sub = solve_submodel(
+            g_mesh,
+            &g_res,
+            s_mesh,
+            al.clone(),
+            &cut_faces,
+            Vec::new(),
+            Vec::new(),
+        )
+        .unwrap();
+
+        // Check displacement reproduction at every single interior & boundary node of submodel!
+        let mut max_u_err = 0.0_f64;
+        let max_u_ref = g_res.max_displacement.max(1e-12);
+        for (ni, &pt) in sub.sub_mesh.nodes.iter().enumerate() {
+            let u_ref = sample_displacement_at_point(g_mesh, &g_res.raw_u, pt);
+            let err = (sub.static_result.displacements[ni] - u_ref).norm() / max_u_ref;
+            max_u_err = max_u_err.max(err);
+        }
+        let avg_sxx: f64 = sub
+            .static_result
+            .element_stresses
+            .iter()
+            .map(|s| s.voigt[0])
+            .sum::<f64>()
+            / sub.static_result.element_stresses.len() as f64;
+        let err_s = (avg_sxx - sigma_0).abs() / sigma_0;
+        println!(
+            "[Submodel Patch {label}] cut_nodes={} | u_err={:.5}% | sxx={:.4} MPa (exact 100.0000, err={:.5}%) | cut_mismatch={:.2e} m",
+            sub.cut_boundary_nodes,
+            max_u_err * 100.0,
+            avg_sxx * 1e-6,
+            err_s * 100.0,
+            sub.max_cut_disp_mismatch_m
+        );
+        assert!(max_u_err < 1e-4, "{label} submodel u err {:.5}% >= 0.01%", max_u_err * 100.0);
+        assert!(err_s < 1e-4, "{label} submodel stress err {:.5}% >= 0.01%", err_s * 100.0);
+        assert!(sub.max_cut_disp_mismatch_m < 1e-12);
+    }
+
+    // 2. Local Refinement Accuracy via `.vgt` DSL `submodel(box=[...], size=...)`:
+    //    Coarse cantilever beam root submodeled at 2x finer mesh -> ZZ error drops cleanly!
+    let dsl_sub = r#"model "cantilever_root_submodel" {
+  geometry: box(300mm, 40mm, 40mm)
+  mesh: hex8(size=20mm)
+  material: Al6061_T6
+  fix(face="left")
+  load(face="right", force=[0, -2500N, 0])
+  submodel(box=[0mm, 0mm, 0mm, 120mm, 40mm, 40mm], size=10mm)
+  solve: static(safety_factor=2.0)
+}"#;
+    let exec_sub = execute_spec(parse_dsl(dsl_sub).unwrap(), None).unwrap();
+    let global_zz = match &exec_sub.outcome {
+        SimulationOutcome::Static(r) => r.zz_error_pct,
+        _ => panic!("expected static outcome"),
+    };
+    let sm = exec_sub.submodel_result.as_ref().expect("submodel result present");
+    let local_zz = sm.static_result.zz_error_pct;
+    println!(
+        "[Submodel Refinement] global_elems={} global_ZZ={:.2}% -> sub_elems={} local_ZZ={:.2}% | cut_nodes={} mismatch={:.2e} m",
+        exec_sub.mesh.num_elements(),
+        global_zz,
+        sm.sub_mesh.num_elements(),
+        local_zz,
+        sm.cut_boundary_nodes,
+        sm.max_cut_disp_mismatch_m
+    );
+    assert!(sm.sub_mesh.num_elements() > exec_sub.mesh.num_elements());
+    assert!(
+        local_zz < global_zz,
+        "Expected local submodel ZZ error ({local_zz:.2}%) < global ZZ ({global_zz:.2}%)"
+    );
+    assert!(sm.max_cut_disp_mismatch_m < 1e-12);
+
+    let sub_json = solve_dsl_json(dsl_sub);
+    assert!(sub_json.contains("\"ok\":true"));
+    assert!(sub_json.contains("\"submodel\""));
+    assert!(sub_json.contains("\"submodel_zz_error_pct\""));
+
+    // 3. Bolt Joint Bearing & Double-Plane Shear Tear-Out Margin Audit (exact analytical + servo bracket DSL):
+    //    Lug plate [0, 0.10] x [0, 0.06] x [0, 0.01], hole D=12mm (R=6mm), t=10mm, center=(0.082, 0.030, 0.005)
+    //    Edge distance along +X load direction: e = 0.100 - 0.082 = 18.0 mm (e/D = 1.50 exact!)
+    //    Radial load F_x = 12,000 N ->
+    //      Bearing stress:  sigma_b = 12000 / (0.012 * 0.010) = 100.000 MPa (FoS = 276 / 100 = 2.7600)
+    //      Shear tear-out:  tau_so  = 12000 / (2 * (0.018 - 0.006) * 0.010) = 50.000 MPa
+    //                       tau_y   = 276 / sqrt(3) = 159.3487 MPa -> FoS = 3.1870
+    let lug_mesh = VolumeMesh::structured_hex8_box(Vec3::ZERO, Vec3::new(0.10, 0.06, 0.01), 2, 2, 1);
+    let lug_hole = NamedHole {
+        name: "pin_hole".into(),
+        center: Vec3::new(0.082, 0.030, 0.005),
+        axis: 'z',
+        radius: 0.006,
+        length: 0.010,
+    };
+    let stmts = vec![DslStatement::BearingLoad {
+        anchor: "pin_hole".into(),
+        force: Vec3::new(12_000.0, 0.0, 0.0),
+    }];
+    let bj_list = audit_bolt_joints(&lug_mesh, &al, &[lug_hole], &stmts, &[], 2.0);
+    assert_eq!(bj_list.len(), 1);
+    let bj = &bj_list[0];
+    let sb_exact = 100.0_f64;
+    let tso_exact = 50.0_f64;
+    let fos_b_exact = 276.0 / sb_exact;
+    let fos_so_exact = (276.0 / 3.0_f64.sqrt()) / tso_exact;
+    assert!((bj.bearing_stress_mpa - sb_exact).abs() / sb_exact < 1e-4);
+    assert!((bj.bearing_fos - fos_b_exact).abs() / fos_b_exact < 1e-4);
+    assert!((bj.tearout_shear_stress_mpa - tso_exact).abs() / tso_exact < 1e-4);
+    assert!((bj.tearout_fos - fos_so_exact).abs() / fos_so_exact < 1e-4);
+    assert!((bj.edge_ratio_e_over_d - 1.5).abs() < 1e-6);
+    assert!(bj.passes);
+
+    // End-to-end eval JSON on cnc_servo_bracket with named bolt holes (top_hole has axis='y',
+    // so force=[2400N, 0, 0] applies a pure 2400 N radial bearing/tear-out load toward the nose edge)!
+    let dsl_bracket = r#"model "servo_bolt_audit" {
+  geometry: part("cnc_servo_bracket")
+  mesh: hex8(size=8.0mm)
+  material: Al6061_T6
+  fix(face="left")
+  bearing_load(face="top_hole", force=[2400N, 0, 0])
+  solve: static(safety_factor=2.0)
+}"#;
+    let exec_br = execute_spec(parse_dsl(dsl_bracket).unwrap(), None).unwrap();
+    let audit_br = audit_executed_simulation(&exec_br);
+    assert!(
+        !audit_br.bolt_joints.is_empty(),
+        "Expected named holes on cnc_servo_bracket to populate bolt_joints"
+    );
+    let top_bj = audit_br
+        .bolt_joints
+        .iter()
+        .find(|b| b.hole_name == "top_hole")
+        .expect("top_hole audited");
+    assert!((top_bj.radial_load_n - 2400.0).abs() < 1e-3);
+    assert!(top_bj.bearing_stress_mpa > 1.0);
+    assert!(top_bj.tearout_shear_stress_mpa > 1.0);
+
+    let eval_json = eval_dsl_json(dsl_bracket);
+    assert!(eval_json.contains("\"ok\":true"));
+    assert!(eval_json.contains("\"bolt_joints\""));
+    assert!(eval_json.contains("\"bearing_fos\""));
+    assert!(eval_json.contains("\"tearout_fos\""));
+    println!(
+        "[Bolt Audit] lug bearing={:.2} MPa (FoS {:.2}x) tearout={:.2} MPa (FoS {:.2}x) e/D={:.2} | bracket top_hole bearing={:.2} MPa FoS={:.2}x tearout={:.2} MPa FoS={:.2}x",
+        bj.bearing_stress_mpa,
+        bj.bearing_fos,
+        bj.tearout_shear_stress_mpa,
+        bj.tearout_fos,
+        bj.edge_ratio_e_over_d,
+        top_bj.bearing_stress_mpa,
+        top_bj.bearing_fos,
+        top_bj.tearout_shear_stress_mpa,
+        top_bj.tearout_fos
+    );
+}

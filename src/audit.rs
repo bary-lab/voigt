@@ -1,7 +1,8 @@
 use std::collections::BTreeMap;
 
-use crate::dsl::{AdaptiveStep, ExecutedSimulation, SimulationOutcome, SolveSpec};
+use crate::dsl::{AdaptiveStep, DslStatement, ExecutedSimulation, SimulationOutcome, SolveSpec};
 use crate::dynamics::TransientDynamicResult;
+use crate::geometry::NamedHole;
 use crate::harmonic::{FatigueResult, HarmonicResult, evaluate_fatigue};
 use crate::json::JsonValue;
 use crate::material::{Material, builtin_materials};
@@ -57,6 +58,22 @@ pub struct RedesignAction {
     pub quantitative_detail: String,
 }
 
+/// Aerospace / mechanical bolt-joint bearing and double-plane shear tear-out margin audit.
+#[derive(Debug, Clone)]
+pub struct BoltJointAudit {
+    pub hole_name: String,
+    pub diameter_mm: f64,
+    pub thickness_mm: f64,
+    pub min_edge_distance_mm: f64,
+    pub edge_ratio_e_over_d: f64,
+    pub radial_load_n: f64,
+    pub bearing_stress_mpa: f64,
+    pub bearing_fos: f64,
+    pub tearout_shear_stress_mpa: f64,
+    pub tearout_fos: f64,
+    pub passes: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct EngineeringAudit {
     pub model_name: String,
@@ -86,6 +103,7 @@ pub struct EngineeringAudit {
     pub equilibrium_moment_residual_nm: Option<f64>,
     pub governing_loadcase: Option<String>,
     pub stress_linearization: Vec<StressLinearizationResult>,
+    pub bolt_joints: Vec<BoltJointAudit>,
     pub hotspots: Vec<HotspotInfo>,
     pub recommendations: Vec<RedesignAction>,
     pub material_alternatives: Vec<MaterialAlternative>,
@@ -246,6 +264,40 @@ impl EngineeringAudit {
                 .collect();
             m.insert("stress_linearization".into(), JsonValue::Array(scls));
         }
+        if !self.bolt_joints.is_empty() {
+            let bjs: Vec<JsonValue> = self
+                .bolt_joints
+                .iter()
+                .map(|b| {
+                    let mut bm = BTreeMap::new();
+                    bm.insert("hole".into(), JsonValue::String(b.hole_name.clone()));
+                    bm.insert("diameter_mm".into(), JsonValue::Number(r2(b.diameter_mm)));
+                    bm.insert("thickness_mm".into(), JsonValue::Number(r2(b.thickness_mm)));
+                    bm.insert(
+                        "edge_distance_mm".into(),
+                        JsonValue::Number(r2(b.min_edge_distance_mm)),
+                    );
+                    bm.insert(
+                        "edge_ratio_e_over_d".into(),
+                        JsonValue::Number(r2(b.edge_ratio_e_over_d)),
+                    );
+                    bm.insert("radial_load_n".into(), JsonValue::Number(r2(b.radial_load_n)));
+                    bm.insert(
+                        "bearing_stress_mpa".into(),
+                        JsonValue::Number(r4(b.bearing_stress_mpa)),
+                    );
+                    bm.insert("bearing_fos".into(), JsonValue::Number(r4(b.bearing_fos)));
+                    bm.insert(
+                        "tearout_shear_stress_mpa".into(),
+                        JsonValue::Number(r4(b.tearout_shear_stress_mpa)),
+                    );
+                    bm.insert("tearout_fos".into(), JsonValue::Number(r4(b.tearout_fos)));
+                    bm.insert("passes".into(), JsonValue::Bool(b.passes));
+                    JsonValue::Object(bm)
+                })
+                .collect();
+            m.insert("bolt_joints".into(), JsonValue::Array(bjs));
+        }
 
         let hs: Vec<JsonValue> = self
             .hotspots
@@ -397,6 +449,56 @@ pub fn audit_executed_simulation(exec: &ExecutedSimulation) -> EngineeringAudit 
     };
     audit.adaptive_history = exec.adaptive_history.clone();
     audit.stress_linearization = exec.scl_results.clone();
+    audit.bolt_joints = audit_bolt_joints(
+        &exec.mesh,
+        &exec.material,
+        &exec.holes,
+        &exec.spec.statements,
+        &audit.reactions,
+        audit.target_safety_factor,
+    );
+    for bj in &audit.bolt_joints {
+        if bj.radial_load_n > 1e-6 && !bj.passes {
+            if bj.bearing_fos < 1.0 || bj.tearout_fos < 1.0 {
+                audit.verdict = AuditVerdict::Fail;
+                audit.score_0_100 = audit.score_0_100.min(35);
+            } else if audit.verdict == AuditVerdict::Pass {
+                audit.verdict = AuditVerdict::Warning;
+                audit.score_0_100 = audit.score_0_100.min(72);
+            }
+            audit.recommendations.push(RedesignAction {
+                category: if bj.tearout_fos < bj.bearing_fos {
+                    "BOLT_TEAROUT"
+                } else {
+                    "BOLT_BEARING"
+                }
+                .into(),
+                priority: if bj.bearing_fos < 1.0 || bj.tearout_fos < 1.0 {
+                    "CRITICAL"
+                } else {
+                    "RECOMMENDED"
+                }
+                .into(),
+                summary: format!(
+                    "Bolt hole '{}' (D={:.1} mm, t={:.1} mm, e/D={:.2}): bearing={:.1} MPa (FoS {:.2}x), tear-out={:.1} MPa (FoS {:.2}x)",
+                    bj.hole_name,
+                    bj.diameter_mm,
+                    bj.thickness_mm,
+                    bj.edge_ratio_e_over_d,
+                    bj.bearing_stress_mpa,
+                    bj.bearing_fos,
+                    bj.tearout_shear_stress_mpa,
+                    bj.tearout_fos
+                ),
+                quantitative_detail: format!(
+                    "Under {:.0} N radial load, increase boss thickness above {:.1} mm or edge distance e >= {:.1} mm (1.5D aerospace standard).",
+                    bj.radial_load_n,
+                    bj.thickness_mm * (audit.target_safety_factor / bj.bearing_fos.max(0.05)).max(1.0),
+                    1.5 * bj.diameter_mm
+                ),
+            });
+        }
+    }
     for s in &exec.scl_results {
         if !s.asme_passes {
             audit.verdict = AuditVerdict::Fail;
@@ -721,6 +823,7 @@ pub fn audit_static(
         ),
         governing_loadcase: None,
         stress_linearization: Vec::new(),
+        bolt_joints: Vec::new(),
         hotspots,
         recommendations: recs,
         material_alternatives: alts,
@@ -895,6 +998,7 @@ pub fn audit_thermal(
             .map(|s| (s.applied_moment_sum + s.reaction_moment_sum).norm()),
         governing_loadcase: None,
         stress_linearization: Vec::new(),
+        bolt_joints: Vec::new(),
         hotspots,
         recommendations: recs,
         material_alternatives: Vec::new(),
@@ -1001,6 +1105,7 @@ pub fn audit_modal(
         equilibrium_moment_residual_nm: None,
         governing_loadcase: None,
         stress_linearization: Vec::new(),
+        bolt_joints: Vec::new(),
         hotspots: Vec::new(),
         recommendations: recs,
         material_alternatives: Vec::new(),
@@ -1068,6 +1173,7 @@ pub fn audit_harmonic(model_name: &str, hm: &HarmonicResult) -> EngineeringAudit
         equilibrium_moment_residual_nm: None,
         governing_loadcase: None,
         stress_linearization: Vec::new(),
+        bolt_joints: Vec::new(),
         hotspots: Vec::new(),
         recommendations: recs,
         material_alternatives: Vec::new(),
@@ -1143,6 +1249,7 @@ pub fn audit_transient_dynamic(
         equilibrium_moment_residual_nm: None,
         governing_loadcase: None,
         stress_linearization: Vec::new(),
+        bolt_joints: Vec::new(),
         hotspots: vec![HotspotInfo {
             rank: 1,
             value: td.peak_von_mises_pa * 1e-6,
@@ -1235,6 +1342,7 @@ pub fn audit_random_vibration(
         equilibrium_moment_residual_nm: None,
         governing_loadcase: None,
         stress_linearization: Vec::new(),
+        bolt_joints: Vec::new(),
         hotspots: vec![HotspotInfo {
             rank: 1,
             value: rv.max_vm_3sigma_pa * 1e-6,
@@ -1301,6 +1409,182 @@ pub fn audit_loadcase_envelope(
     a.max_displacement_mm = Some(env.envelope_max_displacement * 1e3);
     a.governing_loadcase = Some(env.governing_loadcase.clone());
     a
+}
+
+/// Evaluate cylindrical bolt/pin holes for bearing stress (`sigma_b = F / (D * t)`) and
+/// double-plane shear tear-out (`tau_so = F / (2 * (e - R) * t)` vs `Sy / sqrt(3)`).
+pub fn audit_bolt_joints(
+    mesh: &VolumeMesh,
+    mat: &Material,
+    holes: &[NamedHole],
+    statements: &[DslStatement],
+    reactions: &[AnchorReaction],
+    target_fos: f64,
+) -> Vec<BoltJointAudit> {
+    if holes.is_empty() {
+        return Vec::new();
+    }
+    let bb = mesh.bbox();
+    let mount_count = holes
+        .iter()
+        .filter(|h| h.name.to_ascii_lowercase().contains("mount"))
+        .count()
+        .max(1);
+    let bolt_count = holes
+        .iter()
+        .filter(|h| {
+            let n = h.name.to_ascii_lowercase();
+            n.contains("bolt") || n.contains("mount")
+        })
+        .count()
+        .max(1);
+    let tau_y = mat.yield_strength / 3.0_f64.sqrt();
+
+    let mut out = Vec::with_capacity(holes.len());
+    for hole in holes {
+        let hname = hole.name.to_ascii_lowercase();
+        let axis = match hole.axis {
+            'x' | 'X' => Vec3::new(1.0, 0.0, 0.0),
+            'y' | 'Y' => Vec3::new(0.0, 1.0, 0.0),
+            _ => Vec3::new(0.0, 0.0, 1.0),
+        };
+        let d = (2.0 * hole.radius).max(1e-6);
+        let t = hole.length.max(1e-6);
+
+        // Resolve radial force acting on this bolt hole from applied loads or reactions
+        let mut f_vec = Vec3::ZERO;
+        for stmt in statements {
+            let (anc, fv) = match stmt {
+                DslStatement::ForceLoad { anchor, force }
+                | DslStatement::BearingLoad { anchor, force } => (anchor, *force),
+                _ => continue,
+            };
+            let an = anc.trim().to_ascii_lowercase().replace('-', "_");
+            if an == hname {
+                f_vec += fv;
+            } else if an == "mount_holes" && hname.contains("mount") {
+                f_vec += fv * (1.0 / mount_count as f64);
+            } else if (an == "bolt_holes" || an == "bolts")
+                && (hname.contains("bolt") || hname.contains("mount"))
+            {
+                f_vec += fv * (1.0 / bolt_count as f64);
+            }
+        }
+        if f_vec.norm() <= 1e-6 {
+            for rx in reactions {
+                let an = rx.anchor.trim().to_ascii_lowercase().replace('-', "_");
+                if an == hname {
+                    f_vec += rx.force_n;
+                } else if an == "mount_holes" && hname.contains("mount") {
+                    f_vec += rx.force_n * (1.0 / mount_count as f64);
+                } else if (an == "bolt_holes" || an == "bolts")
+                    && (hname.contains("bolt") || hname.contains("mount"))
+                {
+                    f_vec += rx.force_n * (1.0 / bolt_count as f64);
+                }
+            }
+        }
+
+        let f_perp = f_vec - axis * f_vec.dot(axis);
+        let f_rad = f_perp.norm();
+
+        // Compute edge distance perpendicular to hole axis (along load ray when loaded)
+        let c = hole.center;
+        let perp_dists: [f64; 4] = match hole.axis {
+            'x' | 'X' => [
+                (c.y - bb.min.y).max(0.0),
+                (bb.max.y - c.y).max(0.0),
+                (c.z - bb.min.z).max(0.0),
+                (bb.max.z - c.z).max(0.0),
+            ],
+            'y' | 'Y' => [
+                (c.x - bb.min.x).max(0.0),
+                (bb.max.x - c.x).max(0.0),
+                (c.z - bb.min.z).max(0.0),
+                (bb.max.z - c.z).max(0.0),
+            ],
+            _ => [
+                (c.x - bb.min.x).max(0.0),
+                (bb.max.x - c.x).max(0.0),
+                (c.y - bb.min.y).max(0.0),
+                (bb.max.y - c.y).max(0.0),
+            ],
+        };
+        let e_min_perp = perp_dists
+            .iter()
+            .copied()
+            .filter(|&v| v > hole.radius)
+            .fold(f64::INFINITY, f64::min);
+
+        let e_ray = if f_rad > 1e-6 {
+            let dir = f_perp * (1.0 / f_rad);
+            let mut t_hit = f64::INFINITY;
+            let slabs: [(f64, f64, f64, f64); 2] = match hole.axis {
+                'x' | 'X' => [
+                    (c.y, dir.y, bb.min.y, bb.max.y),
+                    (c.z, dir.z, bb.min.z, bb.max.z),
+                ],
+                'y' | 'Y' => [
+                    (c.x, dir.x, bb.min.x, bb.max.x),
+                    (c.z, dir.z, bb.min.z, bb.max.z),
+                ],
+                _ => [
+                    (c.x, dir.x, bb.min.x, bb.max.x),
+                    (c.y, dir.y, bb.min.y, bb.max.y),
+                ],
+            };
+            for (ci, di, lo, hi) in slabs {
+                if di > 1e-9 {
+                    t_hit = t_hit.min((hi - ci).max(0.0) / di);
+                } else if di < -1e-9 {
+                    t_hit = t_hit.min((lo - ci).min(0.0) / di);
+                }
+            }
+            if t_hit.is_finite() && t_hit > hole.radius {
+                t_hit
+            } else {
+                e_min_perp
+            }
+        } else {
+            e_min_perp
+        };
+
+        let e = if e_ray.is_finite() {
+            e_ray.max(hole.radius + 1e-5)
+        } else {
+            (1.5 * d).max(hole.radius + 1e-5)
+        };
+        let net_lig = (e - hole.radius).max(1e-5);
+        let sigma_b = f_rad / (d * t);
+        let tau_so = f_rad / (2.0 * net_lig * t);
+        let bearing_fos = if sigma_b > 1e-3 {
+            (mat.yield_strength / sigma_b).min(999.0)
+        } else {
+            999.0
+        };
+        let tearout_fos = if tau_so > 1e-3 {
+            (tau_y / tau_so).min(999.0)
+        } else {
+            999.0
+        };
+        let e_over_d = e / d;
+        let passes = bearing_fos >= target_fos && tearout_fos >= target_fos && e_over_d >= 1.5;
+
+        out.push(BoltJointAudit {
+            hole_name: hole.name.clone(),
+            diameter_mm: d * 1e3,
+            thickness_mm: t * 1e3,
+            min_edge_distance_mm: e * 1e3,
+            edge_ratio_e_over_d: e_over_d,
+            radial_load_n: f_rad,
+            bearing_stress_mpa: sigma_b * 1e-6,
+            bearing_fos,
+            tearout_shear_stress_mpa: tau_so * 1e-6,
+            tearout_fos,
+            passes,
+        });
+    }
+    out
 }
 
 fn extract_top_hotspots(

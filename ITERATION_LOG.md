@@ -346,3 +346,17 @@
     - 纯位移控制 J2 弹塑性屈服后拉伸（$\bar{u}_x=5.0\,\text{mm}, \varepsilon=0.010 > \varepsilon_y$）：轴应力 `296.650 MPa`（误差 **0.0000%**）、等效塑性应变 `0.005694`（误差 **0.0000%**）、端面反力 `±474640.0 N`（误差 **0.0000%**）；
     - 验证 -10% 大压缩 Total Lagrangian 位移控制、共享 $\mathbf{K}$ 多工况 `stroke_1mm`/`stroke_2mm` 强制位移包络、`wasm_api::inspect_dsl_json` 与 `voigt inspect <file.vgt> --json` CLI 子进程。
   - 全量验收：`#![forbid(unsafe_code)]`、`PRODUCTION_UNWRAP_EXPECT_COUNT=0`、唯一依赖 `flate2`、`cargo clippy --all-targets -- -D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings` 零警告、`wasm32-unknown-unknown` 零警告、`cargo test` **65/65 全绿**、`release-lite` **1,011 KB**（`1,035,104 bytes` / `0.99 MiB`，严格 `<= 1.12 MB`）、`release` **1.52 MiB**（`1,593,424 bytes`）。
+
+
+## v3.6.7 — 3D FEA 切割边界子模型分析（`solve_submodel` / `submodel()`）与螺栓连接承压/剪切撕裂审计（`bolt_joints`）
+- **3D FEA 切割边界位移传递子模型分析（`src/structural.rs`, `src/mesher.rs`, `src/dsl.rs`, `src/export.rs`, `src/main.rs`, `src/mcp.rs`, `src/wasm_api.rs`）**：
+  - 统一抽离精确等参点定位内核 `locate_point_in_mesh`（TET4 重心坐标、TET10 曲面牛顿修正、HEX8 三线性牛顿反演），实现 `sample_displacement_at_point`、`extract_cut_boundary_displacements`（完整包含 TET10 边中点节点确保二阶切割面严格 $C^0$ 连续）、`detect_submodel_cut_faces` 与 `solve_submodel`。
+  - 在 `src/mesher.rs` 新增 `mesh_trimesh_clipped`，配合 `SdfNode::Intersect` 与结构化子盒网格，实现 `.vgt` DSL 声明式 `submodel(box=[x0,y0,z0, x1,y1,z1], size=...)` 对参数化 CSG、方块、STL、OBJ、STEP AP242 全几何源自动局部加密子模型求解，并导出 `submodel` JSON 区块。
+- **螺栓连接承压与双面剪切撕裂余量审计（`src/audit.rs`）**：
+  - 新增 `BoltJointAudit` 与 `audit_bolt_joints`：自动提取所有圆柱 `NamedHole` 的径向载荷（来自施加的 `load`/`bearing_load` 或锚点 6 自由度支反力）与沿载荷方向最小边距 $e$，精确计算孔壁承压应力 $\sigma_b = F/(D\cdot t)$ 与安全系数、双面剪切撕裂应力 $\tau_{so}=F/(2(e-R)t)$ 相对剪切屈服 $\tau_y=S_y/\sqrt{3}$ 的安全系数以及航空边距比 $e/D \ge 1.5$，结构化写入 `eval` JSON 的 `bolt_joints` 数组并自动生成 `BOLT_BEARING` / `BOLT_TEAROUT` 改型建议。
+- **黄金解析基准与全红线验收**：
+  - 新增 `golden_submodeling_and_bolt_joint_audit`：
+    - 斑块精确性验证（HEX8 与 TET10）：单轴拉伸杆内部 2× 加密子模型位移误差 **0.00000%**、应力 `100.0000 MPa`（误差 **0.00000%**）、切割边界连续失配 **`1.69e-21 m ~ 3.39e-21 m`**；
+    - 悬臂梁根部 2× 局部加密 DSL `submodel()`：全局 60 单元 `ZZ = 6.49%` 降至局部 192 单元 `ZZ = 5.06%`，切割面失配 **`0.00e0 m`**；
+    - 螺栓连接解析基准（耳片 $D=12\,\text{mm}, t=10\,\text{mm}, e=18\,\text{mm}, F=12\,\text{kN}$）：承压 `100.00 MPa`（FoS `2.76x`）、撕裂 `50.00 MPa`（FoS `3.19x`）、$e/D=1.50$（误差 **0.00%**），并验证 `cnc_servo_bracket` `eval` JSON 完整输出 `bolt_joints`。
+  - 全量验收：`#![forbid(unsafe_code)]`、`PRODUCTION_UNWRAP_EXPECT_COUNT=0`、唯一依赖 `flate2`、`cargo clippy --all-targets -- -D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings` 零警告、`wasm32-unknown-unknown` 零警告、`cargo test` **66/66 全绿**、`release-lite` **1,027 KB**（`1,051,776 bytes` / `1.00 MiB`，严格 `<= 1.15 MB`）、`release` **1.57 MiB**（`1,643,008 bytes`）。

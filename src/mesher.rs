@@ -125,6 +125,70 @@ pub fn mesh_trimesh(tri_mesh: &TriMesh, cfg: &MesherConfig) -> Result<VolumeMesh
     mesh_solid(&oracle, cfg)
 }
 
+struct ClippedMeshOracle<'a> {
+    inner: MeshSurfaceOracle<'a>,
+    clip_box: SdfNode,
+    bounds: BBox,
+}
+
+impl<'a> SolidOracle for ClippedMeshOracle<'a> {
+    fn bbox(&self) -> BBox {
+        self.bounds
+    }
+
+    fn contains(&self, p: Vec3) -> bool {
+        self.clip_box.eval(p) <= 1e-9 && self.inner.contains(p)
+    }
+
+    fn project_surface(&self, p: Vec3, max_step: f64) -> Vec3 {
+        let d_box = self.clip_box.eval(p);
+        let d_mesh = self.inner.signed_distance(p);
+        if d_box >= d_mesh {
+            let eps = (max_step * 0.01).max(1e-7);
+            self.clip_box.project_to_surface(p, eps, max_step)
+        } else {
+            self.inner.project_surface(p, max_step)
+        }
+    }
+
+    fn signed_distance(&self, p: Vec3) -> f64 {
+        self.clip_box.eval(p).max(self.inner.signed_distance(p))
+    }
+}
+
+/// Generate a refined 3D submodel mesh clipped to `[clip_min, clip_max]` from a `TriMesh`.
+pub fn mesh_trimesh_clipped(
+    tri_mesh: &TriMesh,
+    clip_min: Vec3,
+    clip_max: Vec3,
+    cfg: &MesherConfig,
+) -> Result<VolumeMesh> {
+    if tri_mesh.triangles.is_empty() {
+        return Err(VoigtError::Mesh("Cannot mesh empty surface TriMesh".into()));
+    }
+    let inner = MeshSurfaceOracle::new(tri_mesh);
+    let bb = inner.bounds;
+    let bmin = bb.min.max_comp(clip_min);
+    let bmax = bb.max.min_comp(clip_max);
+    if bmax.x <= bmin.x + 1e-9 || bmax.y <= bmin.y + 1e-9 || bmax.z <= bmin.z + 1e-9 {
+        return Err(VoigtError::InvalidInput(
+            "Submodel box does not intersect geometry bounding box".into(),
+        ));
+    }
+    let oracle = ClippedMeshOracle {
+        inner,
+        clip_box: SdfNode::Box {
+            min: bmin,
+            max: bmax,
+        },
+        bounds: BBox {
+            min: bmin,
+            max: bmax,
+        },
+    };
+    mesh_solid(&oracle, cfg)
+}
+
 /// Core 3D Conformal Voxel-Hex / Parity-Tet4 / Curved-Tet10 Volume Mesher.
 pub fn mesh_solid<O: SolidOracle>(oracle: &O, cfg: &MesherConfig) -> Result<VolumeMesh> {
     let bb = oracle.bbox();

@@ -2401,21 +2401,17 @@ pub struct StressLinearizationResult {
     pub asme_passes: bool,
 }
 
-/// Interpolate the 3D Voigt stress tensor at an arbitrary point `x` inside `mesh` using exact
-/// element isoparametric shape functions (TET4 barycentric, TET10 quadratic, HEX8 trilinear Newton).
-pub fn sample_stress_at_point(
-    mesh: &VolumeMesh,
-    nodal_stresses: &[StressTensor],
-    x: Vec3,
-) -> StressTensor {
+/// Locate point `x` inside `mesh` using exact isoparametric element inversion (TET4 barycentric,
+/// TET10 quadratic with Newton polish, HEX8 trilinear with Newton polish).
+/// Returns `(element_index, shape_weights, num_element_nodes)` for the best-containing element.
+fn locate_point_in_mesh(mesh: &VolumeMesh, x: Vec3) -> Option<(usize, [f64; 10], usize)> {
     let bb = mesh.bbox();
     let pad = (bb.diagonal() * 1e-4).max(1e-7);
 
     let mut best_violation = f64::INFINITY;
-    let mut best_voigt = [0.0; 6];
-    let mut found = false;
+    let mut best_match: Option<(usize, [f64; 10], usize)> = None;
 
-    for elem in &mesh.elements {
+    for (ei, elem) in mesh.elements.iter().enumerate() {
         let en = elem.nodes();
         let mut emin = Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
         let mut emax = Vec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
@@ -2449,16 +2445,14 @@ pub fn sample_stress_at_point(
                     let viol = lam.iter().map(|&v| (-v).max(0.0)).fold(0.0_f64, f64::max);
                     if viol < best_violation {
                         best_violation = viol;
-                        let mut v = [0.0; 6];
-                        for (&ni, &w) in n.iter().zip(lam.iter()) {
-                            for (dst, &sv) in v.iter_mut().zip(nodal_stresses[ni].voigt.iter()) {
-                                *dst += w * sv;
-                            }
-                        }
-                        best_voigt = v;
-                        found = true;
+                        let mut w = [0.0; 10];
+                        w[0] = lam[0];
+                        w[1] = lam[1];
+                        w[2] = lam[2];
+                        w[3] = lam[3];
+                        best_match = Some((ei, w, 4));
                         if viol <= 1e-6 {
-                            return StressTensor::from_voigt(best_voigt);
+                            return best_match;
                         }
                     }
                 }
@@ -2473,12 +2467,11 @@ pub fn sample_stress_at_point(
                     let rhs = (x - p0).to_array();
                     let [mut r, mut s, mut t] = inv.mul_vec(rhs);
                     let pts: [Vec3; 10] = std::array::from_fn(|i| mesh.nodes[n[i]]);
-                    // 3-step Newton polish for curved mid-edge TET10 elements
-                    for _ in 0..3 {
+                    for _ in 0..4 {
                         let (sf, dn) = tet10_shape(r, s, t);
                         let mut x_est = Vec3::ZERO;
-                        for (&w, &pi) in sf.iter().zip(pts.iter()) {
-                            x_est += pi * w;
+                        for (&wt, &pi) in sf.iter().zip(pts.iter()) {
+                            x_est += pi * wt;
                         }
                         let err = x - x_est;
                         if err.norm() <= 1e-12 {
@@ -2502,16 +2495,9 @@ pub fn sample_stress_at_point(
                     if viol < best_violation {
                         best_violation = viol;
                         let (sf, _) = tet10_shape(r, s, t);
-                        let mut v = [0.0; 6];
-                        for (&ni, &w) in n.iter().zip(sf.iter()) {
-                            for (dst, &sv) in v.iter_mut().zip(nodal_stresses[ni].voigt.iter()) {
-                                *dst += w * sv;
-                            }
-                        }
-                        best_voigt = v;
-                        found = true;
+                        best_match = Some((ei, sf, 10));
                         if viol <= 1e-6 {
-                            return StressTensor::from_voigt(best_voigt);
+                            return best_match;
                         }
                     }
                 }
@@ -2522,14 +2508,14 @@ pub fn sample_stress_at_point(
                 let mut eta = 0.0_f64;
                 let mut zeta = 0.0_f64;
                 let mut converged = false;
-                for _ in 0..6 {
+                for _ in 0..8 {
                     let (sf, dn) = hex8_shape(xi, eta, zeta);
                     let mut x_est = Vec3::ZERO;
-                    for (&w, &pi) in sf.iter().zip(pts.iter()) {
-                        x_est += pi * w;
+                    for (&wt, &pi) in sf.iter().zip(pts.iter()) {
+                        x_est += pi * wt;
                     }
                     let err = x - x_est;
-                    if err.norm() <= 1e-11 {
+                    if err.norm() <= 1e-12 {
                         converged = true;
                         break;
                     }
@@ -2550,17 +2536,16 @@ pub fn sample_stress_at_point(
                         .max(0.0);
                     if viol < best_violation {
                         best_violation = viol;
-                        let (sf, _) = hex8_shape(xi.clamp(-1.0, 1.0), eta.clamp(-1.0, 1.0), zeta.clamp(-1.0, 1.0));
-                        let mut v = [0.0; 6];
-                        for (&ni, &w) in n.iter().zip(sf.iter()) {
-                            for (dst, &sv) in v.iter_mut().zip(nodal_stresses[ni].voigt.iter()) {
-                                *dst += w * sv;
-                            }
-                        }
-                        best_voigt = v;
-                        found = true;
+                        let (sf, _) = hex8_shape(
+                            xi.clamp(-1.0, 1.0),
+                            eta.clamp(-1.0, 1.0),
+                            zeta.clamp(-1.0, 1.0),
+                        );
+                        let mut w = [0.0; 10];
+                        w[..8].copy_from_slice(&sf);
+                        best_match = Some((ei, w, 8));
                         if viol <= 1e-6 {
-                            return StressTensor::from_voigt(best_voigt);
+                            return best_match;
                         }
                     }
                 }
@@ -2568,8 +2553,25 @@ pub fn sample_stress_at_point(
         }
     }
 
-    if found {
-        return StressTensor::from_voigt(best_voigt);
+    best_match
+}
+
+/// Interpolate the 3D Voigt stress tensor at an arbitrary point `x` inside `mesh` using exact
+/// element isoparametric shape functions (TET4 barycentric, TET10 quadratic, HEX8 trilinear Newton).
+pub fn sample_stress_at_point(
+    mesh: &VolumeMesh,
+    nodal_stresses: &[StressTensor],
+    x: Vec3,
+) -> StressTensor {
+    if let Some((ei, w, cnt)) = locate_point_in_mesh(mesh, x) {
+        let en = mesh.elements[ei].nodes();
+        let mut v = [0.0; 6];
+        for (&ni, &wt) in en.iter().take(cnt).zip(w.iter()) {
+            for (dst, &sv) in v.iter_mut().zip(nodal_stresses[ni].voigt.iter()) {
+                *dst += wt * sv;
+            }
+        }
+        return StressTensor::from_voigt(v);
     }
 
     // Fallback: nearest mesh node stress
@@ -2584,6 +2586,204 @@ pub fn sample_stress_at_point(
         .get(nearest)
         .copied()
         .unwrap_or_else(|| StressTensor::from_voigt([0.0; 6]))
+}
+
+/// Interpolate the 3D displacement vector `u(x)` from a global FEA solution vector `global_u`
+/// (`len == 3 * global_mesh.num_nodes()`) at point `x` using exact isoparametric shape functions.
+pub fn sample_displacement_at_point(
+    global_mesh: &VolumeMesh,
+    global_u: &[f64],
+    x: Vec3,
+) -> Vec3 {
+    if let Some((ei, w, cnt)) = locate_point_in_mesh(global_mesh, x) {
+        let en = global_mesh.elements[ei].nodes();
+        let mut u = Vec3::ZERO;
+        for (&ni, &wt) in en.iter().take(cnt).zip(w.iter()) {
+            let base = 3 * ni;
+            if base + 2 < global_u.len() {
+                u += Vec3::new(global_u[base], global_u[base + 1], global_u[base + 2]) * wt;
+            }
+        }
+        return u;
+    }
+
+    let nearest = global_mesh
+        .nodes
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| (**a - x).norm_sq().total_cmp(&(**b - x).norm_sq()))
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    let base = 3 * nearest;
+    if base + 2 < global_u.len() {
+        Vec3::new(global_u[base], global_u[base + 1], global_u[base + 2])
+    } else {
+        Vec3::ZERO
+    }
+}
+
+/// Specification for a 3D local FEA submodel (`submodel(box=[x0,y0,z0, x1,y1,z1], size=...)`).
+#[derive(Debug, Clone)]
+pub struct SubmodelSpec {
+    pub min: Vec3,
+    pub max: Vec3,
+    pub cell_size_m: f64,
+}
+
+/// Results of a 3D FEA cut-boundary submodeling solve.
+#[derive(Debug, Clone)]
+pub struct SubmodelResult {
+    pub sub_mesh: VolumeMesh,
+    pub static_result: StaticResult,
+    pub cut_boundary_faces: usize,
+    pub cut_boundary_nodes: usize,
+    pub max_cut_disp_mismatch_m: f64,
+    pub global_max_von_mises: f64,
+    pub submodel_max_von_mises: f64,
+}
+
+/// Extract prescribed displacement constraints on all nodes belonging to `cut_faces` of `sub_mesh`
+/// (including quadratic mid-edge nodes on TET10 faces!) by exact isoparametric interpolation of
+/// `global_u` on `global_mesh`.
+pub fn extract_cut_boundary_displacements(
+    global_mesh: &VolumeMesh,
+    global_u: &[f64],
+    sub_mesh: &VolumeMesh,
+    cut_faces: &[usize],
+) -> Result<Vec<NodeConstraint>> {
+    if global_u.len() != 3 * global_mesh.num_nodes() {
+        return Err(VoigtError::InvalidInput(format!(
+            "global_u length {} != 3 * global_mesh.num_nodes() ({})",
+            global_u.len(),
+            3 * global_mesh.num_nodes()
+        )));
+    }
+    let n_sub = sub_mesh.num_nodes();
+    let mut seen = vec![false; n_sub];
+    let mut cut_nodes = Vec::new();
+    for &fi in cut_faces {
+        let face = sub_mesh.surface_faces.get(fi).ok_or_else(|| {
+            VoigtError::InvalidInput(format!("Submodel cut face index {fi} out of range"))
+        })?;
+        for &ni in &face.nodes {
+            if !seen[ni] {
+                seen[ni] = true;
+                cut_nodes.push(ni);
+            }
+        }
+        // Also collect mid-edge nodes for TET10 faces so quadratic faces stay strictly C0-continuous
+        if let Element::Tet10(en) = sub_mesh.elements[face.element_idx] {
+            let corners = &face.nodes;
+            let edges = [
+                (0usize, 1usize, 4usize),
+                (1, 2, 5),
+                (2, 0, 6),
+                (0, 3, 7),
+                (1, 3, 8),
+                (2, 3, 9),
+            ];
+            for (ea, eb, ms) in edges {
+                let na = en[ea];
+                let nb = en[eb];
+                if corners.contains(&na) && corners.contains(&nb) {
+                    let mid = en[ms];
+                    if !seen[mid] {
+                        seen[mid] = true;
+                        cut_nodes.push(mid);
+                    }
+                }
+            }
+        }
+    }
+    cut_nodes.sort_unstable();
+
+    let mut constraints = Vec::with_capacity(cut_nodes.len());
+    for ni in cut_nodes {
+        let u_interp = sample_displacement_at_point(global_mesh, global_u, sub_mesh.nodes[ni]);
+        constraints.push(NodeConstraint::prescribed_all(ni, u_interp));
+    }
+    Ok(constraints)
+}
+
+/// Automatically detect all surface faces of `sub_mesh` that lie on cut planes of `[box_min, box_max]`
+/// strictly inside the global mesh bounding box (excluding original free exterior faces).
+pub fn detect_submodel_cut_faces(
+    global_mesh: &VolumeMesh,
+    sub_mesh: &VolumeMesh,
+    box_min: Vec3,
+    box_max: Vec3,
+) -> Vec<usize> {
+    let g_bb = global_mesh.bbox();
+    let g_sz = g_bb.size();
+    let s_bb = sub_mesh.bbox();
+    let s_sz = s_bb.size();
+    let tol_x = (s_sz.x * 0.03).max(g_sz.x * 0.005).max(1e-5);
+    let tol_y = (s_sz.y * 0.03).max(g_sz.y * 0.005).max(1e-5);
+    let tol_z = (s_sz.z * 0.03).max(g_sz.z * 0.005).max(1e-5);
+
+    let cut_min_x = box_min.x > g_bb.min.x + tol_x;
+    let cut_max_x = box_max.x < g_bb.max.x - tol_x;
+    let cut_min_y = box_min.y > g_bb.min.y + tol_y;
+    let cut_max_y = box_max.y < g_bb.max.y - tol_y;
+    let cut_min_z = box_min.z > g_bb.min.z + tol_z;
+    let cut_max_z = box_max.z < g_bb.max.z - tol_z;
+
+    sub_mesh.select_faces(|f| {
+        (cut_min_x && (f.centroid.x - s_bb.min.x).abs() <= tol_x && f.normal.x < -0.5)
+            || (cut_max_x && (f.centroid.x - s_bb.max.x).abs() <= tol_x && f.normal.x > 0.5)
+            || (cut_min_y && (f.centroid.y - s_bb.min.y).abs() <= tol_y && f.normal.y < -0.5)
+            || (cut_max_y && (f.centroid.y - s_bb.max.y).abs() <= tol_y && f.normal.y > 0.5)
+            || (cut_min_z && (f.centroid.z - s_bb.min.z).abs() <= tol_z && f.normal.z < -0.5)
+            || (cut_max_z && (f.centroid.z - s_bb.max.z).abs() <= tol_z && f.normal.z > 0.5)
+    })
+}
+
+/// Solve a refined 3D local FEA submodel driven by exact isoparametric cut-boundary displacements
+/// transferred from a global `StaticResult`.
+pub fn solve_submodel(
+    global_mesh: &VolumeMesh,
+    global_result: &StaticResult,
+    sub_mesh: VolumeMesh,
+    material: Material,
+    cut_faces: &[usize],
+    local_loads: Vec<StructuralLoad>,
+    extra_constraints: Vec<NodeConstraint>,
+) -> Result<SubmodelResult> {
+    if cut_faces.is_empty() && extra_constraints.is_empty() {
+        return Err(VoigtError::InvalidInput(
+            "Submodel requires at least one cut-boundary face or constraint".into(),
+        ));
+    }
+    let cut_constraints =
+        extract_cut_boundary_displacements(global_mesh, &global_result.raw_u, &sub_mesh, cut_faces)?;
+    let cut_nodes: Vec<usize> = cut_constraints.iter().map(|c| c.node).collect();
+
+    let mut prob = StaticProblem::new(material);
+    prob.constraints = extra_constraints;
+    prob.constraints.extend(cut_constraints.iter().copied());
+    prob.reaction_groups.push(ReactionGroup {
+        name: "cut_boundary".into(),
+        nodes: cut_nodes.clone(),
+    });
+    prob.loads = local_loads;
+
+    let sub_res = solve_static(&sub_mesh, &prob)?;
+    let mut max_mismatch = 0.0_f64;
+    for c in &cut_constraints {
+        let u_sub = sub_res.displacements[c.node];
+        let u_ref = Vec3::new(c.values[0], c.values[1], c.values[2]);
+        max_mismatch = max_mismatch.max((u_sub - u_ref).norm());
+    }
+
+    Ok(SubmodelResult {
+        sub_mesh,
+        cut_boundary_faces: cut_faces.len(),
+        cut_boundary_nodes: cut_nodes.len(),
+        max_cut_disp_mismatch_m: max_mismatch,
+        global_max_von_mises: global_result.max_von_mises,
+        submodel_max_von_mises: sub_res.max_von_mises,
+        static_result: sub_res,
+    })
 }
 
 /// Evaluate ASME BPVC Section VIII Division 2 3D Stress Linearization along a Stress Classification Line (SCL).

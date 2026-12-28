@@ -12,7 +12,8 @@ use voigt::dsl::{
 use voigt::element::audit_mesh_quality;
 use voigt::error::Result;
 use voigt::export::{
-    attach_adaptive_history_json, attach_fatigue_json, attach_scl_json, harmonic_result_to_json,
+    attach_adaptive_history_json, attach_fatigue_json, attach_scl_json, attach_submodel_json,
+    harmonic_result_to_json,
     loadcase_envelope_result_to_json, modal_result_to_json, nonlinear_static_result_to_json,
     plastic_result_to_json, prestressed_modal_result_to_json, random_vib_result_to_json,
     static_result_to_json, thermal_result_to_json, topopt_result_to_json,
@@ -557,6 +558,19 @@ fn run_cli() -> Result<()> {
 
             attach_adaptive_history_json(&mut report_json, &exec.adaptive_history);
             attach_scl_json(&mut report_json, &exec.scl_results);
+            attach_submodel_json(&mut report_json, exec.submodel_result.as_deref());
+            if let Some(ref sub) = exec.submodel_result {
+                println!(
+                    "  [Submodel] elems={} nodes={} cut_nodes={} | local_VM={:.2} MPa (global {:.2} MPa) | local_ZZ={:.2}% | cut_err={:.2e} mm",
+                    sub.sub_mesh.num_elements(),
+                    sub.sub_mesh.num_nodes(),
+                    sub.cut_boundary_nodes,
+                    sub.submodel_max_von_mises * 1e-6,
+                    sub.global_max_von_mises * 1e-6,
+                    sub.static_result.zz_error_pct,
+                    sub.max_cut_disp_mismatch_m * 1e3
+                );
+            }
             if let Some(f_spec) = exec.spec.fatigue {
                 let peak_vm = match &exec.outcome {
                     SimulationOutcome::Static(r) => Some(r.max_von_mises),

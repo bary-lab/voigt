@@ -17,7 +17,9 @@ use crate::nonlinear::NonlinearStaticResult;
 use crate::plastic::PlasticResult;
 use crate::random_vib::RandomVibResult;
 use crate::report_gfx::auto_deform_scale;
-use crate::structural::{LoadcaseEnvelopeResult, StaticResult, StressLinearizationResult};
+use crate::structural::{
+    LoadcaseEnvelopeResult, StaticResult, StressLinearizationResult, SubmodelResult,
+};
 use crate::thermal::ThermalResult;
 use crate::topopt::TopOptResult;
 
@@ -1031,6 +1033,53 @@ pub fn attach_scl_json(report: &mut JsonValue, scls: &[StressLinearizationResult
             })
             .collect();
         map.insert("stress_linearization".into(), JsonValue::Array(arr));
+    }
+}
+
+/// Attach 3D FEA cut-boundary submodeling results to any JSON report.
+pub fn attach_submodel_json(report: &mut JsonValue, sub: Option<&SubmodelResult>) {
+    let Some(s) = sub else {
+        return;
+    };
+    if let JsonValue::Object(map) = report {
+        let mut sm = BTreeMap::new();
+        sm.insert(
+            "elements".into(),
+            JsonValue::Number(s.sub_mesh.num_elements() as f64),
+        );
+        sm.insert(
+            "nodes".into(),
+            JsonValue::Number(s.sub_mesh.num_nodes() as f64),
+        );
+        sm.insert(
+            "cut_boundary_faces".into(),
+            JsonValue::Number(s.cut_boundary_faces as f64),
+        );
+        sm.insert(
+            "cut_boundary_nodes".into(),
+            JsonValue::Number(s.cut_boundary_nodes as f64),
+        );
+        sm.insert(
+            "max_cut_disp_mismatch_mm".into(),
+            JsonValue::Number(round6(s.max_cut_disp_mismatch_m * 1e3)),
+        );
+        sm.insert(
+            "global_max_von_mises_mpa".into(),
+            JsonValue::Number(round4(s.global_max_von_mises * 1e-6)),
+        );
+        sm.insert(
+            "submodel_max_von_mises_mpa".into(),
+            JsonValue::Number(round4(s.submodel_max_von_mises * 1e-6)),
+        );
+        sm.insert(
+            "submodel_min_safety_factor".into(),
+            JsonValue::Number(round4(s.static_result.min_safety_factor)),
+        );
+        sm.insert(
+            "submodel_zz_error_pct".into(),
+            JsonValue::Number(round4(s.static_result.zz_error_pct)),
+        );
+        map.insert("submodel".into(), JsonValue::Object(sm));
     }
 }
 

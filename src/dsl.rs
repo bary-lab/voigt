@@ -10,7 +10,7 @@ use crate::json::JsonValue;
 use crate::material::{Material, lookup_material};
 use crate::math::Vec3;
 use crate::mesh::{BBox, ElementKind, VolumeMesh};
-use crate::mesher::{MesherConfig, mesh_parametric_part, mesh_trimesh};
+use crate::mesher::{MesherConfig, mesh_parametric_part, mesh_trimesh, mesh_trimesh_clipped};
 use crate::modal::{
     ModalProblem, ModalResult, PointMass, PrestressedModalProblem, PrestressedModalResult,
     solve_modal, solve_prestressed_modal,
@@ -26,7 +26,8 @@ use crate::step_io::import_step_file;
 use crate::structural::{
     CompressionSupport, ElasticFoundation, LoadcaseEnvelopeResult, LoadcaseSpec, NodeConstraint,
     ReactionGroup, SclSpec, StaticProblem, StaticResult, StressLinearizationResult, StructuralLoad,
-    linearize_stress_line, solve_static, solve_static_loadcases,
+    SubmodelResult, SubmodelSpec, detect_submodel_cut_faces, linearize_stress_line, solve_static,
+    solve_static_loadcases, solve_submodel,
 };
 use crate::thermal::{
     ThermalBC, ThermalProblem, ThermalResult, solve_thermal_steady, solve_thermo_elastic,
@@ -226,6 +227,7 @@ pub struct SimulationSpec {
     pub statements: Vec<DslStatement>,
     pub loadcases: Vec<DslLoadcase>,
     pub scl_lines: Vec<SclSpec>,
+    pub submodel: Option<SubmodelSpec>,
     pub solve: SolveSpec,
 }
 
@@ -254,6 +256,7 @@ pub struct ExecutedSimulation {
     pub outcome: SimulationOutcome,
     pub adaptive_history: Vec<AdaptiveStep>,
     pub scl_results: Vec<StressLinearizationResult>,
+    pub submodel_result: Option<Box<SubmodelResult>>,
 }
 
 /// Parse a compact Voigt `.vgt` simulation DSL script.
@@ -271,6 +274,7 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
     let mut statements = Vec::new();
     let mut loadcases: Vec<DslLoadcase> = Vec::new();
     let mut scl_lines: Vec<SclSpec> = Vec::new();
+    let mut submodel: Option<SubmodelSpec> = None;
     let mut active_loadcase: Option<(String, Vec<DslStatement>)> = None;
     let mut solve = SolveSpec::Static { target_fos: 2.0 };
 
@@ -678,6 +682,26 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
                         num_samples: num_samples.max(5),
                     });
                 }
+                "submodel" => {
+                    let b_str = args.get("box").or_else(|| args.get("bounds")).ok_or_else(|| {
+                        VoigtError::Parse(format!(
+                            "Line {}: submodel() requires box=[x0,y0,z0, x1,y1,z1]",
+                            line_no + 1
+                        ))
+                    })?;
+                    let (b0, b1) = parse_box6_expr(b_str, line_no + 1)?;
+                    let sz_m = args
+                        .get("size")
+                        .or_else(|| args.get("h"))
+                        .map(|s| parse_value_with_unit(s, line_no + 1))
+                        .transpose()?
+                        .unwrap_or(0.0);
+                    submodel = Some(SubmodelSpec {
+                        min: b0.min_comp(b1),
+                        max: b0.max_comp(b1),
+                        cell_size_m: sz_m,
+                    });
+                }
                 "region" => {
                     let box_str = args.get("box").ok_or_else(|| {
                         VoigtError::Parse(format!(
@@ -917,6 +941,7 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
         statements,
         loadcases,
         scl_lines,
+        submodel,
         solve,
     })
 }
@@ -953,6 +978,60 @@ impl LoadedGeometry {
                 mesh_parametric_part(part, &c)
             }
             LoadedGeometry::Tri(tri, _) => mesh_trimesh(tri, cfg),
+        }
+    }
+
+    fn build_submesh(&self, sub_min: Vec3, sub_max: Vec3, cfg: &MesherConfig) -> Result<VolumeMesh> {
+        let bb = self.bbox();
+        let bmin = bb.min.max_comp(sub_min);
+        let bmax = bb.max.min_comp(sub_max);
+        if bmax.x <= bmin.x + 1e-9 || bmax.y <= bmin.y + 1e-9 || bmax.z <= bmin.z + 1e-9 {
+            return Err(VoigtError::InvalidInput(
+                "Submodel box does not intersect global geometry".into(),
+            ));
+        }
+        let h = if cfg.cell_size > 0.0 {
+            cfg.cell_size
+        } else {
+            ((bmax - bmin).norm() / 16.0).max(1e-4)
+        };
+        match self {
+            LoadedGeometry::Part(_, true) => {
+                let sz = bmax - bmin;
+                let nx = ((sz.x / h).round() as usize).max(1);
+                let ny = ((sz.y / h).round() as usize).max(1);
+                let nz = ((sz.z / h).round() as usize).max(1);
+                Ok(match cfg.element_kind {
+                    ElementKind::Hex8 => VolumeMesh::structured_hex8_box(bmin, bmax, nx, ny, nz),
+                    ElementKind::Tet4 => VolumeMesh::structured_tet4_box(bmin, bmax, nx, ny, nz),
+                    ElementKind::Tet10 => VolumeMesh::structured_tet10_box(bmin, bmax, nx, ny, nz),
+                })
+            }
+            LoadedGeometry::Part(part, false) => {
+                let sub_part = ParametricPart {
+                    name: format!("{}_submodel", part.name),
+                    sdf: SdfNode::Intersect(
+                        Box::new(part.sdf.clone()),
+                        Box::new(SdfNode::Box {
+                            min: bmin,
+                            max: bmax,
+                        }),
+                    ),
+                    bbox: BBox {
+                        min: bmin,
+                        max: bmax,
+                    },
+                    holes: part.holes.clone(),
+                };
+                let mut c = cfg.clone();
+                c.cell_size = h;
+                mesh_parametric_part(&sub_part, &c)
+            }
+            LoadedGeometry::Tri(tri, _) => {
+                let mut c = cfg.clone();
+                c.cell_size = h;
+                mesh_trimesh_clipped(tri, bmin, bmax, &c)
+            }
         }
     }
 }
@@ -1125,6 +1204,97 @@ pub fn execute_spec(spec: SimulationSpec, base_dir: Option<&Path>) -> Result<Exe
         }
     }
 
+    // Run 3D FEA cut-boundary submodel if requested in DSL
+    let submodel_result = if let Some(ref sm_spec) = spec.submodel {
+        let global_static_opt: Option<&StaticResult> = match &final_outcome {
+            SimulationOutcome::Static(r) => Some(r),
+            SimulationOutcome::LoadcaseEnvelope(env) => {
+                env.cases.get(env.governing_loadcase_idx).map(|c| &c.result)
+            }
+            SimulationOutcome::ThermoElastic(_, st) => Some(st),
+            _ => None,
+        };
+        if let Some(global_res) = global_static_opt {
+            let sub_h = if sm_spec.cell_size_m > 0.0 {
+                sm_spec.cell_size_m
+            } else if cell_size > 0.0 {
+                (cell_size * 0.5).max(min_safe_h * 0.5)
+            } else {
+                (bb.diagonal() / 40.0).max(1e-4)
+            };
+            let sub_cfg = MesherConfig {
+                element_kind: spec.element_kind,
+                cell_size: sub_h,
+                surface_snap: spec.surface_snap,
+                smooth_iters: if spec.surface_snap { 4 } else { 0 },
+                ..Default::default()
+            };
+            let mut sub_mesh = loaded.build_submesh(sm_spec.min, sm_spec.max, &sub_cfg)?;
+            for reg in &spec.material_regions {
+                let reg_mat =
+                    lookup_material(&reg.material_id)?.with_orientation_deg(reg.orientation_deg);
+                sub_mesh.assign_material_box(reg.min, reg.max, &material, reg_mat);
+            }
+            let cut_faces =
+                detect_submodel_cut_faces(&final_mesh, &sub_mesh, sm_spec.min, sm_spec.max);
+            // Carry body forces and any global Dirichlet BCs that touch the submodel exterior
+            let mut local_loads = Vec::new();
+            let mut extra_constraints = Vec::new();
+            let s_bb = sub_mesh.bbox();
+            let g_bb = final_mesh.bbox();
+            let tol = (g_bb.diagonal() * 0.01).max(1e-4);
+            for stmt in &spec.statements {
+                match stmt {
+                    DslStatement::Gravity(g) => local_loads.push(StructuralLoad::Gravity(*g)),
+                    DslStatement::Centrifugal {
+                        omega_rad_s,
+                        axis,
+                        origin,
+                    } => local_loads.push(StructuralLoad::Centrifugal {
+                        omega_rad_s: *omega_rad_s,
+                        axis: *axis,
+                        origin: *origin,
+                    }),
+                    DslStatement::Fix { anchor, axes } => {
+                        let an = anchor.trim().to_ascii_lowercase();
+                        let touches = (an == "left" && (s_bb.min.x - g_bb.min.x).abs() <= tol)
+                            || (an == "right" && (s_bb.max.x - g_bb.max.x).abs() <= tol)
+                            || (an == "bottom" && (s_bb.min.y - g_bb.min.y).abs() <= tol)
+                            || (an == "top" && (s_bb.max.y - g_bb.max.y).abs() <= tol)
+                            || (an == "back" && (s_bb.min.z - g_bb.min.z).abs() <= tol)
+                            || (an == "front" && (s_bb.max.z - g_bb.max.z).abs() <= tol);
+                        if touches {
+                            if let Ok(nodes) = resolve_anchor_nodes(&sub_mesh, &holes, anchor) {
+                                for n in nodes {
+                                    extra_constraints.push(NodeConstraint {
+                                        node: n,
+                                        mask: *axes,
+                                        values: [0.0, 0.0, 0.0],
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let sm_res = solve_submodel(
+                &final_mesh,
+                global_res,
+                sub_mesh,
+                material.clone(),
+                &cut_faces,
+                local_loads,
+                extra_constraints,
+            )?;
+            Some(Box::new(sm_res))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     Ok(ExecutedSimulation {
         spec,
         material,
@@ -1133,6 +1303,7 @@ pub fn execute_spec(spec: SimulationSpec, base_dir: Option<&Path>) -> Result<Exe
         outcome: final_outcome,
         adaptive_history,
         scl_results,
+        submodel_result,
     })
 }
 
