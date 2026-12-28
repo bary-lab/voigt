@@ -4,11 +4,11 @@ use crate::dsl::{AdaptiveStep, DslStatement, ExecutedSimulation, SimulationOutco
 use crate::dynamics::TransientDynamicResult;
 use crate::export::{
     acoustic_summary_json, creep_summary_json, darcy_summary_json, electro_thermal_summary_json,
-    fracture_result_to_json, hyperelastic_summary_json, laminate_audit_to_json,
-    port_stiffness_summary_json, response_spectrum_summary_json,
+    fracture_result_to_json, hertz_result_to_json, hyperelastic_summary_json,
+    laminate_audit_to_json, port_stiffness_summary_json, response_spectrum_summary_json,
 };
 use crate::geometry::NamedHole;
-use crate::harmonic::{FatigueResult, FractureResult, HarmonicResult, evaluate_fatigue};
+use crate::harmonic::{FatigueResult, FractureResult, HarmonicResult, HertzResult, evaluate_fatigue};
 use crate::json::{JsonValue, j_bool, j_num, j_r2, j_r4, j_str, j_val};
 use crate::material::{LaminateAudit, Material, builtin_materials};
 use crate::math::Vec3;
@@ -65,6 +65,41 @@ pub struct RedesignAction {
     pub quantitative_detail: String,
 }
 
+#[inline(never)]
+fn push_rec(
+    recs: &mut Vec<RedesignAction>,
+    category: &str,
+    priority: &str,
+    summary: String,
+    detail: String,
+) {
+    recs.push(RedesignAction {
+        category: category.into(),
+        priority: priority.into(),
+        summary,
+        quantitative_detail: detail,
+    });
+}
+
+#[inline(never)]
+fn prepend_rec(
+    recs: &mut Vec<RedesignAction>,
+    category: &str,
+    priority: &str,
+    summary: String,
+    detail: String,
+) {
+    recs.insert(
+        0,
+        RedesignAction {
+            category: category.into(),
+            priority: priority.into(),
+            summary,
+            quantitative_detail: detail,
+        },
+    );
+}
+
 /// Aerospace / mechanical bolt-joint bearing and double-plane shear tear-out margin audit.
 #[derive(Debug, Clone)]
 pub struct BoltJointAudit {
@@ -114,6 +149,7 @@ pub struct EngineeringAudit {
     pub bolt_joints: Vec<BoltJointAudit>,
     pub laminate_audit: Option<LaminateAudit>,
     pub fracture_audit: Option<FractureResult>,
+    pub hertz_contact: Option<HertzResult>,
     pub creep_audit: Option<Box<CreepResult>>,
     pub electro_thermal: Option<Box<ElectroThermalResult>>,
     pub hyperelastic: Option<Box<NonlinearStaticResult>>,
@@ -162,6 +198,7 @@ impl EngineeringAudit {
             bolt_joints: Vec::new(),
             laminate_audit: None,
             fracture_audit: None,
+            hertz_contact: None,
             creep_audit: None,
             electro_thermal: None,
             hyperelastic: None,
@@ -330,6 +367,9 @@ impl EngineeringAudit {
         }
         if let Some(ref fr) = self.fracture_audit {
             j_val(&mut m, "fracture_audit", fracture_result_to_json(fr));
+        }
+        if let Some(ref hz) = self.hertz_contact {
+            j_val(&mut m, "hertz_contact", hertz_result_to_json(hz));
         }
         if let Some(ref cr) = self.creep_audit {
             j_val(&mut m, "creep_audit", creep_summary_json(cr));
@@ -552,16 +592,8 @@ pub fn audit_executed_simulation(exec: &ExecutedSimulation) -> EngineeringAudit 
                 audit.verdict = AuditVerdict::Warning;
                 audit.score_0_100 = audit.score_0_100.min(82);
             }
-            audit.recommendations.push(RedesignAction {
-                category: "LAMINATE_UNBALANCED".into(),
-                priority: "RECOMMENDED".into(),
-                summary:
-                    "Unbalanced layup (A16/A26 != 0): axial load induces unintended in-plane shear distortion"
-                        .into(),
-                quantitative_detail:
-                    "Pair every +theta off-axis ply with an equal-thickness -theta ply to achieve A16 = A26 = 0."
-                        .into(),
-            });
+            push_rec(&mut audit.recommendations, "LAMINATE_UNBALANCED", "RECOMMENDED", "Unbalanced layup (A16/A26 != 0): axial load induces unintended in-plane shear distortion"
+                        .into(), "Pair every +theta off-axis ply with an equal-thickness -theta ply to achieve A16 = A26 = 0.".into());
         }
         if let Some(ref mut cur_fos) = audit.min_safety_factor {
             *cur_fos = (*cur_fos).min(la.fpf_reserve_factor);
@@ -585,27 +617,18 @@ pub fn audit_executed_simulation(exec: &ExecutedSimulation) -> EngineeringAudit 
                 }
                 _ => "Fiber failure governs FPF: increase laminate ply count along primary load axis.",
             };
-            audit.recommendations.insert(
-                0,
-                RedesignAction {
-                    category: "LAMINATE_FPF".into(),
-                    priority: if la.fpf_reserve_factor < 1.0 {
+            prepend_rec(&mut audit.recommendations, "LAMINATE_FPF", if la.fpf_reserve_factor < 1.0 {
                         "CRITICAL"
                     } else {
                         "RECOMMENDED"
-                    }
-                    .into(),
-                    summary: format!(
+                    }, format!(
                         "First-Ply Failure at ply #{} ({:.1} deg): Tsai-Wu RF = {:.2}x (FI = {:.3}), mode = {}",
                         la.fpf_ply_index,
                         la.fpf_angle_deg,
                         la.fpf_reserve_factor,
                         la.fpf_tsai_wu_index,
                         la.fpf_mode
-                    ),
-                    quantitative_detail: fix_hint.into(),
-                },
-            );
+                    ), fix_hint.into());
         }
         audit.laminate_audit = Some(la.clone());
     }
@@ -626,20 +649,15 @@ pub fn audit_executed_simulation(exec: &ExecutedSimulation) -> EngineeringAudit 
                 audit.verdict = AuditVerdict::Warning;
                 audit.score_0_100 = audit.score_0_100.min(72);
             }
-            audit.recommendations.push(RedesignAction {
-                category: if bj.tearout_fos < bj.bearing_fos {
+            push_rec(&mut audit.recommendations, if bj.tearout_fos < bj.bearing_fos {
                     "BOLT_TEAROUT"
                 } else {
                     "BOLT_BEARING"
-                }
-                .into(),
-                priority: if bj.bearing_fos < 1.0 || bj.tearout_fos < 1.0 {
+                }, if bj.bearing_fos < 1.0 || bj.tearout_fos < 1.0 {
                     "CRITICAL"
                 } else {
                     "RECOMMENDED"
-                }
-                .into(),
-                summary: format!(
+                }, format!(
                     "Bolt hole '{}' (D={:.1} mm, t={:.1} mm, e/D={:.2}): bearing={:.1} MPa (FoS {:.2}x), tear-out={:.1} MPa (FoS {:.2}x)",
                     bj.hole_name,
                     bj.diameter_mm,
@@ -649,36 +667,29 @@ pub fn audit_executed_simulation(exec: &ExecutedSimulation) -> EngineeringAudit 
                     bj.bearing_fos,
                     bj.tearout_shear_stress_mpa,
                     bj.tearout_fos
-                ),
-                quantitative_detail: format!(
+                ), format!(
                     "Under {:.0} N radial load, increase boss thickness above {:.1} mm or edge distance e >= {:.1} mm (1.5D aerospace standard).",
                     bj.radial_load_n,
                     bj.thickness_mm * (audit.target_safety_factor / bj.bearing_fos.max(0.05)).max(1.0),
                     1.5 * bj.diameter_mm
-                ),
-            });
+                ));
         }
     }
     for s in &exec.scl_results {
         if !s.asme_passes {
             audit.verdict = AuditVerdict::Fail;
             audit.score_0_100 = audit.score_0_100.min(35);
-            audit.recommendations.push(RedesignAction {
-                category: "ASME_SCL_FAIL".into(),
-                priority: "CRITICAL".into(),
-                summary: format!(
+            push_rec(&mut audit.recommendations, "ASME_SCL_FAIL", "CRITICAL", format!(
                     "ASME VIII-2 SCL '{}' failed: Pm={:.1} MPa (<= {:.1}), Pm+Pb={:.1} MPa (<= {:.1})",
                     s.name,
                     s.membrane_vm_mpa,
                     s.allowable_sm_mpa,
                     s.membrane_plus_bending_max_mpa,
                     1.5 * s.allowable_sm_mpa
-                ),
-                quantitative_detail: format!(
+                ), format!(
                     "Through-thickness linearization ({:.1} mm wall) exceeds ASME VIII-2 primary stress limits. Increase wall thickness or reduce bending moment.",
                     s.thickness_m * 1e3
-                ),
-            });
+                ));
         }
     }
     if let Some(ref fr) = exec.fracture_audit {
@@ -690,17 +701,11 @@ pub fn audit_executed_simulation(exec: &ExecutedSimulation) -> EngineeringAudit 
                 audit.verdict = AuditVerdict::Warning;
                 audit.score_0_100 = audit.score_0_100.min(68);
             }
-            audit.recommendations.insert(
-                0,
-                RedesignAction {
-                    category: "FRACTURE_CRITICAL".into(),
-                    priority: if fr.unstable_now || fr.fracture_safety_factor < 1.0 {
+            prepend_rec(&mut audit.recommendations, "FRACTURE_CRITICAL", if fr.unstable_now || fr.fracture_safety_factor < 1.0 {
                         "CRITICAL"
                     } else {
                         "RECOMMENDED"
-                    }
-                    .into(),
-                    summary: format!(
+                    }, format!(
                         "LEFM {} crack (a0={:.2} mm): K_I={:.2} MPa*m^0.5 vs K_Ic={:.1} (SF_K={:.2}x, a_c={:.2} mm)",
                         fr.crack_type.as_str(),
                         fr.initial_crack_mm,
@@ -708,33 +713,60 @@ pub fn audit_executed_simulation(exec: &ExecutedSimulation) -> EngineeringAudit 
                         fr.k_ic_mpa_sqrt_m,
                         fr.fracture_safety_factor,
                         fr.critical_crack_mm
-                    ),
-                    quantitative_detail: format!(
+                    ), format!(
                         "Reduce peak tensile principal stress ({:.1} MPa), tighten NDT flaw detection below {:.2} mm, or upgrade to higher-toughness alloy (e.g. Ti_6Al_4V K_Ic=75).",
                         fr.sigma_max_mpa,
                         (fr.critical_crack_mm * 0.25).max(0.1)
-                    ),
-                },
-            );
+                    ));
         } else if !fr.arrested && fr.propagation_cycles < 1.0e5 {
             if audit.verdict == AuditVerdict::Pass {
                 audit.verdict = AuditVerdict::Warning;
                 audit.score_0_100 = audit.score_0_100.min(72);
             }
-            audit.recommendations.push(RedesignAction {
-                category: "CRACK_LIFE_LOW".into(),
-                priority: "RECOMMENDED".into(),
-                summary: format!(
+            push_rec(&mut audit.recommendations, "CRACK_LIFE_LOW", "RECOMMENDED", format!(
                     "Paris crack growth life N_prop={:.2e} cycles (NDT inspection interval {:.2e} cycles)",
                     fr.propagation_cycles, fr.inspection_interval_cycles
-                ),
-                quantitative_detail: format!(
+                ), format!(
                     "Delta_K0={:.2} MPa*m^0.5 exceeds threshold {:.2}. Schedule periodic NDT inspection every {:.0} cycles or lower cyclic stress range.",
                     fr.delta_k_0_mpa_sqrt_m, fr.dk_th_mpa_sqrt_m, fr.inspection_interval_cycles
-                ),
-            });
+                ));
         }
         audit.fracture_audit = Some(fr.clone());
+    }
+    if let Some(ref hz) = exec.hertz_contact {
+        if hz.shear_yield_fos < 1.0 {
+            audit.verdict = AuditVerdict::Fail;
+            audit.score_0_100 = audit.score_0_100.min(25);
+            prepend_rec(&mut audit.recommendations, "HERTZ_YIELD_RISK", "CRITICAL", format!(
+                        "Hertz {} subsurface yield risk: p0={:.1} MPa, tau_max={:.1} MPa @ z={:.3} mm vs tau_y={:.1} MPa (SF={:.2}x)",
+                        hz.contact_type.as_str(),
+                        hz.max_pressure_mpa,
+                        hz.max_subsurface_shear_mpa,
+                        hz.max_shear_depth_mm,
+                        hz.allowable_shear_mpa,
+                        hz.shear_yield_fos
+                    ), format!(
+                        "Subsurface shear exceeds Tresca yield ({:.1} MPa). Increase effective curvature radius R*={:.2} mm, lengthen contact line, or case-harden/upgrade mating alloy.",
+                        hz.allowable_shear_mpa, hz.effective_radius_mm
+                    ));
+        } else if hz.shear_yield_fos < 1.5 || hz.spalling_fos < 1.2 {
+            if audit.verdict == AuditVerdict::Pass {
+                audit.verdict = AuditVerdict::Warning;
+                audit.score_0_100 = audit.score_0_100.min(70);
+            }
+            push_rec(&mut audit.recommendations, "HERTZ_SPALLING_RISK", "RECOMMENDED", format!(
+                    "Hertz {} contact fatigue / spalling risk: tau_max={:.1} MPa @ z={:.3} mm (SF_y={:.2}x, SF_spall={:.2}x)",
+                    hz.contact_type.as_str(),
+                    hz.max_subsurface_shear_mpa,
+                    hz.max_shear_depth_mm,
+                    hz.shear_yield_fos,
+                    hz.spalling_fos
+                ), format!(
+                    "Subsurface shear approaches contact fatigue limit ({:.1} MPa). Increase R* or contact length, tighten pin-bore clearance, or apply surface hardening.",
+                    hz.spalling_limit_mpa
+                ));
+        }
+        audit.hertz_contact = Some(hz.clone());
     }
     if let Some(f_spec) = exec.spec.fatigue {
         if let Some(vm_mpa) = audit.max_von_mises_mpa {
@@ -747,29 +779,20 @@ pub fn audit_executed_simulation(exec: &ExecutedSimulation) -> EngineeringAudit 
                     audit.verdict = AuditVerdict::Warning;
                     audit.score_0_100 = audit.score_0_100.min(72);
                 }
-                audit.recommendations.insert(
-                    0,
-                    RedesignAction {
-                        category: "FATIGUE_LIFE".into(),
-                        priority: if fres.goodman_fos < 1.0 {
+                prepend_rec(&mut audit.recommendations, "FATIGUE_LIFE", if fres.goodman_fos < 1.0 {
                             "CRITICAL"
                         } else {
                             "RECOMMENDED"
-                        }
-                        .into(),
-                        summary: format!(
+                        }, format!(
                             "High-cycle fatigue Goodman FoS = {:.2}x (Soderberg {:.2}x, life {:.2e} cycles vs target {:.2e})",
                             fres.goodman_fos, fres.soderberg_fos, fres.predicted_cycles, fres.target_cycles
-                        ),
-                        quantitative_detail: format!(
+                        ), format!(
                             "Alternating stress {:.1} MPa + mean stress {:.1} MPa (R={:.2}) vs endurance limit Se={:.1} MPa. Reduce notch Kt or upgrade alloy for infinite life.",
                             fres.alternating_stress_mpa,
                             fres.mean_stress_mpa,
                             fres.stress_ratio_r,
                             fres.endurance_limit_mpa
-                        ),
-                    },
-                );
+                        ));
             }
             audit.fatigue = Some(fres);
         }
@@ -836,81 +859,60 @@ pub fn audit_static(
         let bend_mult = ratio.sqrt();
         let axial_mult = ratio;
         let delta_bend_mm = (bend_mult - 1.0) * char_thick_mm * 0.35;
-        recs.push(RedesignAction {
-            category: "THICKEN".into(),
-            priority: if fos < 1.15 { "CRITICAL" } else { "RECOMMENDED" }.into(),
-            summary: format!(
+        push_rec(&mut recs, "THICKEN", if fos < 1.15 { "CRITICAL" } else { "RECOMMENDED" }, format!(
                 "Increase local cross-section thickness near ({:.1}, {:.1}, {:.1}) mm by +{:.0}% (~+{:.1} mm)",
                 hot_mm[0],
                 hot_mm[1],
                 hot_mm[2],
                 (bend_mult - 1.0) * 100.0,
                 delta_bend_mm.max(0.5)
-            ),
-            quantitative_detail: format!(
+            ), format!(
                 "Bending-dominated scaling requires t_new/t_old >= sqrt({target_fos:.2}/{fos:.2}) = {bend_mult:.2}x \
                  (pure membrane/axial requires {axial_mult:.2}x) to drop Von Mises from {max_vm_mpa:.1} MPa to <= {:.1} MPa.",
                 yield_mpa / target_fos
-            ),
-        });
+            ));
     }
 
     if kt_est > 2.1 {
         let r_fillet = (char_thick_mm * 0.18).clamp(2.0, 12.0);
-        recs.push(RedesignAction {
-            category: "FILLET".into(),
-            priority: if fos < target_fos {
+        push_rec(&mut recs, "FILLET", if fos < target_fos {
                 "CRITICAL"
             } else {
                 "RECOMMENDED"
-            }
-            .into(),
-            summary: format!(
+            }, format!(
                 "Add R{:.1} mm stress-relief fillet or gusset rib at hotspot ({:.1}, {:.1}, {:.1}) mm",
                 r_fillet, hot_mm[0], hot_mm[1], hot_mm[2]
-            ),
-            quantitative_detail: format!(
+            ), format!(
                 "Local stress concentration ratio Kt_est = {kt_est:.2}x (peak {max_vm_mpa:.1} MPa vs P85 {:.1} MPa). \
                  A smooth R{r_fillet:.1} mm fillet typically reduces peak notch stress by 25%-40% with < 2% mass penalty.",
                 p85 * 1e-6
-            ),
-        });
+            ));
     }
 
     // Stiffness / precision deflection check
     let span_mm = sz.x.max(sz.y).max(sz.z) * 1e3;
     if max_disp_mm > span_mm / 250.0 {
-        recs.push(RedesignAction {
-            category: "STIFFEN".into(),
-            priority: "RECOMMENDED".into(),
-            summary: format!(
+        push_rec(&mut recs, "STIFFEN", "RECOMMENDED", format!(
                 "High elastic deflection ({max_disp_mm:.3} mm = L/{:.0}); add triangular stiffening gussets",
                 span_mm / max_disp_mm.max(1e-6)
-            ),
-            quantitative_detail: format!(
+            ), format!(
                 "Deflection exceeds L/250 precision CNC threshold ({:.3} mm). Switching to higher-modulus alloy or adding ribs raises EI directly.",
                 span_mm / 250.0
-            ),
-        });
+            ));
     }
 
     // Over-engineered weight reduction opportunity!
     if fos > target_fos * 2.5 {
         let save_pct = ((1.0 - (target_fos * 1.5 / fos).sqrt()) * 100.0).clamp(15.0, 50.0);
-        recs.push(RedesignAction {
-            category: "LIGHTWEIGHT".into(),
-            priority: "OPTIMIZATION".into(),
-            summary: format!(
+        push_rec(&mut recs, "LIGHTWEIGHT", "OPTIMIZATION", format!(
                 "Structure is over-designed (FoS={fos:.2}x >> target {target_fos:.1}x); run SIMP topology optimization to cut ~{save_pct:.0}% mass"
-            ),
-            quantitative_detail: format!(
+            ), format!(
                 "Peak stress {max_vm_mpa:.1} MPa uses only {:.1}% of {} yield ({yield_mpa:.0} MPa). \
                  Run `solve: topopt(volume={:.2})` to carve out zero-stress dead zones.",
                 yield_ratio * 100.0,
                 mat.id,
                 (1.0 - save_pct / 100.0).clamp(0.45, 0.80)
-            ),
-        });
+            ));
     }
 
     // Material substitution matrix
@@ -947,101 +949,70 @@ pub fn audit_static(
 
     if fos < target_fos {
         if let Some(best) = alts.first() {
-            recs.push(RedesignAction {
-                category: "MATERIAL_SWAP".into(),
-                priority: "RECOMMENDED".into(),
-                summary: format!(
+            push_rec(&mut recs, "MATERIAL_SWAP", "RECOMMENDED", format!(
                     "Drop-in material upgrade: {} -> {} raises FoS to {:.2}x (mass {:+.1}%, cost {:.1}x)",
                     mat.id, best.material_id, best.predicted_fos, best.mass_delta_pct, best.cost_ratio
-                ),
-                quantitative_detail: format!(
+                ), format!(
                     "Requires zero CAD geometry changes. {} achieves FoS={:.2}x >= target {:.1}x.",
                     best.name, best.predicted_fos, target_fos
-                ),
-            });
+                ));
         }
     }
 
     if let Some(fi) = res.max_tsai_wu_index {
         if fi >= 1.0 / (target_fos * target_fos) {
-            recs.push(RedesignAction {
-                category: "COMPOSITE_LAYUP".into(),
-                priority: if fi >= 1.0 { "CRITICAL" } else { "RECOMMENDED" }.into(),
-                summary: format!(
+            push_rec(&mut recs, "COMPOSITE_LAYUP", if fi >= 1.0 { "CRITICAL" } else { "RECOMMENDED" }, format!(
                     "Anisotropic Tsai-Wu failure index FI = {fi:.3} (FoS = {:.2}x); align principal fibers/print layers with peak load path",
                     res.min_tsai_wu_fos.unwrap_or(fos)
-                ),
-                quantitative_detail: format!(
+                ), format!(
                     "Orthotropic {} exhibits directional strength sensitivity (orientation {:?} deg). Re-orienting build/fiber axes or switching to CFRP_Woven eliminates transverse/Z-interlayer delamination.",
                     mat.id, mat.orientation_deg
-                ),
-            });
+                ));
         }
     }
 
     if res.zz_error_pct > 10.0 {
-        recs.push(RedesignAction {
-            category: "MESH_REFINE".into(),
-            priority: if res.zz_error_pct > 20.0 {
+        push_rec(&mut recs, "MESH_REFINE", if res.zz_error_pct > 20.0 {
                 "CRITICAL"
             } else {
                 "RECOMMENDED"
-            }
-            .into(),
-            summary: format!(
+            }, format!(
                 "Zienkiewicz-Zhu discretization error eta = {:.1}% (> 10% target); refine mesh size by 0.6x or switch to TET10",
                 res.zz_error_pct
-            ),
-            quantitative_detail: format!(
+            ), format!(
                 "High stress-gradient discontinuity detected across elements (ZZ energy-norm error {:.2}%). Reducing cell size cuts discretization error roughly linearly for HEX8 and quadratically for TET10.",
                 res.zz_error_pct
-            ),
-        });
+            ));
     }
 
-    EngineeringAudit {
-        model_name: model_name.into(),
-        analysis: if res.contact_iterations > 0 {
+    let mut a = EngineeringAudit::empty(
+        model_name,
+        if res.contact_iterations > 0 {
             "static_compression_contact"
         } else if mat.is_orthotropic() {
             "orthotropic_static"
         } else {
             "linear_static"
-        }
-        .into(),
-        verdict,
-        score_0_100: score,
-        target_safety_factor: target_fos,
-        min_safety_factor: Some(fos),
-        yield_ratio: Some(yield_ratio),
-        max_von_mises_mpa: Some(max_vm_mpa),
-        max_displacement_mm: Some(max_disp_mm),
-        stress_concentration_est: Some(kt_est),
-        zz_error_pct: Some(res.zz_error_pct),
-        max_tsai_wu_index: res.max_tsai_wu_index,
-        max_eq_plastic_strain: None,
-        plastic_zone_pct: None,
-        max_green_strain: None,
-        harmonic_peak_freq_hz: None,
-        harmonic_peak_q: None,
-        dynamic_amplification_factor: None,
-        fatigue: None,
-        adaptive_history: Vec::new(),
-        max_temp_c: None,
-        thermal_margin_c: None,
-        first_natural_freq_hz: None,
-        reactions: res.anchor_reactions.clone(),
-        equilibrium_force_residual_n: Some(
-            (res.applied_force_sum + res.reaction_force_sum).norm(),
-        ),
-        equilibrium_moment_residual_nm: Some(
-            (res.applied_moment_sum + res.reaction_moment_sum).norm(),
-        ),
-        hotspots,
-        recommendations: recs,
-        material_alternatives: alts,
-        ..EngineeringAudit::empty("", "")
-    }
+        },
+    );
+    a.verdict = verdict;
+    a.score_0_100 = score;
+    a.target_safety_factor = target_fos;
+    a.min_safety_factor = Some(fos);
+    a.yield_ratio = Some(yield_ratio);
+    a.max_von_mises_mpa = Some(max_vm_mpa);
+    a.max_displacement_mm = Some(max_disp_mm);
+    a.stress_concentration_est = Some(kt_est);
+    a.zz_error_pct = Some(res.zz_error_pct);
+    a.max_tsai_wu_index = res.max_tsai_wu_index;
+    a.reactions = res.anchor_reactions.clone();
+    a.equilibrium_force_residual_n = Some((res.applied_force_sum + res.reaction_force_sum).norm());
+    a.equilibrium_moment_residual_nm =
+        Some((res.applied_moment_sum + res.reaction_moment_sum).norm());
+    a.hotspots = hotspots;
+    a.recommendations = recs;
+    a.material_alternatives = alts;
+    a
 }
 
 /// Deterministic AI Engineering Audit for Nonlinear J2 Elasto-Plastic Simulations.
@@ -1060,44 +1031,28 @@ pub fn audit_plastic(
     if pl.max_eq_plastic_strain > 0.02 {
         base.verdict = AuditVerdict::Fail;
         base.score_0_100 = base.score_0_100.min(35);
-        base.recommendations.insert(
-            0,
-            RedesignAction {
-                category: "PLASTIC_YIELD".into(),
-                priority: "CRITICAL".into(),
-                summary: format!(
+        prepend_rec(&mut base.recommendations, "PLASTIC_YIELD", "CRITICAL", format!(
                     "Excessive permanent plastic strain eps_p = {:.3}% ({:.1}% volume yielded)",
                     pl.max_eq_plastic_strain * 100.0,
                     pl.plastic_zone_fraction * 100.0
-                ),
-                quantitative_detail: format!(
+                ), format!(
                     "J2 elasto-plastic solve exceeded 2.0% plastic strain limit over {:.1}% of volume ({} Newton iterations). Reinforce plastic hinge zone or upgrade to higher-yield alloy.",
                     pl.plastic_zone_fraction * 100.0,
                     pl.total_nr_iterations
-                ),
-            },
-        );
+                ));
     } else if pl.max_eq_plastic_strain > 1e-5 {
         if base.verdict == AuditVerdict::Pass {
             base.verdict = AuditVerdict::Warning;
             base.score_0_100 = base.score_0_100.min(78);
         }
-        base.recommendations.insert(
-            0,
-            RedesignAction {
-                category: "LOCAL_PLASTICITY".into(),
-                priority: "RECOMMENDED".into(),
-                summary: format!(
+        prepend_rec(&mut base.recommendations, "LOCAL_PLASTICITY", "RECOMMENDED", format!(
                     "Localized yielding detected: max eps_p = {:.4}% ({:.2}% volume yielded)",
                     pl.max_eq_plastic_strain * 100.0,
                     pl.plastic_zone_fraction * 100.0
-                ),
-                quantitative_detail: format!(
+                ), format!(
                     "Structure remains stable under isotropic hardening (Et/E = {:.1}%), but permanent set will remain after unloading.",
                     pl.tangent_modulus_ratio * 100.0
-                ),
-            },
-        );
+                ));
     }
     base
 }
@@ -1118,67 +1073,43 @@ pub fn audit_creep(
     if !cr.strain_limit_passes {
         base.verdict = AuditVerdict::Fail;
         base.score_0_100 = base.score_0_100.min(35);
-        base.recommendations.insert(
-            0,
-            RedesignAction {
-                category: "CREEP_STRAIN_EXCEEDED".into(),
-                priority: "CRITICAL".into(),
-                summary: format!(
+        prepend_rec(&mut base.recommendations, "CREEP_STRAIN_EXCEEDED", "CRITICAL", format!(
                     "Creep strain {:.4}% exceeds engineering limit {:.2}% over {:.1}h at {:.0}C",
                     eps_pct, cr.max_strain_limit_pct, cr.duration_hours, cr.service_temp_c
-                ),
-                quantitative_detail: format!(
+                ), format!(
                     "Peak Norton creep strain reached {:.4}% (initial VM {:.2} MPa -> final {:.2} MPa, relaxation {:.1}%). Lower operating temperature, thicken load-bearing section, or upgrade to a superalloy (e.g. Inconel_718).",
                     eps_pct,
                     cr.initial_max_von_mises_pa * 1e-6,
                     cr.final_max_von_mises_pa * 1e-6,
                     cr.stress_relaxation_pct
-                ),
-            },
-        );
+                ));
     }
     if !cr.rupture_passes {
         base.verdict = AuditVerdict::Fail;
         base.score_0_100 = base.score_0_100.min(30);
-        base.recommendations.insert(
-            0,
-            RedesignAction {
-                category: "CREEP_RUPTURE_RISK".into(),
-                priority: "CRITICAL".into(),
-                summary: format!(
+        prepend_rec(&mut base.recommendations, "CREEP_RUPTURE_RISK", "CRITICAL", format!(
                     "Larson-Miller rupture life {:.1}h < required {:.1}h (life FoS = {:.2}x)",
                     cr.rupture_time_hours, cr.duration_hours, cr.rupture_life_fos
-                ),
-                quantitative_detail: format!(
+                ), format!(
                     "At T={:.0}C (P_LM={:.1}, C_LM={:.1}), predicted creep-rupture time {:.1}h is below target service duration {:.1}h. Reduce peak stress or temperature immediately.",
                     cr.service_temp_c,
                     cr.larson_miller_param,
                     cr.larson_miller_c,
                     cr.rupture_time_hours,
                     cr.duration_hours
-                ),
-            },
-        );
+                ));
     } else if cr.rupture_life_fos < target_fos {
         if base.verdict == AuditVerdict::Pass {
             base.verdict = AuditVerdict::Warning;
             base.score_0_100 = base.score_0_100.min(72);
         }
-        base.recommendations.insert(
-            0,
-            RedesignAction {
-                category: "CREEP_RUPTURE_RISK".into(),
-                priority: "RECOMMENDED".into(),
-                summary: format!(
+        prepend_rec(&mut base.recommendations, "CREEP_RUPTURE_RISK", "RECOMMENDED", format!(
                     "Low Larson-Miller rupture life margin: FoS = {:.2}x < target {:.2}x",
                     cr.rupture_life_fos, target_fos
-                ),
-                quantitative_detail: format!(
+                ), format!(
                     "Predicted rupture time {:.1}h vs service {:.1}h (creep strain {:.4}%). Consider modest section thickening or active cooling.",
                     cr.rupture_time_hours, cr.duration_hours, eps_pct
-                ),
-            },
-        );
+                ));
     }
     base
 }
@@ -1210,52 +1141,36 @@ pub fn audit_electro_thermal(
     if margin_c < 0.0 {
         base.verdict = AuditVerdict::Fail;
         base.score_0_100 = base.score_0_100.min(30);
-        base.recommendations.insert(
-            0,
-            RedesignAction {
-                category: "JOULE_OVERHEAT".into(),
-                priority: "CRITICAL".into(),
-                summary: format!(
+        prepend_rec(&mut base.recommendations, "JOULE_OVERHEAT", "CRITICAL", format!(
                     "Joule heating peak {:.1} C exceeds {} limit {:.0} C (P={:.1} W, I={:.1} A)",
                     et.thermal_result.max_temp_c,
                     mat.id,
                     mat.max_service_temp_c,
                     et.joule_power_w,
                     et.total_current_a
-                ),
-                quantitative_detail: format!(
+                ), format!(
                     "Resistance R={:.3e} Ohm carrying {:.1} A (J_max={:.2} A/mm^2) produces {:.1} W Joule heat. Increase conductor cross-section, upgrade to Copper_C110, or add convective cooling.",
                     et.resistance_ohm,
                     et.total_current_a,
                     et.max_current_density_a_mm2,
                     et.joule_power_w
-                ),
-            },
-        );
+                ));
     } else if et.max_current_density_a_mm2 > 20.0 {
         if base.verdict == AuditVerdict::Pass {
             base.verdict = AuditVerdict::Warning;
             base.score_0_100 = base.score_0_100.min(76);
         }
-        base.recommendations.insert(
-            0,
-            RedesignAction {
-                category: "JOULE_OVERHEAT".into(),
-                priority: "RECOMMENDED".into(),
-                summary: format!(
+        prepend_rec(&mut base.recommendations, "JOULE_OVERHEAT", "RECOMMENDED", format!(
                     "High busbar current density J_max = {:.2} A/mm^2 (> 20 A/mm^2 continuous rating)",
                     et.max_current_density_a_mm2
-                ),
-                quantitative_detail: format!(
+                ), format!(
                     "Total current {:.1} A (R={:.3e} Ohm, P={:.1} W, T_max={:.1} C). Widen current-carrying cross-section to reduce Joule heating and voltage drop ({:.4} V).",
                     et.total_current_a,
                     et.resistance_ohm,
                     et.joule_power_w,
                     et.thermal_result.max_temp_c,
                     et.voltage_drop_v
-                ),
-            },
-        );
+                ));
     }
     base
 }
@@ -1289,14 +1204,10 @@ pub fn audit_thermal(
         let target_t = (mat.max_service_temp_c - 20.0).max(45.0);
         let amb_est = th.min_temp_c.min(25.0);
         let boost = ((th.max_temp_c - amb_est) / (target_t - amb_est).max(5.0)).max(1.2);
-        recs.push(RedesignAction {
-            category: "COOLING".into(),
-            priority: if margin_c < 0.0 { "CRITICAL" } else { "RECOMMENDED" }.into(),
-            summary: format!(
+        push_rec(&mut recs, "COOLING", if margin_c < 0.0 { "CRITICAL" } else { "RECOMMENDED" }, format!(
                 "Increase convective cooling (h * A) by {:.2}x or add forced airflow to keep T_max <= {:.0} C",
                 boost, target_t
-            ),
-            quantitative_detail: format!(
+            ), format!(
                 "Peak temperature {:.1} C leaves only {:.1} C margin below {} limit ({:.0} C). \
                  Switching to Copper_C110 (k=388 W/mK) cuts internal conductive Delta-T ({:.1} K) by 57%.",
                 th.max_temp_c,
@@ -1304,26 +1215,20 @@ pub fn audit_thermal(
                 mat.id,
                 mat.max_service_temp_c,
                 th.max_temp_c - th.min_temp_c
-            ),
-        });
+            ));
     }
     if let Some(st) = coupled_static {
         if st.min_safety_factor < target_fos {
-            recs.push(RedesignAction {
-                category: "THERMAL_RELIEF".into(),
-                priority: "RECOMMENDED".into(),
-                summary: format!(
+            push_rec(&mut recs, "THERMAL_RELIEF", "RECOMMENDED", format!(
                     "Thermal expansion stress ({:.1} MPa, FoS={:.2}x) below target {target_fos:.1}x; use slotted mounting holes",
                     st.max_von_mises * 1e-6,
                     st.min_safety_factor
-                ),
-                quantitative_detail: format!(
+                ), format!(
                     "Unconstrained thermal expansion is {:.3} mm (alpha={:.1}e-6/K). \
                      Allowing sliding on one mounting bolt eliminates constrained thermal compression.",
                     st.max_displacement * 1e3,
                     mat.thermal_expansion * 1e6
-                ),
-            });
+                ));
         }
     }
 
@@ -1333,46 +1238,35 @@ pub fn audit_thermal(
         AuditVerdict::Fail => 30,
     };
 
-    EngineeringAudit {
-        model_name: model_name.into(),
-        analysis: if coupled_static.is_some() {
+    let mut a = EngineeringAudit::empty(
+        model_name,
+        if coupled_static.is_some() {
             "thermo_elastic"
         } else {
             "thermal"
-        }
-        .into(),
-        verdict,
-        score_0_100: score,
-        target_safety_factor: target_fos,
-        min_safety_factor: coupled_static.map(|s| s.min_safety_factor),
-        yield_ratio: coupled_static.map(|s| s.yield_ratio),
-        max_von_mises_mpa: coupled_static.map(|s| s.max_von_mises * 1e-6),
-        max_displacement_mm: coupled_static.map(|s| s.max_displacement * 1e3),
-        stress_concentration_est: None,
-        zz_error_pct: coupled_static.map(|s| s.zz_error_pct),
-        max_tsai_wu_index: coupled_static.and_then(|s| s.max_tsai_wu_index),
-        max_eq_plastic_strain: None,
-        plastic_zone_pct: None,
-        max_green_strain: None,
-        harmonic_peak_freq_hz: None,
-        harmonic_peak_q: None,
-        dynamic_amplification_factor: None,
-        fatigue: None,
-        adaptive_history: Vec::new(),
-        max_temp_c: Some(th.max_temp_c),
-        thermal_margin_c: Some(margin_c),
-        first_natural_freq_hz: None,
-        reactions: coupled_static
-            .map(|s| s.anchor_reactions.clone())
-            .unwrap_or_default(),
-        equilibrium_force_residual_n: coupled_static
-            .map(|s| (s.applied_force_sum + s.reaction_force_sum).norm()),
-        equilibrium_moment_residual_nm: coupled_static
-            .map(|s| (s.applied_moment_sum + s.reaction_moment_sum).norm()),
-        hotspots,
-        recommendations: recs,
-        ..EngineeringAudit::empty("", "")
-    }
+        },
+    );
+    a.verdict = verdict;
+    a.score_0_100 = score;
+    a.target_safety_factor = target_fos;
+    a.min_safety_factor = coupled_static.map(|s| s.min_safety_factor);
+    a.yield_ratio = coupled_static.map(|s| s.yield_ratio);
+    a.max_von_mises_mpa = coupled_static.map(|s| s.max_von_mises * 1e-6);
+    a.max_displacement_mm = coupled_static.map(|s| s.max_displacement * 1e3);
+    a.zz_error_pct = coupled_static.map(|s| s.zz_error_pct);
+    a.max_tsai_wu_index = coupled_static.and_then(|s| s.max_tsai_wu_index);
+    a.max_temp_c = Some(th.max_temp_c);
+    a.thermal_margin_c = Some(margin_c);
+    a.reactions = coupled_static
+        .map(|s| s.anchor_reactions.clone())
+        .unwrap_or_default();
+    a.equilibrium_force_residual_n =
+        coupled_static.map(|s| (s.applied_force_sum + s.reaction_force_sum).norm());
+    a.equilibrium_moment_residual_nm =
+        coupled_static.map(|s| (s.applied_moment_sum + s.reaction_moment_sum).norm());
+    a.hotspots = hotspots;
+    a.recommendations = recs;
+    a
 }
 
 /// Deterministic Engineering Audit for 3D Acoustic Helmholtz Cavity Eigenmodes.
@@ -1403,35 +1297,25 @@ pub fn audit_darcy(model_name: &str, dr: &DarcyResult) -> EngineeringAudit {
     if dr.piping_safety_factor < 1.0 {
         a.verdict = AuditVerdict::Fail;
         a.score_0_100 = 25;
-        a.recommendations.push(RedesignAction {
-            category: "PIPING_RISK".into(),
-            priority: "CRITICAL".into(),
-            summary: format!(
+        push_rec(&mut a.recommendations, "PIPING_RISK", "CRITICAL", format!(
                 "Critical hydraulic piping risk: i_max={:.3} exceeds critical i_c={:.2} (SF={:.2}x < 1.0)",
                 dr.max_hydraulic_gradient, dr.critical_hydraulic_gradient, dr.piping_safety_factor
-            ),
-            quantitative_detail: format!(
+            ), format!(
                 "Seepage flow Q={:.3} L/min across dP={:.1} kPa (k_eff={:.3e} m^2). Lengthen seepage path, install a low-permeability cutoff wall, or add downstream weighted filter blanket.",
                 dr.total_flow_lpm,
                 dr.pressure_drop_pa * 1e-3,
                 dr.effective_permeability_m2
-            ),
-        });
+            ));
     } else if !dr.piping_passes {
         a.verdict = AuditVerdict::Warning;
         a.score_0_100 = 70;
-        a.recommendations.push(RedesignAction {
-            category: "PIPING_RISK".into(),
-            priority: "RECOMMENDED".into(),
-            summary: format!(
+        push_rec(&mut a.recommendations, "PIPING_RISK", "RECOMMENDED", format!(
                 "Low piping safety margin: SF={:.2}x < 2.0 (i_max={:.3} vs i_c={:.2})",
                 dr.piping_safety_factor, dr.max_hydraulic_gradient, dr.critical_hydraulic_gradient
-            ),
-            quantitative_detail: format!(
+            ), format!(
                 "Increase seepage path length or add graded drainage filter to raise Terzaghi piping SF above 2.0 (Q={:.3} L/min).",
                 dr.total_flow_lpm
-            ),
-        });
+            ));
     }
     a
 }
@@ -1451,12 +1335,7 @@ pub fn audit_modal(
     if f1 <= 1e-2 {
         verdict = AuditVerdict::Fail;
         score = 10;
-        recs.push(RedesignAction {
-            category: "RIGID_BODY_MODE".into(),
-            priority: "CRITICAL".into(),
-            summary: format!("Zero-frequency rigid-body mode detected (f1 = {f1:.4} Hz); check boundary supports"),
-            quantitative_detail: "An unconstrained mechanism or numerical rank deficiency exists in the modal model.".into(),
-        });
+        push_rec(&mut recs, "RIGID_BODY_MODE", "CRITICAL", format!("Zero-frequency rigid-body mode detected (f1 = {f1:.4} Hz); check boundary supports"), "An unconstrained mechanism or numerical rank deficiency exists in the modal model.".into());
     } else if let Some(f_ex) = excitation_hz {
         // Check fundamental (1x) and 2-blade propeller harmonic (2x) against all extracted modes
         for (h_mult, label) in [(1.0, "1X shaft"), (2.0, "2X blade-pass")] {
@@ -1467,23 +1346,18 @@ pub fn audit_modal(
                     verdict = AuditVerdict::Fail;
                     score = 35;
                     let req_stiff = (1.25 / (m.frequency_hz / f_target).max(0.1)).powi(2);
-                    recs.push(RedesignAction {
-                        category: "STIFFEN_MODAL".into(),
-                        priority: "CRITICAL".into(),
-                        summary: format!(
+                    push_rec(&mut recs, "STIFFEN_MODAL", "CRITICAL", format!(
                             "Mode {} ({:.1} Hz) collides with {label} excitation ({:.1} Hz, sep {:.1}% < 20%)",
                             m.mode_index,
                             m.frequency_hz,
                             f_target,
                             sep * 100.0
-                        ),
-                        quantitative_detail: format!(
+                        ), format!(
                             "Increase arm height by +{:.0}% (f ~ h) or raise EI/m by {req_stiff:.2}x to shift Mode {} above {:.1} Hz.",
                             (1.25 * f_target / m.frequency_hz.max(1.0) - 1.0).max(0.15) * 100.0,
                             m.mode_index,
                             f_target * 1.25
-                        ),
-                    });
+                        ));
                 } else if sep < 0.30 && verdict == AuditVerdict::Pass {
                     verdict = AuditVerdict::Warning;
                     score = 75;
@@ -1491,20 +1365,15 @@ pub fn audit_modal(
             }
         }
         if recs.is_empty() {
-            recs.push(RedesignAction {
-                category: "RESONANCE_CLEAR".into(),
-                priority: "OPTIMIZATION".into(),
-                summary: format!(
+            push_rec(&mut recs, "RESONANCE_CLEAR", "OPTIMIZATION", format!(
                     "All {} extracted modes clear {:.0} Hz excitation ({:.0} RPM) with > 20% frequency margin",
                     modal.modes.len(),
                     f_ex,
                     f_ex * 60.0
-                ),
-                quantitative_detail: format!(
+                ), format!(
                     "Fundamental Mode 1 = {f1:.1} Hz ({} total mass {:.3} kg).",
                     mat.id, modal.total_mass_kg
-                ),
-            });
+                ));
         }
     }
 
@@ -1514,34 +1383,26 @@ pub fn audit_modal(
         .copied()
         .fold(0.0_f64, f64::max);
     if max_cum_mass < 0.90 {
-        recs.push(RedesignAction {
-            category: "MODAL_MASS_INSUFFICIENT".into(),
-            priority: "RECOMMENDED".into(),
-            summary: format!(
+        push_rec(&mut recs, "MODAL_MASS_INSUFFICIENT", "RECOMMENDED", format!(
                 "Cumulative effective modal mass ({:.1}% X / {:.1}% Y / {:.1}% Z) is below 90% NASA-STD-7002 / ASCE 7 threshold",
                 modal.cumulative_mass_ratios[0] * 100.0,
                 modal.cumulative_mass_ratios[1] * 100.0,
                 modal.cumulative_mass_ratios[2] * 100.0
-            ),
-            quantitative_detail: format!(
+            ), format!(
                 "Increase extracted mode count beyond {} (e.g. modes={}) to capture >= 90% effective modal mass along active excitation axes.",
                 modal.modes.len(),
                 (modal.modes.len() * 2).max(12)
-            ),
-        });
+            ));
     }
 
-    EngineeringAudit {
-        model_name: model_name.into(),
-        analysis: "modal".into(),
-        verdict,
-        score_0_100: score,
-        target_safety_factor: 1.25,
-        first_natural_freq_hz: Some(f1),
-        modal_mass_ratios_xyz: Some(modal.cumulative_mass_ratios),
-        recommendations: recs,
-        ..EngineeringAudit::empty("", "")
-    }
+    let mut a = EngineeringAudit::empty(model_name, "modal");
+    a.verdict = verdict;
+    a.score_0_100 = score;
+    a.target_safety_factor = 1.25;
+    a.first_natural_freq_hz = Some(f1);
+    a.modal_mass_ratios_xyz = Some(modal.cumulative_mass_ratios);
+    a.recommendations = recs;
+    a
 }
 
 /// Deterministic Harmonic Frequency Response (FRF) Engineering Audit.
@@ -1560,36 +1421,28 @@ pub fn audit_harmonic(model_name: &str, hm: &HarmonicResult) -> EngineeringAudit
     };
     let mut recs = Vec::new();
     if hm.peak_amplification_q > 10.0 {
-        recs.push(RedesignAction {
-            category: "HARMONIC_DAMPING".into(),
-            priority: "RECOMMENDED".into(),
-            summary: format!(
+        push_rec(&mut recs, "HARMONIC_DAMPING", "RECOMMENDED", format!(
                 "Sharp resonant peak at {:.1} Hz (Q = {:.1}x, peak amp {:.3} mm, zeta = {:.3})",
                 hm.peak_freq_hz,
                 hm.peak_amplification_q,
                 hm.peak_amplitude_m * 1e3,
                 hm.damping_ratio
-            ),
-            quantitative_detail: format!(
+            ), format!(
                 "Dynamic magnification Q = {:.1}x relative to static amplitude {:.4} mm. Add viscoelastic damping or stiffen structure to shift resonance outside sweep band.",
                 hm.peak_amplification_q,
                 hm.static_amplitude_m * 1e3
-            ),
-        });
+            ));
     }
-    EngineeringAudit {
-        model_name: model_name.into(),
-        analysis: "harmonic_frf".into(),
-        verdict,
-        score_0_100: score,
-        target_safety_factor: 1.5,
-        max_displacement_mm: Some(hm.peak_amplitude_m * 1e3),
-        harmonic_peak_freq_hz: Some(hm.peak_freq_hz),
-        harmonic_peak_q: Some(hm.peak_amplification_q),
-        first_natural_freq_hz: hm.modal_frequencies_hz.first().copied(),
-        recommendations: recs,
-        ..EngineeringAudit::empty("", "")
-    }
+    let mut a = EngineeringAudit::empty(model_name, "harmonic_frf");
+    a.verdict = verdict;
+    a.score_0_100 = score;
+    a.target_safety_factor = 1.5;
+    a.max_displacement_mm = Some(hm.peak_amplitude_m * 1e3);
+    a.harmonic_peak_freq_hz = Some(hm.peak_freq_hz);
+    a.harmonic_peak_q = Some(hm.peak_amplification_q);
+    a.first_natural_freq_hz = hm.modal_frequencies_hz.first().copied();
+    a.recommendations = recs;
+    a
 }
 
 /// Deterministic Implicit Newmark-beta Transient Dynamics Engineering Audit.
@@ -1615,48 +1468,40 @@ pub fn audit_transient_dynamic(
     };
     let mut recs = Vec::new();
     if fos < target_fos {
-        recs.push(RedesignAction {
-            category: "DYNAMIC_IMPACT".into(),
-            priority: if fos < 1.15 { "CRITICAL" } else { "RECOMMENDED" }.into(),
-            summary: format!(
+        push_rec(&mut recs, "DYNAMIC_IMPACT", if fos < 1.15 { "CRITICAL" } else { "RECOMMENDED" }, format!(
                 "Peak transient dynamic stress {:.1} MPa at t={:.2} ms yields FoS={:.2}x < target {:.1}x",
                 td.peak_von_mises_pa * 1e-6,
                 td.peak_time_s * 1e3,
                 fos,
                 target_fos
-            ),
-            quantitative_detail: format!(
+            ), format!(
                 "Peak dynamic deflection {:.3} mm under '{}' load (zeta={:.3}). Add structural damping or stiffen load path to attenuate transient overshoot.",
                 td.peak_displacement_m * 1e3,
                 td.load_profile_name,
                 td.damping_ratio
-            ),
-        });
+            ));
     }
-    EngineeringAudit {
-        model_name: model_name.into(),
-        analysis: "transient_dynamic_newmark".into(),
-        verdict,
-        score_0_100: score,
-        target_safety_factor: target_fos,
-        min_safety_factor: Some(fos),
-        yield_ratio: if fos > 1e-6 { Some(1.0 / fos) } else { None },
-        max_von_mises_mpa: Some(td.peak_von_mises_pa * 1e-6),
-        max_displacement_mm: Some(td.peak_displacement_m * 1e3),
-        dynamic_amplification_factor: Some(td.daf),
-        hotspots: vec![HotspotInfo {
-            rank: 1,
-            value: td.peak_von_mises_pa * 1e-6,
-            unit: "MPa".into(),
-            position_mm: [
-                td.peak_von_mises_pos.x * 1e3,
-                td.peak_von_mises_pos.y * 1e3,
-                td.peak_von_mises_pos.z * 1e3,
-            ],
-        }],
-        recommendations: recs,
-        ..EngineeringAudit::empty("", "")
-    }
+    let mut a = EngineeringAudit::empty(model_name, "transient_dynamic_newmark");
+    a.verdict = verdict;
+    a.score_0_100 = score;
+    a.target_safety_factor = target_fos;
+    a.min_safety_factor = Some(fos);
+    a.yield_ratio = if fos > 1e-6 { Some(1.0 / fos) } else { None };
+    a.max_von_mises_mpa = Some(td.peak_von_mises_pa * 1e-6);
+    a.max_displacement_mm = Some(td.peak_displacement_m * 1e3);
+    a.dynamic_amplification_factor = Some(td.daf);
+    a.hotspots = vec![HotspotInfo {
+        rank: 1,
+        value: td.peak_von_mises_pa * 1e-6,
+        unit: "MPa".into(),
+        position_mm: [
+            td.peak_von_mises_pos.x * 1e3,
+            td.peak_von_mises_pos.y * 1e3,
+            td.peak_von_mises_pos.z * 1e3,
+        ],
+    }];
+    a.recommendations = recs;
+    a
 }
 
 /// Deterministic NASA GEVS / MIL-STD-810 Random Vibration PSD & Steinberg Fatigue Audit.
@@ -1683,57 +1528,48 @@ pub fn audit_random_vibration(
     };
     let mut recs = Vec::new();
     if dmg >= 1.0 || fos < target_fos {
-        recs.push(RedesignAction {
-            category: "RANDOM_VIBRATION".into(),
-            priority: if dmg >= 1.0 || fos < 1.0 {
+        push_rec(&mut recs, "RANDOM_VIBRATION", if dmg >= 1.0 || fos < 1.0 {
                 "CRITICAL"
             } else {
                 "RECOMMENDED"
-            }
-            .into(),
-            summary: format!(
+            }, format!(
                 "3-sigma Von Mises {:.1} MPa (FoS={:.2}x) and Steinberg 3-band damage D={:.3} over {:.0}s (peak {:.1} Grms)",
                 rv.max_vm_3sigma_pa * 1e-6,
                 fos,
                 dmg,
                 rv.steinberg.duration_s,
                 rv.max_accel_1sigma_g
-            ),
-            quantitative_detail: format!(
+            ), format!(
                 "Input {:.2} Grms amplified to {:.2} Grms at f0={:.1} Hz (zeta={:.3}). Increase primary stiffness to push f1 above PSD plateau or add constrained-layer viscoelastic damping.",
                 rv.input_grms,
                 rv.max_accel_1sigma_g,
                 rv.steinberg.zero_crossing_hz,
                 rv.damping_ratio
-            ),
-        });
+            ));
     }
-    EngineeringAudit {
-        model_name: model_name.into(),
-        analysis: "random_vibration_psd".into(),
-        verdict,
-        score_0_100: score,
-        target_safety_factor: target_fos,
-        min_safety_factor: Some(fos),
-        yield_ratio: if fos > 1e-6 { Some(1.0 / fos) } else { None },
-        max_von_mises_mpa: Some(rv.max_vm_3sigma_pa * 1e-6),
-        max_displacement_mm: Some(rv.max_disp_3sigma_m * 1e3),
-        harmonic_peak_freq_hz: rv.modal_participation.first().map(|m| m.freq_hz),
-        harmonic_peak_q: Some(0.5 / rv.damping_ratio.max(1e-4)),
-        first_natural_freq_hz: rv.modal_participation.first().map(|m| m.freq_hz),
-        hotspots: vec![HotspotInfo {
-            rank: 1,
-            value: rv.max_vm_3sigma_pa * 1e-6,
-            unit: "MPa (3-sigma)".into(),
-            position_mm: [
-                rv.peak_vm_pos.x * 1e3,
-                rv.peak_vm_pos.y * 1e3,
-                rv.peak_vm_pos.z * 1e3,
-            ],
-        }],
-        recommendations: recs,
-        ..EngineeringAudit::empty("", "")
-    }
+    let mut a = EngineeringAudit::empty(model_name, "random_vibration_psd");
+    a.verdict = verdict;
+    a.score_0_100 = score;
+    a.target_safety_factor = target_fos;
+    a.min_safety_factor = Some(fos);
+    a.yield_ratio = if fos > 1e-6 { Some(1.0 / fos) } else { None };
+    a.max_von_mises_mpa = Some(rv.max_vm_3sigma_pa * 1e-6);
+    a.max_displacement_mm = Some(rv.max_disp_3sigma_m * 1e3);
+    a.harmonic_peak_freq_hz = rv.modal_participation.first().map(|m| m.freq_hz);
+    a.harmonic_peak_q = Some(0.5 / rv.damping_ratio.max(1e-4));
+    a.first_natural_freq_hz = rv.modal_participation.first().map(|m| m.freq_hz);
+    a.hotspots = vec![HotspotInfo {
+        rank: 1,
+        value: rv.max_vm_3sigma_pa * 1e-6,
+        unit: "MPa (3-sigma)".into(),
+        position_mm: [
+            rv.peak_vm_pos.x * 1e3,
+            rv.peak_vm_pos.y * 1e3,
+            rv.peak_vm_pos.z * 1e3,
+        ],
+    }];
+    a.recommendations = recs;
+    a
 }
 
 /// Deterministic Pre-Stressed / Stress-Stiffened Modal Engineering Audit.
@@ -1757,15 +1593,10 @@ pub fn audit_prestressed_modal(
                 a.verdict = AuditVerdict::Warning;
                 a.score_0_100 = a.score_0_100.min(72);
             }
-            a.recommendations.push(RedesignAction {
-                category: "STRESS_SOFTENING".into(),
-                priority: "RECOMMENDED".into(),
-                summary: format!(
+            push_rec(&mut a.recommendations, "STRESS_SOFTENING", "RECOMMENDED", format!(
                     "Compressive preload softened Mode 1 from {:.1} Hz to {:.1} Hz ({:+.1}% shift)",
                     fb, fp, sh
-                ),
-                quantitative_detail: "Significant stress softening indicates proximity to Euler buckling. Increase section inertia or reduce compressive axial load.".into(),
-            });
+                ), "Significant stress softening indicates proximity to Euler buckling. Increase section inertia or reduce compressive axial load.".into());
         }
     }
     a
@@ -1820,67 +1651,54 @@ pub fn audit_response_spectrum(
             verdict = AuditVerdict::Warning;
             score = score.min(78);
         }
-        recs.push(RedesignAction {
-            category: "MODAL_MASS_INSUFFICIENT".into(),
-            priority: "RECOMMENDED".into(),
-            summary: format!(
+        push_rec(&mut recs, "MODAL_MASS_INSUFFICIENT", "RECOMMENDED", format!(
                 "Directional cumulative effective modal mass is {:.1}% (< 90% NASA-STD-7002 / ASCE 7 requirement)",
                 rs.cumulative_dir_mass_ratio * 100.0
-            ),
-            quantitative_detail: format!(
+            ), format!(
                 "Increase modes beyond {} (e.g. modes={}) so >= 90% of structural mass participates along excitation direction.",
                 rs.mode_responses.len(),
                 (rs.mode_responses.len() * 2).max(12)
-            ),
-        });
+            ));
     }
     if fos < target_fos {
-        recs.push(RedesignAction {
-            category: "RESPONSE_SPECTRUM".into(),
-            priority: if fos < 1.0 { "CRITICAL" } else { "RECOMMENDED" }.into(),
-            summary: format!(
+        push_rec(&mut recs, "RESPONSE_SPECTRUM", if fos < 1.0 { "CRITICAL" } else { "RECOMMENDED" }, format!(
                 "{} spectral peak Von Mises {:.1} MPa (FoS {:.2}x < {:.1}x), base shear {:.1} N",
                 rs.method.as_str(),
                 rs.max_von_mises_pa * 1e-6,
                 fos,
                 target_fos,
                 rs.base_shear_n
-            ),
-            quantitative_detail: format!(
+            ), format!(
                 "Peak response displacement {:.3} mm (f1={:.1} Hz, zeta={:.3}). Stiffen primary load path or add structural damping.",
                 rs.max_disp_m * 1e3,
                 f1,
                 rs.damping_ratio
-            ),
-        });
+            ));
     }
 
-    EngineeringAudit {
-        model_name: model_name.into(),
-        analysis: "response_spectrum".into(),
-        verdict,
-        score_0_100: score,
-        target_safety_factor: target_fos,
-        min_safety_factor: Some(fos),
-        yield_ratio: if fos > 1e-6 { Some(1.0 / fos) } else { None },
-        max_von_mises_mpa: Some(rs.max_von_mises_pa * 1e-6),
-        max_displacement_mm: Some(rs.max_disp_m * 1e3),
-        first_natural_freq_hz: Some(f1),
-        modal_mass_ratios_xyz: Some(rs.modal_result.cumulative_mass_ratios),
-        response_spectrum: Some(Box::new(rs.clone())),
-        hotspots: vec![HotspotInfo {
-            rank: 1,
-            value: rs.max_von_mises_pa * 1e-6,
-            unit: "MPa".into(),
-            position_mm: [
-                rs.peak_vm_pos.x * 1e3,
-                rs.peak_vm_pos.y * 1e3,
-                rs.peak_vm_pos.z * 1e3,
-            ],
-        }],
-        recommendations: recs,
-        ..EngineeringAudit::empty("", "")
-    }
+    let mut a = EngineeringAudit::empty(model_name, "response_spectrum");
+    a.verdict = verdict;
+    a.score_0_100 = score;
+    a.target_safety_factor = target_fos;
+    a.min_safety_factor = Some(fos);
+    a.yield_ratio = if fos > 1e-6 { Some(1.0 / fos) } else { None };
+    a.max_von_mises_mpa = Some(rs.max_von_mises_pa * 1e-6);
+    a.max_displacement_mm = Some(rs.max_disp_m * 1e3);
+    a.first_natural_freq_hz = Some(f1);
+    a.modal_mass_ratios_xyz = Some(rs.modal_result.cumulative_mass_ratios);
+    a.response_spectrum = Some(Box::new(rs.clone()));
+    a.hotspots = vec![HotspotInfo {
+        rank: 1,
+        value: rs.max_von_mises_pa * 1e-6,
+        unit: "MPa".into(),
+        position_mm: [
+            rs.peak_vm_pos.x * 1e3,
+            rs.peak_vm_pos.y * 1e3,
+            rs.peak_vm_pos.z * 1e3,
+        ],
+    }];
+    a.recommendations = recs;
+    a
 }
 
 /// Evaluate cylindrical bolt/pin holes for bearing stress (`sigma_b = F / (D * t)`) and

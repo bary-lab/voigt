@@ -545,11 +545,18 @@ impl VolumeMesh {
     where
         F: FnMut(usize, Vec3) -> bool,
     {
-        self.nodes
-            .iter()
-            .enumerate()
-            .filter_map(|(i, &p)| if pred(i, p) { Some(i) } else { None })
-            .collect()
+        self.select_nodes_dyn(&mut pred)
+    }
+
+    #[inline(never)]
+    fn select_nodes_dyn(&self, pred: &mut dyn FnMut(usize, Vec3) -> bool) -> Vec<usize> {
+        let mut out = Vec::new();
+        for (i, &p) in self.nodes.iter().enumerate() {
+            if pred(i, p) {
+                out.push(i);
+            }
+        }
+        out
     }
 
     /// Select boundary surface faces satisfying predicate `pred(&SurfaceFace)`.
@@ -557,11 +564,18 @@ impl VolumeMesh {
     where
         F: FnMut(&SurfaceFace) -> bool,
     {
-        self.surface_faces
-            .iter()
-            .enumerate()
-            .filter_map(|(i, f)| if pred(f) { Some(i) } else { None })
-            .collect()
+        self.select_faces_dyn(&mut pred)
+    }
+
+    #[inline(never)]
+    fn select_faces_dyn(&self, pred: &mut dyn FnMut(&SurfaceFace) -> bool) -> Vec<usize> {
+        let mut out = Vec::new();
+        for (i, f) in self.surface_faces.iter().enumerate() {
+            if pred(f) {
+                out.push(i);
+            }
+        }
+        out
     }
 }
 

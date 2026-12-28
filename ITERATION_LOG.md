@@ -511,3 +511,23 @@
     - 双层串联异质滤芯（左 $\kappa_1$、右 $\kappa_2=4\kappa_1$）：等效渗透率 `1.600000e-11`（精确调和平均，误差 **`0.00000%`**）、中界面压力 `10000.000 Pa`（精确解 `10000.000 Pa`，误差 **`0.00000%`**）；
     - 同步验证 `FlowRateIn` Neumann 入口流量边界、Terzaghi `PIPING_RISK` 触发及 `.vgt` DSL + `wasm_api` + 零 CDN HTML5 + MCP `voigt_eval` 全链路闭环。
   - 全量验收：`#![forbid(unsafe_code)]`、`PRODUCTION_UNWRAP_EXPECT_COUNT=0`、唯一依赖 `flate2`、`cargo clippy --all-targets -- -D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings` 零警告、`wasm32-unknown-unknown` 零警告、`cargo test` **76/76 全绿**（**37 项黄金解析基准**）、`release-lite` **1,141 KB**（`1,168,112 bytes` / `1.11 MiB`，严格 `<= 1.13 MiB` 且 `<= 1.15 MiB`）、`release` **1.76 MiB**（`1,841,392 bytes`）。
+
+
+## v3.6.18 — 赫兹弹性接触力学与次表面最大剪应力点蚀审计（`hertz(...)`，第 38 项黄金解析基准）+ `release-lite` 专项无损瘦身（`-32.5 KB` 回落至 `1,108 KB`）
+- **经典赫兹弹性接触力学与次表面点蚀/屈服审计引擎（`src/harmonic.rs`, `src/dsl.rs`, `src/export.rs`, `src/audit.rs`, `src/main.rs`, `src/mcp.rs`）**：
+  - 新增 `HertzContactType`（`Sphere` 球-面/球-球点接触、`Cylinder` 柱-面/平行圆柱/齿轮啮合线接触、`PinInHole` 负曲率内孔销轴接触 $1/R^* = 1/R_{\text{pin}} - 1/R_{\text{hole}}$）、`HertzSpec`、`HertzResult` 与 `evaluate_hertz`。
+  - 严格按照 K.L. Johnson (*Contact Mechanics*, 1985) 精确计算等效弹性模量 $E^*$、等效曲率半径 $R^*$、接触圆半径 $a$ / 半接触宽 $b$、接触面积、峰值接触压力 $p_0$、法向趋近量 $\delta$，并通过 64 步黄金分割搜索沿深轴主应力精确求取次表面最大主剪应力 $\tau_{\max}$、对应深度 $z_\tau$ 与次表面最大 Von Mises 等效应力。
+  - 评估 Tresca 次表面剪切屈服安全系数 $SF_y = \tau_y / \tau_{\max}$ 与接触疲劳点蚀安全系数 $SF_{\text{spall}}$，超限时在 `eval` 审计中自动触发 `HERTZ_YIELD_RISK` / `HERTZ_SPALLING_RISK` 改型建议。
+  - `.vgt` DSL 新增 `hertz(type=sphere|cylinder|pin_in_hole, r1=..., r2=..., length=..., force=..., mat2=..., anchor=...)`，既支持显式载荷，也支持省略 `force=` 时自动从 3D FEA 固定锚点支反力耦合驱动，完整贯通 JSON（`hertz_contact`）、CLI、零 CDN HTML5 查看器、MCP 与 `wasm_api`。
+- **`release-lite` 专项 Mach-O 无损瘦身（`1,141 KB → 1,108 KB`，净减 `-33,280 bytes / -32.5 KB`，收回 2 个完整 16 KB Mach-O 页）**：
+  - 全库 32 处 ASCII 标识符 `.to_uppercase()` 替换为 `.to_ascii_uppercase()`；
+  - 将 `src/mesher.rs` 的 `mesh_solid` / `snap_and_smooth_hex_mesh` / `snap_tet10_midedges_guarded` 与 `src/mesh.rs` 的 `select_nodes` / `select_faces`、以及 `src/parallel.rs` 的 `std::thread::scope` 线程调度器统一去泛型单态化（单实例 `spawn_n_workers`）；
+  - 将 `src/mcp.rs` 与 `src/main.rs` 重复的 18 分支 QHD PNG 渲染器合并为 `src/report_gfx.rs::render_executed_png`（净减 ~620 行）；
+  - 将 `src/material.rs` 18 种内置材料改为无指针常量表（避免进入 `__DATA_CONST` 重定位段）、`src/font.rs` 248 条矢量笔画转为精确 0.1 单位 `u8` 编码（净省 `6,944 bytes` 零像素差异），并合并 `src/dsl.rs` 载荷解析、`src/export.rs` HTML/SVG/VTU 辅助与 `src/audit.rs` `push_rec`/`prepend_rec`。
+- **第 38 项黄金解析基准与全红线验收**：
+  - 新增 `golden_hertzian_contact_sphere_and_cylinder`：
+    - 钢球压平面点接触（$\nu=0.30, R_1=10\,\text{mm}, F=1000\,\text{N}$）：$a=0.40207\,\text{mm}$、$p_0=2953.47\,\text{MPa}$、$\delta=0.01617\,\text{mm}$、$\tau_{\max}=915.64\,\text{MPa}$、$z_\tau/a=0.480864$，五项相对 Johnson 解析公式与驻点方程误差全部 **`0.00000%`**；
+    - 平行钢柱/齿轮线接触（$R_1=20\,\text{mm}, R_2=30\,\text{mm}, L=15\,\text{mm}, F=5000\,\text{N}$）：$b=0.21009\,\text{mm}$、$p_0=1010.06\,\text{MPa}$、$\tau_{\max}=303.30\,\text{MPa}$、$z_\tau/b=0.786151$（精确 $\phi^{-5/2}$ 与 $\phi^{-1/2}$），四项误差全部 **`0.00000%`**；
+    - 负曲率内孔销轴接触（钢销 $R_1=10.0\,\text{mm}$ 配铝孔 $R_2=10.1\,\text{mm}$）：$R^*=1010.00\,\text{mm}$、$b=2.9802\,\text{mm}$、$p_0=85.45\,\text{MPa}$，误差全部 **`0.00000%`**；
+    - 同步验证 3D 实体支反力自动驱动 `.vgt` DSL `hertz(...)`（自动提取 `reaction:left = 6000.0 N`）+ `HERTZ_YIELD_RISK` + `wasm_api` + 零 CDN HTML5 + MCP `voigt_eval` 全链路贯通。
+  - 全量验收：`#![forbid(unsafe_code)]`、`PRODUCTION_UNWRAP_EXPECT_COUNT=0`、唯一依赖 `flate2`、`cargo clippy --all-targets -- -D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings` 零警告、`wasm32-unknown-unknown` 零警告、`cargo test` **77/77 全绿**（**38 项黄金解析基准**）、`release-lite` **1,108 KB**（`1,134,832 bytes` / `1.08 MiB`，较 `v3.6.17` 净降 `-32.5 KB`，大幅低于 `1,115 KB` 目标并预留 `71 KB` 余量）、`release` **1.65 MiB**（`1,725,856 bytes`，较 `v3.6.17` 净降 `-112.8 KB`）。

@@ -1,5 +1,6 @@
 use std::path::Path;
 
+use crate::dsl::{ExecutedSimulation, SimulationOutcome, SolveSpec};
 use crate::error::Result;
 use crate::font::{draw_text, draw_text_centered, draw_text_right, measure_text_width};
 use crate::material::Material;
@@ -1721,4 +1722,382 @@ pub fn render_modal_gallery_png(
     );
 
     canvas.write_png(out_path)
+}
+
+#[inline(never)]
+fn scalar_thermal_stub(
+    values: Vec<f64>,
+    min_v: f64,
+    max_v: f64,
+    pos: Vec3,
+    solve_ms: f64,
+) -> ThermalResult {
+    ThermalResult {
+        temperatures_c: values,
+        min_temp_c: min_v,
+        max_temp_c: max_v,
+        avg_temp_c: 0.5 * (min_v + max_v),
+        max_temp_node: 0,
+        max_temp_pos: pos,
+        total_heat_in_w: 0.0,
+        total_heat_convected_w: 0.0,
+        total_heat_radiated_w: 0.0,
+        assembly_time_ms: 0.0,
+        solve_time_ms: solve_ms,
+        iterations: 1,
+        relative_residual: 0.0,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn field_static_stub(
+    displacements: Vec<Vec3>,
+    nodal_von_mises: Vec<f64>,
+    max_displacement: f64,
+    max_displacement_node: usize,
+    max_von_mises: f64,
+    max_von_mises_node: usize,
+    max_von_mises_pos: Vec3,
+    min_safety_factor: f64,
+    total_mass_kg: f64,
+    solve_time_ms: f64,
+    iterations: usize,
+    solver_name: String,
+) -> StaticResult {
+    StaticResult {
+        displacements,
+        raw_u: Vec::new(),
+        nodal_stresses: Vec::new(),
+        nodal_von_mises,
+        element_stresses: Vec::new(),
+        element_von_mises: Vec::new(),
+        max_displacement,
+        max_displacement_node,
+        max_von_mises,
+        max_von_mises_node,
+        max_von_mises_pos,
+        max_principal_stress: 0.0,
+        min_principal_stress: 0.0,
+        min_safety_factor,
+        yield_ratio: if min_safety_factor > 1e-6 && min_safety_factor < 900.0 {
+            1.0 / min_safety_factor
+        } else {
+            0.0
+        },
+        nodal_tsai_wu: None,
+        max_tsai_wu_index: None,
+        min_tsai_wu_fos: None,
+        zz_error_pct: 0.0,
+        element_zz_error_pct: Vec::new(),
+        contact_active_nodes: 0,
+        contact_detached_nodes: 0,
+        contact_iterations: 0,
+        compliance: 0.0,
+        total_volume: 0.0,
+        total_mass_kg,
+        applied_force_sum: Vec3::ZERO,
+        reaction_force_sum: Vec3::ZERO,
+        applied_moment_sum: Vec3::ZERO,
+        reaction_moment_sum: Vec3::ZERO,
+        anchor_reactions: Vec::new(),
+        assembly_time_ms: 0.0,
+        solve_time_ms,
+        iterations,
+        relative_residual: 0.0,
+        solver_name,
+    }
+}
+
+#[inline(never)]
+fn render_thermal_fallback(
+    path: &Path,
+    title: &str,
+    mesh: &VolumeMesh,
+    mat: &Material,
+    th: &ThermalResult,
+    view: ViewAngle,
+) -> Result<()> {
+    let mut dummy = crate::structural::StaticProblem::new(mat.clone());
+    dummy.fix_nodes(&mesh.select_nodes(|_, p| (p.y - mesh.bbox().min.y).abs() < 1e-4));
+    dummy
+        .loads
+        .push(crate::structural::StructuralLoad::ThermalField {
+            nodal_temp_c: th.temperatures_c.clone(),
+            ref_temp_c: th.min_temp_c,
+        });
+    let st = crate::structural::solve_static(mesh, &dummy)?;
+    render_thermal_coupled_png(path, title, mesh, mat, th, &st, view)
+}
+
+/// Unified QHD PNG report renderer for any `ExecutedSimulation` (shared by CLI and MCP).
+#[inline(never)]
+pub fn render_executed_png(
+    path: &Path,
+    exec: &ExecutedSimulation,
+    view: ViewAngle,
+    cm: Colormap,
+) -> Result<()> {
+    let name = exec.spec.name.to_ascii_uppercase();
+    match &exec.outcome {
+        SimulationOutcome::Static(r) => {
+            render_static_report_png(path, &name, &exec.mesh, &exec.material, r, view, cm, None)
+        }
+        SimulationOutcome::LoadcaseEnvelope(env) => {
+            let gov = &env.cases[env.governing_loadcase_idx];
+            render_static_report_png(
+                path,
+                &format!(
+                    "{name} (ENVELOPE GOV: {})",
+                    env.governing_loadcase.to_ascii_uppercase()
+                ),
+                &exec.mesh,
+                &exec.material,
+                &gov.result,
+                view,
+                cm,
+                None,
+            )
+        }
+        SimulationOutcome::NonlinearStatic(nl) => {
+            let tag = if nl.is_hyperelastic {
+                "HYPERELASTIC"
+            } else {
+                "NONLINEAR"
+            };
+            render_static_report_png(
+                path,
+                &format!("{name} ({tag})"),
+                &exec.mesh,
+                &exec.material,
+                &nl.static_result,
+                view,
+                cm,
+                Some(1.0),
+            )
+        }
+        SimulationOutcome::Plastic(pl) => {
+            render_plastic_report_png(path, &name, &exec.mesh, &exec.material, pl, view, cm)
+        }
+        SimulationOutcome::Creep(cr) => render_static_report_png(
+            path,
+            &format!("{name} (CREEP {:.0}H)", cr.duration_hours),
+            &exec.mesh,
+            &exec.material,
+            &cr.static_result,
+            view,
+            cm,
+            None,
+        ),
+        SimulationOutcome::ThermoElastic(th, st) => {
+            render_thermal_coupled_png(path, &name, &exec.mesh, &exec.material, th, st, view)
+        }
+        SimulationOutcome::ElectroThermal(et) => {
+            if let Some(ref st) = et.static_result {
+                render_thermal_coupled_png(
+                    path,
+                    &name,
+                    &exec.mesh,
+                    &exec.material,
+                    &et.thermal_result,
+                    st,
+                    view,
+                )
+            } else {
+                render_thermal_fallback(
+                    path,
+                    &name,
+                    &exec.mesh,
+                    &exec.material,
+                    &et.thermal_result,
+                    view,
+                )
+            }
+        }
+        SimulationOutcome::Thermal(th) => {
+            render_thermal_fallback(path, &name, &exec.mesh, &exec.material, th, view)
+        }
+        SimulationOutcome::Modal(md) => {
+            let ex = match exec.spec.solve {
+                SolveSpec::Modal { excitation_hz, .. } => excitation_hz,
+                _ => None,
+            };
+            render_modal_gallery_png(path, &name, &exec.mesh, &exec.material, md, view, ex)
+        }
+        SimulationOutcome::PrestressedModal(pm) => {
+            let ex = match exec.spec.solve {
+                SolveSpec::PrestressedModal { excitation_hz, .. } => excitation_hz,
+                _ => None,
+            };
+            render_modal_gallery_png(
+                path,
+                &format!("{name} (PRE-STRESSED)"),
+                &exec.mesh,
+                &exec.material,
+                &pm.prestressed_modal,
+                view,
+                ex,
+            )
+        }
+        SimulationOutcome::Acoustic(ac) => {
+            let p_field = ac
+                .modes
+                .first()
+                .map(|m| m.pressures.clone())
+                .unwrap_or_else(|| vec![0.0; exec.mesh.num_nodes()]);
+            let th = scalar_thermal_stub(p_field, -1.0, 1.0, Vec3::ZERO, ac.solve_time_ms);
+            render_thermal_fallback(
+                path,
+                &format!("{name} (ACOUSTIC MODE 1)"),
+                &exec.mesh,
+                &exec.material,
+                &th,
+                view,
+            )
+        }
+        SimulationOutcome::PortStiffness(ps) => {
+            let mag: Vec<f64> = ps.unit_displacements[2].iter().map(|d| d.norm()).collect();
+            let max_m = mag.iter().copied().fold(0.0_f64, f64::max).max(1e-12);
+            let th = scalar_thermal_stub(mag, 0.0, max_m, ps.port_centroid_m, ps.solve_time_ms);
+            render_thermal_fallback(
+                path,
+                &format!("{name} (6-DOF PORT)"),
+                &exec.mesh,
+                &exec.material,
+                &th,
+                view,
+            )
+        }
+        SimulationOutcome::Darcy(dr) => {
+            let th = scalar_thermal_stub(
+                dr.pressures_pa.iter().map(|&p| p * 1e-3).collect(),
+                dr.min_pressure_pa * 1e-3,
+                dr.max_pressure_pa * 1e-3,
+                Vec3::ZERO,
+                dr.solve_time_ms,
+            );
+            render_thermal_fallback(
+                path,
+                &format!("{name} (DARCY SEEPAGE)"),
+                &exec.mesh,
+                &exec.material,
+                &th,
+                view,
+            )
+        }
+        SimulationOutcome::Harmonic(hm) => {
+            let stub = field_static_stub(
+                hm.peak_displacements.clone(),
+                hm.peak_displacements
+                    .iter()
+                    .map(|d| d.norm() * 1e9)
+                    .collect(),
+                hm.peak_amplitude_m,
+                hm.peak_node,
+                hm.peak_amplitude_m * 1e9,
+                hm.peak_node,
+                exec.mesh.nodes[hm.peak_node],
+                999.0,
+                hm.total_mass_kg,
+                hm.solve_time_ms,
+                hm.sweep.len(),
+                format!("Harmonic FRF Q={:.1}x", hm.peak_amplification_q),
+            );
+            render_static_report_png(
+                path,
+                &format!("{name} (FRF {:.1} HZ)", hm.peak_freq_hz),
+                &exec.mesh,
+                &exec.material,
+                &stub,
+                view,
+                cm,
+                None,
+            )
+        }
+        SimulationOutcome::TransientDynamic(td) => {
+            let stub = field_static_stub(
+                td.peak_displacements.clone(),
+                td.peak_nodal_von_mises.clone(),
+                td.peak_displacement_m,
+                td.peak_displacement_node,
+                td.peak_von_mises_pa,
+                td.peak_von_mises_node,
+                td.peak_von_mises_pos,
+                td.min_safety_factor,
+                td.total_mass_kg,
+                td.solve_time_ms,
+                td.time_history.len().saturating_sub(1),
+                td.solver_name.clone(),
+            );
+            render_static_report_png(
+                path,
+                &format!("{name} (NEWMARK {:.1} MS)", td.peak_time_s * 1e3),
+                &exec.mesh,
+                &exec.material,
+                &stub,
+                view,
+                cm,
+                None,
+            )
+        }
+        SimulationOutcome::RandomVibration(rv) => {
+            let stub = field_static_stub(
+                rv.nodal_disp_3sigma_vec.clone(),
+                rv.nodal_vm_3sigma_pa.clone(),
+                rv.max_disp_3sigma_m,
+                rv.peak_disp_node,
+                rv.max_vm_3sigma_pa,
+                rv.peak_vm_node,
+                rv.peak_vm_pos,
+                rv.steinberg.fos_3sigma,
+                rv.total_mass_kg,
+                rv.solve_time_ms,
+                rv.response_psd.len(),
+                format!("Random PSD ({:.1} Grms)", rv.max_accel_1sigma_g),
+            );
+            render_static_report_png(
+                path,
+                &format!("{name} (PSD 3-SIGMA {:.1} GRMS)", rv.max_accel_1sigma_g),
+                &exec.mesh,
+                &exec.material,
+                &stub,
+                view,
+                cm,
+                None,
+            )
+        }
+        SimulationOutcome::ResponseSpectrum(rs) => {
+            let stub = field_static_stub(
+                rs.nodal_disp_vec.clone(),
+                rs.nodal_von_mises_pa.clone(),
+                rs.max_disp_m,
+                rs.peak_disp_node,
+                rs.max_von_mises_pa,
+                rs.peak_vm_node,
+                rs.peak_vm_pos,
+                rs.min_safety_factor,
+                rs.modal_result.total_mass_kg,
+                rs.total_time_ms,
+                rs.mode_responses.len(),
+                format!("Response Spectrum {}", rs.method.as_str()),
+            );
+            render_static_report_png(
+                path,
+                &format!(
+                    "{name} ({} SPECTRUM, Vb={:.0}N)",
+                    rs.method.as_str(),
+                    rs.base_shear_n
+                ),
+                &exec.mesh,
+                &exec.material,
+                &stub,
+                view,
+                cm,
+                None,
+            )
+        }
+        SimulationOutcome::TopOpt(tp) => {
+            render_topopt_comparison_png(path, &name, &exec.mesh, &exec.material, tp, view)
+        }
+    }
 }

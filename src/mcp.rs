@@ -3,23 +3,19 @@ use std::io::{self, BufRead, Write};
 use std::path::Path;
 
 use crate::audit::audit_executed_simulation;
-use crate::dsl::{SimulationOutcome, SolveSpec, execute_spec, parse_dsl};
+use crate::dsl::{SimulationOutcome, execute_spec, parse_dsl};
 use crate::element::audit_mesh_quality;
 use crate::error::{Result, VoigtError};
 use crate::export::{
     executed_simulation_to_json, write_html_for_executed, write_vtu_for_executed,
 };
 use crate::geometry::{TriMesh, builtin_part};
-use crate::json::{JsonValue, parse_json};
+use crate::json::{JsonValue, j_bool, j_num, j_r4, j_str, j_val, parse_json};
 use crate::material::builtin_materials;
-use crate::math::Vec3;
 use crate::mesh::ElementKind;
 use crate::mesher::{MesherConfig, mesh_parametric_part, mesh_trimesh, volume_mesh_to_trimesh};
 use crate::render::Colormap;
-use crate::report_gfx::{
-    ViewAngle, render_modal_gallery_png, render_plastic_report_png, render_static_report_png,
-    render_thermal_coupled_png, render_topopt_comparison_png,
-};
+use crate::report_gfx::{ViewAngle, render_executed_png};
 use crate::step_io::import_step_file;
 
 /// Run the Voigt Slim 5-Tool MCP JSON-RPC 2.0 server over stdin/stdout.
@@ -134,7 +130,7 @@ fn mcp_tools_list() -> JsonValue {
         ),
         tool_schema(
             "voigt_solve",
-            "Run 3D linear/orthotropic static (Tsai-Wu, fatigue S-N/Goodman, bearing/bolt-preload, compression contact, ZZ AMR), Total Lagrangian large-deformation, J2 elasto-plastic, harmonic FRF, thermal, thermo-elastic, modal, or SIMP topopt from a compact Voigt DSL script; export VTU/HTML5/JSON/STL.",
+            "Run 3D linear/orthotropic static (Tsai-Wu, fatigue S-N/Goodman, Hertzian contact, LEFM fracture, bearing/bolt-preload, compression contact, ZZ AMR), Total Lagrangian / Neo-Hookean hyperelastic, J2 elasto-plastic, Norton creep, harmonic FRF, response spectrum, random vibration PSD, acoustic cavity, 6-DOF port stiffness, Darcy seepage, electro-thermal Joule heating, thermal, thermo-elastic, modal, or SIMP topopt from a compact Voigt DSL script; export VTU/HTML5/JSON/STL.",
             &[
                 ("dsl", "string", "Compact Voigt .vgt simulation DSL script"),
                 ("out_vtu", "string", "Optional path to export ParaView .vtu file"),
@@ -174,15 +170,16 @@ fn tool_schema(
     let mut prop_map = BTreeMap::new();
     for &(pname, ptype, pdesc) in props {
         let mut p = BTreeMap::new();
-        p.insert("type".into(), JsonValue::String(ptype.into()));
-        p.insert("description".into(), JsonValue::String(pdesc.into()));
-        prop_map.insert(pname.into(), JsonValue::Object(p));
+        j_str(&mut p, "type", ptype);
+        j_str(&mut p, "description", pdesc);
+        j_val(&mut prop_map, pname, JsonValue::Object(p));
     }
     let mut schema = BTreeMap::new();
-    schema.insert("type".into(), JsonValue::String("object".into()));
-    schema.insert("properties".into(), JsonValue::Object(prop_map));
-    schema.insert(
-        "required".into(),
+    j_str(&mut schema, "type", "object");
+    j_val(&mut schema, "properties", JsonValue::Object(prop_map));
+    j_val(
+        &mut schema,
+        "required",
         JsonValue::Array(
             required
                 .iter()
@@ -192,22 +189,23 @@ fn tool_schema(
     );
 
     let mut t = BTreeMap::new();
-    t.insert("name".into(), JsonValue::String(name.into()));
-    t.insert("description".into(), JsonValue::String(desc.into()));
-    t.insert("inputSchema".into(), JsonValue::Object(schema));
+    j_str(&mut t, "name", name);
+    j_str(&mut t, "description", desc);
+    j_val(&mut t, "inputSchema", JsonValue::Object(schema));
     JsonValue::Object(t)
 }
 
 fn mcp_text_result(payload: JsonValue) -> JsonValue {
     let mut content_item = BTreeMap::new();
-    content_item.insert("type".into(), JsonValue::String("text".into()));
-    content_item.insert("text".into(), JsonValue::String(payload.to_json_pretty()));
+    j_str(&mut content_item, "type", "text");
+    j_str(&mut content_item, "text", &payload.to_json_pretty());
     let mut res = BTreeMap::new();
-    res.insert(
-        "content".into(),
+    j_val(
+        &mut res,
+        "content",
         JsonValue::Array(vec![JsonValue::Object(content_item)]),
     );
-    res.insert("isError".into(), JsonValue::Bool(false));
+    j_bool(&mut res, "isError", false);
     JsonValue::Object(res)
 }
 
@@ -386,25 +384,13 @@ fn tool_mesh(args: &JsonValue) -> Result<JsonValue> {
     };
     let q = audit_mesh_quality(&mesh);
     let mut m = BTreeMap::new();
-    m.insert("element_kind".into(), JsonValue::String(elem_str.into()));
-    m.insert("nodes".into(), JsonValue::Number(q.num_nodes as f64));
-    m.insert("elements".into(), JsonValue::Number(q.num_elements as f64));
-    m.insert(
-        "structural_dofs".into(),
-        JsonValue::Number(q.structural_dofs as f64),
-    );
-    m.insert(
-        "min_scaled_jacobian".into(),
-        JsonValue::Number((q.min_scaled_jacobian * 1e4).round() / 1e4),
-    );
-    m.insert(
-        "avg_scaled_jacobian".into(),
-        JsonValue::Number((q.avg_scaled_jacobian * 1e4).round() / 1e4),
-    );
-    m.insert(
-        "degenerate_elements".into(),
-        JsonValue::Number(q.degenerate_elements as f64),
-    );
+    j_str(&mut m, "element_kind", elem_str);
+    j_num(&mut m, "nodes", q.num_nodes as f64);
+    j_num(&mut m, "elements", q.num_elements as f64);
+    j_num(&mut m, "structural_dofs", q.structural_dofs as f64);
+    j_r4(&mut m, "min_scaled_jacobian", q.min_scaled_jacobian);
+    j_r4(&mut m, "avg_scaled_jacobian", q.avg_scaled_jacobian);
+    j_num(&mut m, "degenerate_elements", q.degenerate_elements as f64);
     Ok(JsonValue::Object(m))
 }
 
@@ -435,25 +421,6 @@ fn tool_solve(args: &JsonValue) -> Result<JsonValue> {
     Ok(executed_simulation_to_json(&exec))
 }
 
-#[inline(never)]
-fn render_thermal_fallback(
-    path: &Path,
-    title: &str,
-    mesh: &crate::mesh::VolumeMesh,
-    mat: &crate::material::Material,
-    th: &crate::thermal::ThermalResult,
-    view: ViewAngle,
-) -> Result<()> {
-    let mut dummy = crate::structural::StaticProblem::new(mat.clone());
-    dummy.fix_nodes(&mesh.select_nodes(|_, p| (p.y - mesh.bbox().min.y).abs() < 1e-4));
-    dummy.loads.push(crate::structural::StructuralLoad::ThermalField {
-        nodal_temp_c: th.temperatures_c.clone(),
-        ref_temp_c: th.min_temp_c,
-    });
-    let st = crate::structural::solve_static(mesh, &dummy)?;
-    render_thermal_coupled_png(path, title, mesh, mat, th, &st, view)
-}
-
 fn tool_render(args: &JsonValue) -> Result<JsonValue> {
     let dsl = args
         .get("dsl")
@@ -478,474 +445,7 @@ fn tool_render(args: &JsonValue) -> Result<JsonValue> {
 
     let spec = parse_dsl(dsl)?;
     let exec = execute_spec(spec, None)?;
-    let path = Path::new(out_png);
-    let view = ViewAngle::default();
-
-    match &exec.outcome {
-        SimulationOutcome::Static(r) => {
-            render_static_report_png(
-                path,
-                &exec.spec.name.to_uppercase(),
-                &exec.mesh,
-                &exec.material,
-                r,
-                view,
-                cm,
-                None,
-            )?;
-        }
-        SimulationOutcome::LoadcaseEnvelope(env) => {
-            let gov = &env.cases[env.governing_loadcase_idx];
-            render_static_report_png(
-                path,
-                &format!(
-                    "{} (ENVELOPE GOV: {})",
-                    exec.spec.name.to_uppercase(),
-                    env.governing_loadcase.to_uppercase()
-                ),
-                &exec.mesh,
-                &exec.material,
-                &gov.result,
-                view,
-                cm,
-                None,
-            )?;
-        }
-        SimulationOutcome::NonlinearStatic(nl) => {
-            render_static_report_png(
-                path,
-                &format!("{} (NONLINEAR)", exec.spec.name.to_uppercase()),
-                &exec.mesh,
-                &exec.material,
-                &nl.static_result,
-                view,
-                cm,
-                Some(1.0),
-            )?;
-        }
-        SimulationOutcome::Plastic(pl) => {
-            render_plastic_report_png(
-                path,
-                &exec.spec.name.to_uppercase(),
-                &exec.mesh,
-                &exec.material,
-                pl,
-                view,
-                cm,
-            )?;
-        }
-        SimulationOutcome::Creep(cr) => {
-            render_static_report_png(
-                path,
-                &format!(
-                    "{} (NORTON CREEP {:.0}h)",
-                    exec.spec.name.to_uppercase(),
-                    cr.duration_hours
-                ),
-                &exec.mesh,
-                &exec.material,
-                &cr.static_result,
-                view,
-                cm,
-                None,
-            )?;
-        }
-        SimulationOutcome::ThermoElastic(th, st) => {
-            render_thermal_coupled_png(
-                path,
-                &exec.spec.name.to_uppercase(),
-                &exec.mesh,
-                &exec.material,
-                th,
-                st,
-                view,
-            )?;
-        }
-        SimulationOutcome::ElectroThermal(et) => {
-            if let Some(ref st) = et.static_result {
-                render_thermal_coupled_png(
-                    path,
-                    &exec.spec.name.to_uppercase(),
-                    &exec.mesh,
-                    &exec.material,
-                    &et.thermal_result,
-                    st,
-                    view,
-                )?;
-            } else {
-                render_thermal_fallback(
-                    path,
-                    &exec.spec.name.to_uppercase(),
-                    &exec.mesh,
-                    &exec.material,
-                    &et.thermal_result,
-                    view,
-                )?;
-            }
-        }
-        SimulationOutcome::Thermal(th) => {
-            render_thermal_fallback(
-                path,
-                &exec.spec.name.to_uppercase(),
-                &exec.mesh,
-                &exec.material,
-                th,
-                view,
-            )?;
-        }
-        SimulationOutcome::Modal(md) => {
-            let ex = match exec.spec.solve {
-                SolveSpec::Modal { excitation_hz, .. } => excitation_hz,
-                _ => None,
-            };
-            render_modal_gallery_png(
-                path,
-                &exec.spec.name.to_uppercase(),
-                &exec.mesh,
-                &exec.material,
-                md,
-                view,
-                ex,
-            )?;
-        }
-        SimulationOutcome::PrestressedModal(pm) => {
-            let ex = match exec.spec.solve {
-                SolveSpec::PrestressedModal { excitation_hz, .. } => excitation_hz,
-                _ => None,
-            };
-            render_modal_gallery_png(
-                path,
-                &format!("{} (PRE-STRESSED)", exec.spec.name.to_uppercase()),
-                &exec.mesh,
-                &exec.material,
-                &pm.prestressed_modal,
-                view,
-                ex,
-            )?;
-        }
-        SimulationOutcome::Acoustic(ac) => {
-            let p_field = ac
-                .modes
-                .first()
-                .map(|m| m.pressures.clone())
-                .unwrap_or_else(|| vec![0.0; exec.mesh.num_nodes()]);
-            let th_dummy = crate::thermal::ThermalResult {
-                temperatures_c: p_field,
-                min_temp_c: -1.0,
-                max_temp_c: 1.0,
-                avg_temp_c: 0.0,
-                max_temp_node: 0,
-                max_temp_pos: Vec3::ZERO,
-                total_heat_in_w: 0.0,
-                total_heat_convected_w: 0.0,
-                total_heat_radiated_w: 0.0,
-                assembly_time_ms: ac.assembly_time_ms,
-                solve_time_ms: ac.solve_time_ms,
-                iterations: ac.subspace_iters,
-                relative_residual: 0.0,
-            };
-            render_thermal_fallback(
-                path,
-                &format!("{} (ACOUSTIC MODE 1)", exec.spec.name.to_uppercase()),
-                &exec.mesh,
-                &exec.material,
-                &th_dummy,
-                view,
-            )?;
-        }
-        SimulationOutcome::PortStiffness(ps) => {
-            let mag: Vec<f64> = ps.unit_displacements[2].iter().map(|d| d.norm()).collect();
-            let max_m = mag.iter().copied().fold(0.0_f64, f64::max).max(1e-12);
-            let th_dummy = crate::thermal::ThermalResult {
-                temperatures_c: mag,
-                min_temp_c: 0.0,
-                max_temp_c: max_m,
-                avg_temp_c: 0.5 * max_m,
-                max_temp_node: 0,
-                max_temp_pos: ps.port_centroid_m,
-                total_heat_in_w: 0.0,
-                total_heat_convected_w: 0.0,
-                total_heat_radiated_w: 0.0,
-                assembly_time_ms: ps.assembly_time_ms,
-                solve_time_ms: ps.solve_time_ms,
-                iterations: 6,
-                relative_residual: 0.0,
-            };
-            render_thermal_fallback(
-                path,
-                &format!("{} (6-DOF PORT)", exec.spec.name.to_uppercase()),
-                &exec.mesh,
-                &exec.material,
-                &th_dummy,
-                view,
-            )?;
-        }
-        SimulationOutcome::Darcy(dr) => {
-            let th_dummy = crate::thermal::ThermalResult {
-                temperatures_c: dr.pressures_pa.iter().map(|&p| p * 1e-3).collect(),
-                min_temp_c: dr.min_pressure_pa * 1e-3,
-                max_temp_c: dr.max_pressure_pa * 1e-3,
-                avg_temp_c: 0.5 * (dr.min_pressure_pa + dr.max_pressure_pa) * 1e-3,
-                max_temp_node: 0,
-                max_temp_pos: Vec3::ZERO,
-                total_heat_in_w: 0.0,
-                total_heat_convected_w: 0.0,
-                total_heat_radiated_w: 0.0,
-                assembly_time_ms: 0.0,
-                solve_time_ms: dr.solve_time_ms,
-                iterations: 1,
-                relative_residual: 0.0,
-            };
-            render_thermal_fallback(
-                path,
-                &format!("{} (DARCY SEEPAGE)", exec.spec.name.to_uppercase()),
-                &exec.mesh,
-                &exec.material,
-                &th_dummy,
-                view,
-            )?;
-        }
-        SimulationOutcome::Harmonic(hm) => {
-            // Render harmonic peak amplitude envelope using static report template
-            let dummy = crate::structural::StaticResult {
-                displacements: hm.peak_displacements.clone(),
-                raw_u: Vec::new(),
-                nodal_stresses: Vec::new(),
-                nodal_von_mises: hm
-                    .peak_displacements
-                    .iter()
-                    .map(|d| d.norm() * 1e9)
-                    .collect(),
-                element_stresses: Vec::new(),
-                element_von_mises: Vec::new(),
-                max_displacement: hm.peak_amplitude_m,
-                max_displacement_node: hm.peak_node,
-                max_von_mises: hm.peak_amplitude_m * 1e9,
-                max_von_mises_node: hm.peak_node,
-                max_von_mises_pos: exec.mesh.nodes[hm.peak_node],
-                max_principal_stress: 0.0,
-                min_principal_stress: 0.0,
-                min_safety_factor: 999.0,
-                yield_ratio: 0.0,
-                nodal_tsai_wu: None,
-                max_tsai_wu_index: None,
-                min_tsai_wu_fos: None,
-                zz_error_pct: 0.0,
-                element_zz_error_pct: Vec::new(),
-                contact_active_nodes: 0,
-                contact_detached_nodes: 0,
-                contact_iterations: 0,
-                compliance: 0.0,
-                total_volume: 0.0,
-                total_mass_kg: hm.total_mass_kg,
-                applied_force_sum: crate::math::Vec3::ZERO,
-                reaction_force_sum: crate::math::Vec3::ZERO,
-                applied_moment_sum: crate::math::Vec3::ZERO,
-                reaction_moment_sum: crate::math::Vec3::ZERO,
-                anchor_reactions: Vec::new(),
-                assembly_time_ms: 0.0,
-                solve_time_ms: hm.solve_time_ms,
-                iterations: hm.sweep.len(),
-                relative_residual: 0.0,
-                solver_name: format!("Harmonic FRF Q={:.1}x", hm.peak_amplification_q),
-            };
-            render_static_report_png(
-                path,
-                &format!("{} (FRF {:.1} HZ)", exec.spec.name.to_uppercase(), hm.peak_freq_hz),
-                &exec.mesh,
-                &exec.material,
-                &dummy,
-                view,
-                cm,
-                None,
-            )?;
-        }
-        SimulationOutcome::TransientDynamic(td) => {
-            let dummy = crate::structural::StaticResult {
-                displacements: td.peak_displacements.clone(),
-                raw_u: Vec::new(),
-                nodal_stresses: Vec::new(),
-                nodal_von_mises: td.peak_nodal_von_mises.clone(),
-                element_stresses: Vec::new(),
-                element_von_mises: Vec::new(),
-                max_displacement: td.peak_displacement_m,
-                max_displacement_node: td.peak_displacement_node,
-                max_von_mises: td.peak_von_mises_pa,
-                max_von_mises_node: td.peak_von_mises_node,
-                max_von_mises_pos: td.peak_von_mises_pos,
-                max_principal_stress: 0.0,
-                min_principal_stress: 0.0,
-                min_safety_factor: td.min_safety_factor,
-                yield_ratio: if td.min_safety_factor > 1e-6 {
-                    1.0 / td.min_safety_factor
-                } else {
-                    0.0
-                },
-                nodal_tsai_wu: None,
-                max_tsai_wu_index: None,
-                min_tsai_wu_fos: None,
-                zz_error_pct: 0.0,
-                element_zz_error_pct: Vec::new(),
-                contact_active_nodes: 0,
-                contact_detached_nodes: 0,
-                contact_iterations: 0,
-                compliance: 0.0,
-                total_volume: 0.0,
-                total_mass_kg: td.total_mass_kg,
-                applied_force_sum: crate::math::Vec3::ZERO,
-                reaction_force_sum: crate::math::Vec3::ZERO,
-                applied_moment_sum: crate::math::Vec3::ZERO,
-                reaction_moment_sum: crate::math::Vec3::ZERO,
-                anchor_reactions: Vec::new(),
-                assembly_time_ms: 0.0,
-                solve_time_ms: td.solve_time_ms,
-                iterations: td.time_history.len().saturating_sub(1),
-                relative_residual: 0.0,
-                solver_name: td.solver_name.clone(),
-            };
-            render_static_report_png(
-                path,
-                &format!(
-                    "{} (NEWMARK {:.1} MS)",
-                    exec.spec.name.to_uppercase(),
-                    td.peak_time_s * 1e3
-                ),
-                &exec.mesh,
-                &exec.material,
-                &dummy,
-                view,
-                cm,
-                None,
-            )?;
-        }
-        SimulationOutcome::RandomVibration(rv) => {
-            let dummy = crate::structural::StaticResult {
-                displacements: rv.nodal_disp_3sigma_vec.clone(),
-                raw_u: Vec::new(),
-                nodal_stresses: Vec::new(),
-                nodal_von_mises: rv.nodal_vm_3sigma_pa.clone(),
-                element_stresses: Vec::new(),
-                element_von_mises: Vec::new(),
-                max_displacement: rv.max_disp_3sigma_m,
-                max_displacement_node: rv.peak_disp_node,
-                max_von_mises: rv.max_vm_3sigma_pa,
-                max_von_mises_node: rv.peak_vm_node,
-                max_von_mises_pos: rv.peak_vm_pos,
-                max_principal_stress: 0.0,
-                min_principal_stress: 0.0,
-                min_safety_factor: rv.steinberg.fos_3sigma,
-                yield_ratio: if rv.steinberg.fos_3sigma > 1e-6 {
-                    1.0 / rv.steinberg.fos_3sigma
-                } else {
-                    0.0
-                },
-                nodal_tsai_wu: None,
-                max_tsai_wu_index: None,
-                min_tsai_wu_fos: None,
-                zz_error_pct: 0.0,
-                element_zz_error_pct: Vec::new(),
-                contact_active_nodes: 0,
-                contact_detached_nodes: 0,
-                contact_iterations: 0,
-                compliance: 0.0,
-                total_volume: 0.0,
-                total_mass_kg: rv.total_mass_kg,
-                applied_force_sum: crate::math::Vec3::ZERO,
-                reaction_force_sum: crate::math::Vec3::ZERO,
-                applied_moment_sum: crate::math::Vec3::ZERO,
-                reaction_moment_sum: crate::math::Vec3::ZERO,
-                anchor_reactions: Vec::new(),
-                assembly_time_ms: 0.0,
-                solve_time_ms: rv.solve_time_ms,
-                iterations: rv.response_psd.len(),
-                relative_residual: 0.0,
-                solver_name: format!("Random PSD ({:.1} Grms)", rv.max_accel_1sigma_g),
-            };
-            render_static_report_png(
-                path,
-                &format!(
-                    "{} (PSD 3-SIGMA {:.1} GRMS)",
-                    exec.spec.name.to_uppercase(),
-                    rv.max_accel_1sigma_g
-                ),
-                &exec.mesh,
-                &exec.material,
-                &dummy,
-                view,
-                cm,
-                None,
-            )?;
-        }
-        SimulationOutcome::ResponseSpectrum(rs) => {
-            let dummy = crate::structural::StaticResult {
-                displacements: rs.nodal_disp_vec.clone(),
-                raw_u: Vec::new(),
-                nodal_stresses: Vec::new(),
-                nodal_von_mises: rs.nodal_von_mises_pa.clone(),
-                element_stresses: Vec::new(),
-                element_von_mises: rs.element_von_mises_pa.clone(),
-                max_displacement: rs.max_disp_m,
-                max_displacement_node: rs.peak_disp_node,
-                max_von_mises: rs.max_von_mises_pa,
-                max_von_mises_node: rs.peak_vm_node,
-                max_von_mises_pos: rs.peak_vm_pos,
-                max_principal_stress: 0.0,
-                min_principal_stress: 0.0,
-                min_safety_factor: rs.min_safety_factor,
-                yield_ratio: if rs.min_safety_factor > 1e-6 {
-                    1.0 / rs.min_safety_factor
-                } else {
-                    0.0
-                },
-                nodal_tsai_wu: None,
-                max_tsai_wu_index: None,
-                min_tsai_wu_fos: None,
-                zz_error_pct: 0.0,
-                element_zz_error_pct: Vec::new(),
-                contact_active_nodes: 0,
-                contact_detached_nodes: 0,
-                contact_iterations: 0,
-                compliance: 0.0,
-                total_volume: 0.0,
-                total_mass_kg: rs.modal_result.total_mass_kg,
-                applied_force_sum: Vec3::ZERO,
-                reaction_force_sum: Vec3::ZERO,
-                applied_moment_sum: Vec3::ZERO,
-                reaction_moment_sum: Vec3::ZERO,
-                anchor_reactions: Vec::new(),
-                assembly_time_ms: 0.0,
-                solve_time_ms: rs.total_time_ms,
-                iterations: rs.mode_responses.len(),
-                relative_residual: 0.0,
-                solver_name: format!("Response Spectrum {}", rs.method.as_str()),
-            };
-            render_static_report_png(
-                Path::new(out_png),
-                &format!(
-                    "{} ({} SPECTRUM, Vb={:.0}N)",
-                    exec.spec.name.to_uppercase(),
-                    rs.method.as_str(),
-                    rs.base_shear_n
-                ),
-                &exec.mesh,
-                &exec.material,
-                &dummy,
-                view,
-                cm,
-                None,
-            )?;
-        }
-        SimulationOutcome::TopOpt(tp) => {
-            render_topopt_comparison_png(
-                path,
-                &exec.spec.name.to_uppercase(),
-                &exec.mesh,
-                &exec.material,
-                tp,
-                view,
-            )?;
-        }
-    }
+    render_executed_png(Path::new(out_png), &exec, ViewAngle::default(), cm)?;
 
     let mut m = BTreeMap::new();
     m.insert("status".into(), JsonValue::String("rendered".into()));

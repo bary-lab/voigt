@@ -1,5 +1,25 @@
 #[cfg(not(target_arch = "wasm32"))]
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{
+    Mutex,
+    atomic::{AtomicUsize, Ordering},
+};
+
+/// Single non-generic thread-pool launcher so `std::thread::scope` is instantiated once.
+#[cfg(not(target_arch = "wasm32"))]
+#[inline(never)]
+fn spawn_n_workers(n: usize, body: &(dyn Fn(usize) + Sync)) {
+    std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(n);
+        for tid in 0..n {
+            handles.push(s.spawn(move || body(tid)));
+        }
+        for h in handles {
+            if let Err(payload) = h.join() {
+                std::panic::resume_unwind(payload);
+            }
+        }
+    });
+}
 
 /// Platform-portable wall-clock timer (zero-cost stub on `wasm32-unknown-unknown`
 /// where `std::time::Instant::now()` would otherwise trap in browsers).
@@ -71,24 +91,22 @@ where
             ranges.push((start, end));
             start = end;
         }
-
-        std::thread::scope(|s| {
-            let handles: Vec<_> = ranges
-                .into_iter()
-                .map(|(lo, hi)| {
-                    let f_ref = &f;
-                    s.spawn(move || f_ref(lo, hi))
-                })
-                .collect();
-            let mut out = Vec::with_capacity(handles.len());
-            for h in handles {
-                match h.join() {
-                    Ok(v) => out.push(v),
-                    Err(payload) => std::panic::resume_unwind(payload),
-                }
+        let n = ranges.len();
+        let slots: Vec<Mutex<Option<R>>> = (0..n).map(|_| Mutex::new(None)).collect();
+        spawn_n_workers(n, &|tid| {
+            let (lo, hi) = ranges[tid];
+            let val = f(lo, hi);
+            if let Ok(mut guard) = slots[tid].lock() {
+                *guard = Some(val);
             }
-            out
-        })
+        });
+        let mut out = Vec::with_capacity(n);
+        for slot in slots {
+            if let Ok(Some(v)) = slot.into_inner() {
+                out.push(v);
+            }
+        }
+        out
     }
 }
 
@@ -113,13 +131,19 @@ where
             return;
         }
         let chunk = total.div_ceil(nthreads);
-        std::thread::scope(|s| {
-            let mut offset = 0;
-            for slice in out.chunks_mut(chunk) {
-                let start = offset;
-                offset += slice.len();
-                let f_ref = &f;
-                s.spawn(move || f_ref(start, slice));
+        let mut work = Vec::with_capacity(nthreads);
+        let mut offset = 0;
+        for slice in out.chunks_mut(chunk) {
+            let start = offset;
+            offset += slice.len();
+            work.push((start, slice));
+        }
+        let n = work.len();
+        let queue = Mutex::new(work);
+        spawn_n_workers(n, &|_| {
+            let item = queue.lock().ok().and_then(|mut g| g.pop());
+            if let Some((start, slice)) = item {
+                f(start, slice);
             }
         });
     }
@@ -145,34 +169,28 @@ where
         }
         let next = AtomicUsize::new(0);
         let step = tile_size.max(1);
-        std::thread::scope(|s| {
-            let handles: Vec<_> = (0..nthreads)
-                .map(|_| {
-                    let next_ref = &next;
-                    let f_ref = &f;
-                    s.spawn(move || {
-                        let mut local = Vec::new();
-                        loop {
-                            let lo = next_ref.fetch_add(step, Ordering::Relaxed);
-                            if lo >= total {
-                                break;
-                            }
-                            let hi = (lo + step).min(total);
-                            local.push(f_ref(lo, hi));
-                        }
-                        local
-                    })
-                })
-                .collect();
-            let mut all = Vec::new();
-            for h in handles {
-                match h.join() {
-                    Ok(v) => all.extend(v),
-                    Err(payload) => std::panic::resume_unwind(payload),
+        let slots: Vec<Mutex<Vec<R>>> = (0..nthreads).map(|_| Mutex::new(Vec::new())).collect();
+        spawn_n_workers(nthreads, &|tid| {
+            let mut local = Vec::new();
+            loop {
+                let lo = next.fetch_add(step, Ordering::Relaxed);
+                if lo >= total {
+                    break;
                 }
+                let hi = (lo + step).min(total);
+                local.push(f(lo, hi));
             }
-            all
-        })
+            if let Ok(mut guard) = slots[tid].lock() {
+                *guard = local;
+            }
+        });
+        let mut all = Vec::new();
+        for slot in slots {
+            if let Ok(v) = slot.into_inner() {
+                all.extend(v);
+            }
+        }
+        all
     }
 }
 

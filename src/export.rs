@@ -7,7 +7,7 @@ use crate::dsl::{AdaptiveStep, ExecutedSimulation, SimulationOutcome};
 use crate::dynamics::TransientDynamicResult;
 use crate::element::audit_mesh_quality;
 use crate::error::Result;
-use crate::harmonic::{FatigueResult, FractureResult, HarmonicResult, evaluate_fatigue};
+use crate::harmonic::{FatigueResult, FractureResult, HarmonicResult, HertzResult, evaluate_fatigue};
 use crate::json::{JsonValue, j_bool, j_num, j_r4, j_r6, j_str, j_val};
 use crate::material::{LaminateAudit, Material};
 use crate::math::Vec3;
@@ -30,6 +30,26 @@ pub struct VtuFields {
     pub point_scalars: Vec<(String, Vec<f64>)>,
     pub point_vectors: Vec<(String, Vec<Vec3>)>,
     pub cell_scalars: Vec<(String, Vec<f64>)>,
+}
+
+#[inline(never)]
+fn write_vtu_scalar_array(xml: &mut String, name: &str, data: &[f64]) {
+    let _ = writeln!(
+        xml,
+        "        <DataArray type=\"Float64\" Name=\"{name}\" format=\"ascii\">"
+    );
+    for (i, &v) in data.iter().enumerate() {
+        if i % 8 == 0 {
+            xml.push_str("          ");
+        } else {
+            xml.push(' ');
+        }
+        let _ = write!(xml, "{v:.7e}");
+        if i % 8 == 7 || i + 1 == data.len() {
+            xml.push('\n');
+        }
+    }
+    xml.push_str("        </DataArray>\n");
 }
 
 /// Format a `VolumeMesh` and attached physics fields into standard ParaView `.vtu` XML.
@@ -97,22 +117,7 @@ pub fn format_vtu(mesh: &VolumeMesh, fields: &VtuFields) -> String {
     if !fields.point_scalars.is_empty() || !fields.point_vectors.is_empty() {
         xml.push_str("      <PointData>\n");
         for (name, data) in &fields.point_scalars {
-            let _ = writeln!(
-                xml,
-                "        <DataArray type=\"Float64\" Name=\"{name}\" format=\"ascii\">"
-            );
-            for (i, &v) in data.iter().enumerate() {
-                if i % 8 == 0 {
-                    xml.push_str("          ");
-                } else {
-                    xml.push(' ');
-                }
-                let _ = write!(xml, "{v:.7e}");
-                if i % 8 == 7 || i + 1 == data.len() {
-                    xml.push('\n');
-                }
-            }
-            xml.push_str("        </DataArray>\n");
+            write_vtu_scalar_array(&mut xml, name, data);
         }
         for (name, vecs) in &fields.point_vectors {
             let _ = writeln!(
@@ -131,22 +136,7 @@ pub fn format_vtu(mesh: &VolumeMesh, fields: &VtuFields) -> String {
     if !fields.cell_scalars.is_empty() {
         xml.push_str("      <CellData>\n");
         for (name, data) in &fields.cell_scalars {
-            let _ = writeln!(
-                xml,
-                "        <DataArray type=\"Float64\" Name=\"{name}\" format=\"ascii\">"
-            );
-            for (i, &v) in data.iter().enumerate() {
-                if i % 8 == 0 {
-                    xml.push_str("          ");
-                } else {
-                    xml.push(' ');
-                }
-                let _ = write!(xml, "{v:.7e}");
-                if i % 8 == 7 || i + 1 == data.len() {
-                    xml.push('\n');
-                }
-            }
-            xml.push_str("        </DataArray>\n");
+            write_vtu_scalar_array(&mut xml, name, data);
         }
         xml.push_str("      </CellData>\n");
     }
@@ -1112,6 +1102,50 @@ pub fn attach_fracture_json(report: &mut JsonValue, fr: Option<&FractureResult>)
     }
 }
 
+/// Serialize a Hertzian elastic contact & subsurface shear spalling audit result into JSON.
+pub fn hertz_result_to_json(hz: &HertzResult) -> JsonValue {
+    let mut m = BTreeMap::new();
+    j_str(&mut m, "contact_type", hz.contact_type.as_str());
+    j_str(&mut m, "material_1", &hz.material_1);
+    j_str(&mut m, "material_2", &hz.material_2);
+    j_r4(&mut m, "force_n", hz.force_n);
+    j_str(&mut m, "force_source", &hz.force_source);
+    j_r4(&mut m, "r1_mm", hz.r1_mm);
+    if let Some(r2) = hz.r2_mm {
+        j_r4(&mut m, "r2_mm", r2);
+    }
+    j_r4(&mut m, "effective_radius_mm", hz.effective_radius_mm);
+    if let Some(l) = hz.contact_length_mm {
+        j_r4(&mut m, "contact_length_mm", l);
+    }
+    j_r4(&mut m, "effective_modulus_gpa", hz.effective_modulus_gpa);
+    j_r6(&mut m, "contact_half_width_mm", hz.contact_half_width_mm);
+    j_r6(&mut m, "contact_area_mm2", hz.contact_area_mm2);
+    j_r4(&mut m, "max_pressure_mpa", hz.max_pressure_mpa);
+    j_r4(&mut m, "mean_pressure_mpa", hz.mean_pressure_mpa);
+    j_r6(&mut m, "approach_mm", hz.approach_mm);
+    j_r4(&mut m, "max_subsurface_shear_mpa", hz.max_subsurface_shear_mpa);
+    j_r6(&mut m, "max_shear_depth_mm", hz.max_shear_depth_mm);
+    j_r6(&mut m, "max_shear_depth_ratio", hz.max_shear_depth_ratio);
+    j_r4(&mut m, "subsurface_von_mises_mpa", hz.subsurface_von_mises_mpa);
+    j_r4(&mut m, "allowable_shear_mpa", hz.allowable_shear_mpa);
+    j_r4(&mut m, "spalling_limit_mpa", hz.spalling_limit_mpa);
+    j_r4(&mut m, "shear_yield_fos", hz.shear_yield_fos);
+    j_r4(&mut m, "spalling_fos", hz.spalling_fos);
+    j_bool(&mut m, "passes", hz.passes);
+    JsonValue::Object(m)
+}
+
+/// Attach Hertzian elastic contact audit to any JSON report.
+pub fn attach_hertz_json(report: &mut JsonValue, hz: Option<&HertzResult>) {
+    let Some(h) = hz else {
+        return;
+    };
+    if let JsonValue::Object(map) = report {
+        j_val(map, "hertz_contact", hertz_result_to_json(h));
+    }
+}
+
 /// Serialize a Pre-Stressed / Stress-Stiffened Modal solve comparing base vs loaded frequencies.
 pub fn prestressed_modal_result_to_json(
     model_name: &str,
@@ -1467,99 +1501,151 @@ pub fn write_html_viewer(
     Ok(())
 }
 
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn html_meta(
+    title: String,
+    analysis: String,
+    material: String,
+    field_name: &str,
+    unit: &str,
+    min_val: f64,
+    max_val: f64,
+    fos: Option<f64>,
+    zz_error_pct: Option<f64>,
+    max_disp_m: f64,
+    hotspot: Vec3,
+    default_deform_scale: f64,
+    solver: String,
+    extra_kpi: Option<(String, String)>,
+    extra_svg: Option<String>,
+) -> HtmlViewerMeta {
+    HtmlViewerMeta {
+        title,
+        analysis,
+        material,
+        field_name: field_name.into(),
+        unit: unit.into(),
+        min_val,
+        max_val,
+        fos,
+        zz_error_pct,
+        max_disp_mm: max_disp_m * 1e3,
+        hotspot_mm: [hotspot.x * 1e3, hotspot.y * 1e3, hotspot.z * 1e3],
+        default_deform_scale,
+        solver,
+        extra_kpi,
+        extra_svg,
+    }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn render_static_html(
+    mesh: &VolumeMesh,
+    title: String,
+    analysis: String,
+    mat_id: String,
+    field_name: &str,
+    unit: &str,
+    scalars: &[f64],
+    max_val: f64,
+    r: &StaticResult,
+    fos_override: Option<f64>,
+    deform_override: Option<f64>,
+    extra_kpi: Option<(String, String)>,
+    extra_svg: Option<String>,
+) -> String {
+    let meta = html_meta(
+        title,
+        analysis,
+        mat_id,
+        field_name,
+        unit,
+        0.0,
+        max_val,
+        Some(fos_override.unwrap_or(r.min_safety_factor)),
+        Some(r.zz_error_pct),
+        r.max_displacement,
+        r.max_von_mises_pos,
+        deform_override.unwrap_or_else(|| auto_deform_scale(mesh, r.max_displacement)),
+        r.solver_name.clone(),
+        extra_kpi,
+        extra_svg,
+    );
+    format_html_viewer(mesh, scalars, Some(&r.displacements), &meta)
+}
+
 /// Format an interactive zero-CDN single-file HTML5 3D viewer directly into an in-memory String
 /// (zero filesystem I/O, fully compatible with `wasm32-unknown-unknown` browser environments).
+#[inline(never)]
 pub fn format_html_for_executed(exec: &ExecutedSimulation) -> String {
-    let title = exec.spec.name.to_uppercase();
+    let title = exec.spec.name.to_ascii_uppercase();
     let mat_id = exec.material.id.clone();
     match &exec.outcome {
         SimulationOutcome::Static(r) => {
             let vm: Vec<f64> = r.nodal_von_mises.iter().map(|&v| v * 1e-6).collect();
             let extra = r
                 .max_tsai_wu_index
-                .map(|fi| ("Tsai-Wu FI".into(), format!("{fi:.3}")));
-            let meta = HtmlViewerMeta {
-                title,
-                analysis: "3D Static Structural".into(),
-                material: mat_id,
-                field_name: "Von Mises".into(),
-                unit: "MPa".into(),
-                min_val: 0.0,
-                max_val: r.max_von_mises * 1e-6,
-                fos: Some(r.min_safety_factor),
-                zz_error_pct: Some(r.zz_error_pct),
-                max_disp_mm: r.max_displacement * 1e3,
-                hotspot_mm: [
-                    r.max_von_mises_pos.x * 1e3,
-                    r.max_von_mises_pos.y * 1e3,
-                    r.max_von_mises_pos.z * 1e3,
-                ],
-                default_deform_scale: auto_deform_scale(&exec.mesh, r.max_displacement),
-                solver: r.solver_name.clone(),
-                extra_kpi: extra
-                    .or_else(|| {
-                        exec.fracture_audit.as_ref().map(|fr| {
-                            (
-                                "LEFM K_I / SF_K".into(),
-                                format!(
-                                    "{:.2} MPa*m^0.5 (SF {:.2}x)",
-                                    fr.k_i_mpa_sqrt_m, fr.fracture_safety_factor
-                                ),
-                            )
-                        })
+                .map(|fi| ("Tsai-Wu FI".into(), format!("{fi:.3}")))
+                .or_else(|| {
+                    exec.hertz_contact.as_ref().map(|hz| {
+                        (
+                            "Hertz p0 / SF".into(),
+                            format!("{:.1} MPa (SF {:.2}x)", hz.max_pressure_mpa, hz.shear_yield_fos),
+                        )
                     })
-                    .or_else(|| {
-                        exec.spec.fatigue.map(|fs| {
-                            let fr = evaluate_fatigue(&exec.material, r.max_von_mises, fs);
-                            ("Goodman FoS".into(), format!("{:.2}x", fr.goodman_fos))
-                        })
-                    }),
-                extra_svg: None,
-            };
-            format_html_viewer(&exec.mesh, &vm, Some(&r.displacements), &meta)
+                })
+                .or_else(|| {
+                    exec.fracture_audit.as_ref().map(|fr| {
+                        (
+                            "LEFM K_I / SF_K".into(),
+                            format!("{:.2} MPa*m^0.5 (SF {:.2}x)", fr.k_i_mpa_sqrt_m, fr.fracture_safety_factor),
+                        )
+                    })
+                })
+                .or_else(|| {
+                    exec.spec.fatigue.map(|fs| {
+                        let fr = evaluate_fatigue(&exec.material, r.max_von_mises, fs);
+                        ("Goodman FoS".into(), format!("{:.2}x", fr.goodman_fos))
+                    })
+                });
+            render_static_html(
+                &exec.mesh,
+                title,
+                "3D Static Structural".into(),
+                mat_id,
+                "Von Mises",
+                "MPa",
+                &vm,
+                r.max_von_mises * 1e-6,
+                r,
+                None,
+                None,
+                extra,
+                None,
+            )
         }
         SimulationOutcome::LoadcaseEnvelope(env) => {
-            let vm: Vec<f64> = env
-                .envelope_nodal_von_mises
-                .iter()
-                .map(|&v| v * 1e-6)
-                .collect();
-            let gov_disp = env
-                .cases
-                .get(env.governing_loadcase_idx)
-                .map(|c| c.result.displacements.as_slice());
-            let env_svg = build_loadcase_bar_svg(env);
-            let meta = HtmlViewerMeta {
+            let vm: Vec<f64> = env.envelope_nodal_von_mises.iter().map(|&v| v * 1e-6).collect();
+            let gov_disp = env.cases.get(env.governing_loadcase_idx).map(|c| c.result.displacements.as_slice());
+            let meta = html_meta(
                 title,
-                analysis: format!(
-                    "Multi-Loadcase Envelope ({} cases, Gov: {})",
-                    env.cases.len(),
-                    env.governing_loadcase
-                ),
-                material: mat_id,
-                field_name: "Envelope Von Mises".into(),
-                unit: "MPa".into(),
-                min_val: 0.0,
-                max_val: (env.envelope_max_von_mises * 1e-6).max(1e-4),
-                fos: Some(env.envelope_min_safety_factor),
-                zz_error_pct: env
-                    .cases
-                    .get(env.governing_loadcase_idx)
-                    .map(|c| c.result.zz_error_pct),
-                max_disp_mm: env.envelope_max_displacement * 1e3,
-                hotspot_mm: [
-                    env.envelope_max_von_mises_pos.x * 1e3,
-                    env.envelope_max_von_mises_pos.y * 1e3,
-                    env.envelope_max_von_mises_pos.z * 1e3,
-                ],
-                default_deform_scale: auto_deform_scale(&exec.mesh, env.envelope_max_displacement),
-                solver: format!("{} (Shared K)", env.solver_name),
-                extra_kpi: Some((
-                    "Governing Case".into(),
-                    env.governing_loadcase.clone(),
-                )),
-                extra_svg: Some(env_svg),
-            };
+                format!("Multi-Loadcase Envelope ({} cases, Gov: {})", env.cases.len(), env.governing_loadcase),
+                mat_id,
+                "Envelope Von Mises",
+                "MPa",
+                0.0,
+                (env.envelope_max_von_mises * 1e-6).max(1e-4),
+                Some(env.envelope_min_safety_factor),
+                env.cases.get(env.governing_loadcase_idx).map(|c| c.result.zz_error_pct),
+                env.envelope_max_displacement,
+                env.envelope_max_von_mises_pos,
+                auto_deform_scale(&exec.mesh, env.envelope_max_displacement),
+                format!("{} (Shared K)", env.solver_name),
+                Some(("Governing Case".into(), env.governing_loadcase.clone())),
+                Some(build_loadcase_bar_svg(env)),
+            );
             format_html_viewer(&exec.mesh, &vm, gov_disp, &meta)
         }
         SimulationOutcome::NonlinearStatic(nl) => {
@@ -1568,321 +1654,218 @@ pub fn format_html_for_executed(exec: &ExecutedSimulation) -> String {
             let (analysis, extra_kpi) = if nl.is_hyperelastic {
                 (
                     "Neo-Hookean Hyperelastic".into(),
-                    Some((
-                        "Stretch / J_min".into(),
-                        format!("{:.3}x | {:.3}", nl.max_principal_stretch, nl.min_det_f),
-                    )),
+                    Some(("Stretch / J_min".into(), format!("{:.3}x | {:.3}", nl.max_principal_stretch, nl.min_det_f))),
                 )
             } else {
                 (
                     "Total Lagrangian Nonlinear".into(),
-                    Some((
-                        "Max Green Strain".into(),
-                        format!("{:.2}%", nl.max_green_strain * 100.0),
-                    )),
+                    Some(("Max Green Strain".into(), format!("{:.2}%", nl.max_green_strain * 100.0))),
                 )
             };
-            let meta = HtmlViewerMeta {
+            render_static_html(
+                &exec.mesh,
                 title,
                 analysis,
-                material: mat_id,
-                field_name: "Cauchy VM".into(),
-                unit: "MPa".into(),
-                min_val: 0.0,
-                max_val: r.max_von_mises * 1e-6,
-                fos: Some(r.min_safety_factor),
-                zz_error_pct: Some(r.zz_error_pct),
-                max_disp_mm: r.max_displacement * 1e3,
-                hotspot_mm: [
-                    r.max_von_mises_pos.x * 1e3,
-                    r.max_von_mises_pos.y * 1e3,
-                    r.max_von_mises_pos.z * 1e3,
-                ],
-                default_deform_scale: 1.0,
-                solver: r.solver_name.clone(),
+                mat_id,
+                "Cauchy VM",
+                "MPa",
+                &vm,
+                r.max_von_mises * 1e-6,
+                r,
+                None,
+                Some(1.0),
                 extra_kpi,
-                extra_svg: None,
-            };
-            format_html_viewer(&exec.mesh, &vm, Some(&r.displacements), &meta)
+                None,
+            )
         }
         SimulationOutcome::Plastic(pl) => {
-            let r = &pl.static_result;
             let ep: Vec<f64> = pl.nodal_eq_plastic_strain.iter().map(|&v| v * 100.0).collect();
-            let meta = HtmlViewerMeta {
+            render_static_html(
+                &exec.mesh,
                 title,
-                analysis: "J2 Elasto-Plastic".into(),
-                material: mat_id,
-                field_name: "Eq Plastic Strain".into(),
-                unit: "%".into(),
-                min_val: 0.0,
-                max_val: (pl.max_eq_plastic_strain * 100.0).max(1e-4),
-                fos: Some(r.min_safety_factor),
-                zz_error_pct: Some(r.zz_error_pct),
-                max_disp_mm: r.max_displacement * 1e3,
-                hotspot_mm: [
-                    r.max_von_mises_pos.x * 1e3,
-                    r.max_von_mises_pos.y * 1e3,
-                    r.max_von_mises_pos.z * 1e3,
-                ],
-                default_deform_scale: auto_deform_scale(&exec.mesh, r.max_displacement),
-                solver: r.solver_name.clone(),
-                extra_kpi: Some((
-                    "Plastic Zone".into(),
-                    format!("{:.1}%", pl.plastic_zone_fraction * 100.0),
-                )),
-                extra_svg: None,
-            };
-            format_html_viewer(&exec.mesh, &ep, Some(&r.displacements), &meta)
+                "J2 Elasto-Plastic".into(),
+                mat_id,
+                "Eq Plastic Strain",
+                "%",
+                &ep,
+                (pl.max_eq_plastic_strain * 100.0).max(1e-4),
+                &pl.static_result,
+                None,
+                None,
+                Some(("Plastic Zone".into(), format!("{:.1}%", pl.plastic_zone_fraction * 100.0))),
+                None,
+            )
         }
         SimulationOutcome::Creep(cr) => {
-            let r = &cr.static_result;
-            let ec_pct: Vec<f64> = cr
-                .nodal_eq_creep_strain
-                .iter()
-                .map(|&v| v * 100.0)
-                .collect();
-            let creep_svg = build_creep_svg(cr);
-            let meta = HtmlViewerMeta {
+            let ec_pct: Vec<f64> = cr.nodal_eq_creep_strain.iter().map(|&v| v * 100.0).collect();
+            render_static_html(
+                &exec.mesh,
                 title,
-                analysis: format!(
-                    "Norton Creep ({:.0}h @ {:.0}C)",
-                    cr.duration_hours, cr.service_temp_c
-                ),
-                material: mat_id,
-                field_name: "Eq Creep Strain".into(),
-                unit: "%".into(),
-                min_val: 0.0,
-                max_val: (cr.max_eq_creep_strain * 100.0).max(1e-6),
-                fos: Some(cr.rupture_life_fos.min(r.min_safety_factor)),
-                zz_error_pct: Some(r.zz_error_pct),
-                max_disp_mm: r.max_displacement * 1e3,
-                hotspot_mm: [
-                    r.max_von_mises_pos.x * 1e3,
-                    r.max_von_mises_pos.y * 1e3,
-                    r.max_von_mises_pos.z * 1e3,
-                ],
-                default_deform_scale: auto_deform_scale(&exec.mesh, r.max_displacement),
-                solver: r.solver_name.clone(),
-                extra_kpi: Some((
-                    "Stress Relax / LM FoS".into(),
-                    format!(
-                        "-{:.1}% | {:.2}x",
-                        cr.stress_relaxation_pct, cr.rupture_life_fos
-                    ),
-                )),
-                extra_svg: Some(creep_svg),
-            };
-            format_html_viewer(&exec.mesh, &ec_pct, Some(&r.displacements), &meta)
+                format!("Norton Creep ({:.0}h @ {:.0}C)", cr.duration_hours, cr.service_temp_c),
+                mat_id,
+                "Eq Creep Strain",
+                "%",
+                &ec_pct,
+                (cr.max_eq_creep_strain * 100.0).max(1e-6),
+                &cr.static_result,
+                Some(cr.rupture_life_fos.min(cr.static_result.min_safety_factor)),
+                None,
+                Some(("Stress Relax / LM FoS".into(), format!("-{:.1}% | {:.2}x", cr.stress_relaxation_pct, cr.rupture_life_fos))),
+                Some(build_creep_svg(cr)),
+            )
         }
         SimulationOutcome::Thermal(th) => {
-            let meta = HtmlViewerMeta {
+            let meta = html_meta(
                 title,
-                analysis: "Steady Thermal".into(),
-                material: mat_id,
-                field_name: "Temperature".into(),
-                unit: "C".into(),
-                min_val: th.min_temp_c,
-                max_val: th.max_temp_c,
-                fos: None,
-                zz_error_pct: None,
-                max_disp_mm: 0.0,
-                hotspot_mm: [
-                    exec.mesh.nodes[th.max_temp_node].x * 1e3,
-                    exec.mesh.nodes[th.max_temp_node].y * 1e3,
-                    exec.mesh.nodes[th.max_temp_node].z * 1e3,
-                ],
-                default_deform_scale: 0.0,
-                solver: "Steady Thermal Solver".into(),
-                extra_kpi: Some(("Heat In".into(), format!("{:.1} W", th.total_heat_in_w))),
-                extra_svg: None,
-            };
+                "Steady Thermal".into(),
+                mat_id,
+                "Temperature",
+                "C",
+                th.min_temp_c,
+                th.max_temp_c,
+                None,
+                None,
+                0.0,
+                exec.mesh.nodes[th.max_temp_node],
+                0.0,
+                "Steady Thermal Solver".into(),
+                Some(("Heat In".into(), format!("{:.1} W", th.total_heat_in_w))),
+                None,
+            );
             format_html_viewer(&exec.mesh, &th.temperatures_c, None, &meta)
         }
         SimulationOutcome::ThermoElastic(th, st) => {
-            let meta = HtmlViewerMeta {
+            let meta = html_meta(
                 title,
-                analysis: "Thermo-Elastic Coupled".into(),
-                material: mat_id,
-                field_name: "Temperature".into(),
-                unit: "C".into(),
-                min_val: th.min_temp_c,
-                max_val: th.max_temp_c,
-                fos: Some(st.min_safety_factor),
-                zz_error_pct: Some(st.zz_error_pct),
-                max_disp_mm: st.max_displacement * 1e3,
-                hotspot_mm: [
-                    st.max_von_mises_pos.x * 1e3,
-                    st.max_von_mises_pos.y * 1e3,
-                    st.max_von_mises_pos.z * 1e3,
-                ],
-                default_deform_scale: auto_deform_scale(&exec.mesh, st.max_displacement),
-                solver: st.solver_name.clone(),
-                extra_kpi: Some((
-                    "Thermal VM".into(),
-                    format!("{:.1} MPa", st.max_von_mises * 1e-6),
-                )),
-                extra_svg: None,
-            };
+                "Thermo-Elastic Coupled".into(),
+                mat_id,
+                "Temperature",
+                "C",
+                th.min_temp_c,
+                th.max_temp_c,
+                Some(st.min_safety_factor),
+                Some(st.zz_error_pct),
+                st.max_displacement,
+                st.max_von_mises_pos,
+                auto_deform_scale(&exec.mesh, st.max_displacement),
+                st.solver_name.clone(),
+                Some(("Thermal VM".into(), format!("{:.1} MPa", st.max_von_mises * 1e-6))),
+                None,
+            );
             format_html_viewer(&exec.mesh, &th.temperatures_c, Some(&st.displacements), &meta)
         }
         SimulationOutcome::ElectroThermal(et) => {
             let th = &et.thermal_result;
             let disp_ref = et.static_result.as_ref().map(|s| s.displacements.as_slice());
-            let max_disp = et
-                .static_result
-                .as_ref()
-                .map(|s| s.max_displacement)
-                .unwrap_or(0.0);
-            let meta = HtmlViewerMeta {
+            let max_disp = et.static_result.as_ref().map(|s| s.max_displacement).unwrap_or(0.0);
+            let meta = html_meta(
                 title,
-                analysis: if et.static_result.is_some() {
-                    "Electro-Thermal-Mechanical Joule".into()
-                } else {
-                    "Electro-Thermal Joule Heating".into()
-                },
-                material: mat_id,
-                field_name: "Temperature".into(),
-                unit: "C".into(),
-                min_val: th.min_temp_c,
-                max_val: th.max_temp_c,
-                fos: et.static_result.as_ref().map(|s| s.min_safety_factor),
-                zz_error_pct: et.static_result.as_ref().map(|s| s.zz_error_pct),
-                max_disp_mm: max_disp * 1e3,
-                hotspot_mm: [
-                    th.max_temp_pos.x * 1e3,
-                    th.max_temp_pos.y * 1e3,
-                    th.max_temp_pos.z * 1e3,
-                ],
-                default_deform_scale: if max_disp > 0.0 {
-                    auto_deform_scale(&exec.mesh, max_disp)
-                } else {
-                    0.0
-                },
-                solver: "3D Joule Conduction + Thermal".into(),
-                extra_kpi: Some((
-                    "I / R / P".into(),
-                    format!(
-                        "{:.1}A | {:.2}mOhm | {:.1}W",
-                        et.total_current_a,
-                        et.resistance_ohm * 1e3,
-                        et.joule_power_w
-                    ),
-                )),
-                extra_svg: None,
-            };
+                if et.static_result.is_some() { "Electro-Thermal-Mechanical Joule" } else { "Electro-Thermal Joule Heating" }.into(),
+                mat_id,
+                "Temperature",
+                "C",
+                th.min_temp_c,
+                th.max_temp_c,
+                et.static_result.as_ref().map(|s| s.min_safety_factor),
+                et.static_result.as_ref().map(|s| s.zz_error_pct),
+                max_disp,
+                th.max_temp_pos,
+                if max_disp > 0.0 { auto_deform_scale(&exec.mesh, max_disp) } else { 0.0 },
+                "3D Joule Conduction + Thermal".into(),
+                Some(("I / R / P".into(), format!("{:.1}A | {:.2}mOhm | {:.1}W", et.total_current_a, et.resistance_ohm * 1e3, et.joule_power_w))),
+                None,
+            );
             format_html_viewer(&exec.mesh, &th.temperatures_c, disp_ref, &meta)
         }
         SimulationOutcome::Modal(md) => {
             let m1 = &md.modes[0];
             let mag: Vec<f64> = m1.displacements.iter().map(|d| d.norm()).collect();
             let max_m = mag.iter().copied().fold(0.0_f64, f64::max).max(1e-6);
-            let meta = HtmlViewerMeta {
+            let meta = html_meta(
                 title,
-                analysis: format!("Modal Mode 1 ({:.1} Hz)", m1.frequency_hz),
-                material: mat_id,
-                field_name: "Mode Shape".into(),
-                unit: "norm".into(),
-                min_val: 0.0,
-                max_val: max_m,
-                fos: None,
-                zz_error_pct: None,
-                max_disp_mm: max_m * 1e3,
-                hotspot_mm: [0.0; 3],
-                default_deform_scale: auto_deform_scale(&exec.mesh, max_m),
-                solver: "Bathe Subspace Iteration".into(),
-                extra_kpi: Some(("Mode 1".into(), format!("{:.2} Hz", m1.frequency_hz))),
-                extra_svg: None,
-            };
+                format!("Modal Mode 1 ({:.1} Hz)", m1.frequency_hz),
+                mat_id,
+                "Mode Shape",
+                "norm",
+                0.0,
+                max_m,
+                None,
+                None,
+                max_m,
+                Vec3::ZERO,
+                auto_deform_scale(&exec.mesh, max_m),
+                "Bathe Subspace Iteration".into(),
+                Some(("Mode 1".into(), format!("{:.2} Hz", m1.frequency_hz))),
+                None,
+            );
             format_html_viewer(&exec.mesh, &mag, Some(&m1.displacements), &meta)
         }
         SimulationOutcome::Acoustic(ac) => {
             let m1 = ac.modes.first();
-            let p_field = m1
-                .map(|m| m.pressures.clone())
-                .unwrap_or_else(|| vec![0.0; exec.mesh.num_nodes()]);
+            let p_field = m1.map(|m| m.pressures.clone()).unwrap_or_else(|| vec![0.0; exec.mesh.num_nodes()]);
             let f1 = m1.map(|m| m.frequency_hz).unwrap_or(0.0);
             let wl = m1.map(|m| m.wavelength_m).unwrap_or(0.0);
-            let meta = HtmlViewerMeta {
+            let meta = html_meta(
                 title,
-                analysis: format!("Acoustic Helmholtz Mode 1 ({f1:.2} Hz)"),
-                material: format!("{} (c={:.1} m/s)", ac.medium, ac.speed_of_sound_m_s),
-                field_name: "Acoustic Pressure".into(),
-                unit: "norm".into(),
-                min_val: -1.0,
-                max_val: 1.0,
-                fos: None,
-                zz_error_pct: None,
-                max_disp_mm: 0.0,
-                hotspot_mm: [0.0; 3],
-                default_deform_scale: 0.0,
-                solver: if ac.is_closed_cavity {
-                    "Shift-Invert Helmholtz Subspace (Closed Cavity)".into()
-                } else {
-                    "Helmholtz Subspace (Open Port)".into()
-                },
-                extra_kpi: Some(("Wavelength / Modes".into(), format!("{wl:.3} m | {}", ac.modes.len()))),
-                extra_svg: None,
-            };
+                format!("Acoustic Helmholtz Mode 1 ({f1:.2} Hz)"),
+                format!("{} (c={:.1} m/s)", ac.medium, ac.speed_of_sound_m_s),
+                "Acoustic Pressure",
+                "norm",
+                -1.0,
+                1.0,
+                None,
+                None,
+                0.0,
+                Vec3::ZERO,
+                0.0,
+                if ac.is_closed_cavity { "Shift-Invert Helmholtz Subspace (Closed Cavity)" } else { "Helmholtz Subspace (Open Port)" }.into(),
+                Some(("Wavelength / Modes".into(), format!("{wl:.3} m | {}", ac.modes.len()))),
+                None,
+            );
             format_html_viewer(&exec.mesh, &p_field, None, &meta)
         }
         SimulationOutcome::PortStiffness(ps) => {
-            // Show unit Fz (or weakest axis) bending deformation mode in the 3D viewer!
             let u_show = &ps.unit_displacements[2];
             let mag_mm: Vec<f64> = u_show.iter().map(|d| d.norm() * 1e3).collect();
             let max_d = u_show.iter().map(|d| d.norm()).fold(0.0_f64, f64::max);
-            let meta = HtmlViewerMeta {
+            let meta = html_meta(
                 title,
-                analysis: format!("6-DOF Superelement Port '{}'", ps.port_name),
-                material: mat_id,
-                field_name: "Unit Fz Compliance".into(),
-                unit: "mm/N".into(),
-                min_val: 0.0,
-                max_val: (max_d * 1e3).max(1e-9),
-                fos: None,
-                zz_error_pct: None,
-                max_disp_mm: max_d * 1e3,
-                hotspot_mm: [
-                    ps.port_centroid_m.x * 1e3,
-                    ps.port_centroid_m.y * 1e3,
-                    ps.port_centroid_m.z * 1e3,
-                ],
-                default_deform_scale: auto_deform_scale(&exec.mesh, max_d),
-                solver: ps.solver_name.clone(),
-                extra_kpi: Some((
-                    "K_direct [N/mm]".into(),
-                    format!(
-                        "{:.0} / {:.0} / {:.0}",
-                        ps.direct_stiffness_n_per_mm[0],
-                        ps.direct_stiffness_n_per_mm[1],
-                        ps.direct_stiffness_n_per_mm[2]
-                    ),
-                )),
-                extra_svg: None,
-            };
+                format!("6-DOF Superelement Port '{}'", ps.port_name),
+                mat_id,
+                "Unit Fz Compliance",
+                "mm/N",
+                0.0,
+                (max_d * 1e3).max(1e-9),
+                None,
+                None,
+                max_d,
+                ps.port_centroid_m,
+                auto_deform_scale(&exec.mesh, max_d),
+                ps.solver_name.clone(),
+                Some(("K_direct [N/mm]".into(), format!("{:.0} / {:.0} / {:.0}", ps.direct_stiffness_n_per_mm[0], ps.direct_stiffness_n_per_mm[1], ps.direct_stiffness_n_per_mm[2]))),
+                None,
+            );
             format_html_viewer(&exec.mesh, &mag_mm, Some(u_show), &meta)
         }
         SimulationOutcome::Darcy(dr) => {
             let p_kpa: Vec<f64> = dr.pressures_pa.iter().map(|&p| p * 1e-3).collect();
-            let meta = HtmlViewerMeta {
+            let meta = html_meta(
                 title,
-                analysis: format!("3D Darcy Seepage ({})", dr.medium),
-                material: format!("mu={:.2e} Pa*s", dr.viscosity_pa_s),
-                field_name: "Pore Pressure".into(),
-                unit: "kPa".into(),
-                min_val: dr.min_pressure_pa * 1e-3,
-                max_val: dr.max_pressure_pa * 1e-3,
-                fos: Some(dr.piping_safety_factor),
-                zz_error_pct: None,
-                max_disp_mm: 0.0,
-                hotspot_mm: [0.0; 3],
-                default_deform_scale: 0.0,
-                solver: "3D Darcy Scalar Conduction".into(),
-                extra_kpi: Some((
-                    "Flow / Piping SF".into(),
-                    format!("{:.3} L/min | {:.2}x", dr.total_flow_lpm, dr.piping_safety_factor),
-                )),
-                extra_svg: None,
-            };
+                format!("3D Darcy Seepage ({})", dr.medium),
+                format!("mu={:.2e} Pa*s", dr.viscosity_pa_s),
+                "Pore Pressure",
+                "kPa",
+                dr.min_pressure_pa * 1e-3,
+                dr.max_pressure_pa * 1e-3,
+                Some(dr.piping_safety_factor),
+                None,
+                0.0,
+                Vec3::ZERO,
+                0.0,
+                "3D Darcy Scalar Conduction".into(),
+                Some(("Flow / Piping SF".into(), format!("{:.3} L/min | {:.2}x", dr.total_flow_lpm, dr.piping_safety_factor))),
+                None,
+            );
             format_html_viewer(&exec.mesh, &p_kpa, None, &meta)
         }
         SimulationOutcome::PrestressedModal(pm) => {
@@ -1891,190 +1874,127 @@ pub fn format_html_for_executed(exec: &ExecutedSimulation) -> String {
             let max_m = mag.iter().copied().fold(0.0_f64, f64::max).max(1e-6);
             let f_base = pm.base_frequencies_hz.first().copied().unwrap_or(0.0);
             let shift = pm.frequency_shift_pct.first().copied().unwrap_or(0.0);
-            let meta = HtmlViewerMeta {
+            let meta = html_meta(
                 title,
-                analysis: format!(
-                    "Pre-Stressed Modal ({:.1} -> {:.1} Hz, {:+.1}%)",
-                    f_base, m1.frequency_hz, shift
-                ),
-                material: mat_id,
-                field_name: "Mode 1 Shape".into(),
-                unit: "norm".into(),
-                min_val: 0.0,
-                max_val: max_m,
-                fos: Some(pm.preload_static.min_safety_factor),
-                zz_error_pct: None,
-                max_disp_mm: max_m * 1e3,
-                hotspot_mm: [0.0; 3],
-                default_deform_scale: auto_deform_scale(&exec.mesh, max_m),
-                solver: "Stress-Stiffened Subspace (K0 + K_sigma)".into(),
-                extra_kpi: Some(("Mode 1 Shift".into(), format!("{shift:+.2}%"))),
-                extra_svg: None,
-            };
+                format!("Pre-Stressed Modal ({:.1} -> {:.1} Hz, {:+.1}%)", f_base, m1.frequency_hz, shift),
+                mat_id,
+                "Mode 1 Shape",
+                "norm",
+                0.0,
+                max_m,
+                Some(pm.preload_static.min_safety_factor),
+                None,
+                max_m,
+                Vec3::ZERO,
+                auto_deform_scale(&exec.mesh, max_m),
+                "Stress-Stiffened Subspace (K0 + K_sigma)".into(),
+                Some(("Mode 1 Shift".into(), format!("{shift:+.2}%"))),
+                None,
+            );
             format_html_viewer(&exec.mesh, &mag, Some(&m1.displacements), &meta)
         }
         SimulationOutcome::Harmonic(hm) => {
-            let mag_mm: Vec<f64> = hm
-                .peak_displacements
-                .iter()
-                .map(|d| d.norm() * 1e3)
-                .collect();
-            let peak_pos = exec.mesh.nodes[hm.peak_node];
-            let frf_svg = build_frf_svg(hm);
-            let meta = HtmlViewerMeta {
+            let mag_mm: Vec<f64> = hm.peak_displacements.iter().map(|d| d.norm() * 1e3).collect();
+            let meta = html_meta(
                 title,
-                analysis: format!("Harmonic FRF (Peak {:.1} Hz)", hm.peak_freq_hz),
-                material: mat_id,
-                field_name: "Peak Amplitude".into(),
-                unit: "mm".into(),
-                min_val: 0.0,
-                max_val: (hm.peak_amplitude_m * 1e3).max(1e-6),
-                fos: None,
-                zz_error_pct: None,
-                max_disp_mm: hm.peak_amplitude_m * 1e3,
-                hotspot_mm: [peak_pos.x * 1e3, peak_pos.y * 1e3, peak_pos.z * 1e3],
-                default_deform_scale: auto_deform_scale(&exec.mesh, hm.peak_amplitude_m),
-                solver: format!("Modal Superposition (zeta={:.3})", hm.damping_ratio),
-                extra_kpi: Some(("Peak Q Factor".into(), format!("{:.1}x", hm.peak_amplification_q))),
-                extra_svg: Some(frf_svg),
-            };
+                format!("Harmonic FRF (Peak {:.1} Hz)", hm.peak_freq_hz),
+                mat_id,
+                "Peak Amplitude",
+                "mm",
+                0.0,
+                (hm.peak_amplitude_m * 1e3).max(1e-6),
+                None,
+                None,
+                hm.peak_amplitude_m,
+                exec.mesh.nodes[hm.peak_node],
+                auto_deform_scale(&exec.mesh, hm.peak_amplitude_m),
+                format!("Modal Superposition (zeta={:.3})", hm.damping_ratio),
+                Some(("Peak Q Factor".into(), format!("{:.1}x", hm.peak_amplification_q))),
+                Some(build_frf_svg(hm)),
+            );
             format_html_viewer(&exec.mesh, &mag_mm, Some(&hm.peak_displacements), &meta)
         }
         SimulationOutcome::TransientDynamic(td) => {
             let vm_mpa: Vec<f64> = td.peak_nodal_von_mises.iter().map(|&v| v * 1e-6).collect();
-            let th_svg = build_time_history_svg(td);
-            let meta = HtmlViewerMeta {
+            let meta = html_meta(
                 title,
-                analysis: format!(
-                    "Newmark-beta Dynamics ({}, peak {:.1}ms)",
-                    td.load_profile_name,
-                    td.peak_time_s * 1e3
-                ),
-                material: mat_id,
-                field_name: "Peak Von Mises".into(),
-                unit: "MPa".into(),
-                min_val: 0.0,
-                max_val: (td.peak_von_mises_pa * 1e-6).max(1e-4),
-                fos: Some(td.min_safety_factor),
-                zz_error_pct: None,
-                max_disp_mm: td.peak_displacement_m * 1e3,
-                hotspot_mm: [
-                    td.peak_von_mises_pos.x * 1e3,
-                    td.peak_von_mises_pos.y * 1e3,
-                    td.peak_von_mises_pos.z * 1e3,
-                ],
-                default_deform_scale: auto_deform_scale(&exec.mesh, td.peak_displacement_m),
-                solver: td.solver_name.clone(),
-                extra_kpi: Some((
-                    "Peak Time".into(),
-                    format!("{:.2} ms", td.peak_time_s * 1e3),
-                )),
-                extra_svg: Some(th_svg),
-            };
+                format!("Newmark-beta Dynamics ({}, peak {:.1}ms)", td.load_profile_name, td.peak_time_s * 1e3),
+                mat_id,
+                "Peak Von Mises",
+                "MPa",
+                0.0,
+                (td.peak_von_mises_pa * 1e-6).max(1e-4),
+                Some(td.min_safety_factor),
+                None,
+                td.peak_displacement_m,
+                td.peak_von_mises_pos,
+                auto_deform_scale(&exec.mesh, td.peak_displacement_m),
+                td.solver_name.clone(),
+                Some(("Peak Time".into(), format!("{:.2} ms", td.peak_time_s * 1e3))),
+                Some(build_time_history_svg(td)),
+            );
             format_html_viewer(&exec.mesh, &vm_mpa, Some(&td.peak_displacements), &meta)
         }
         SimulationOutcome::RandomVibration(rv) => {
             let vm3_mpa: Vec<f64> = rv.nodal_vm_3sigma_pa.iter().map(|&v| v * 1e-6).collect();
-            let psd_svg = build_psd_log_log_svg(rv);
-            let meta = HtmlViewerMeta {
+            let meta = html_meta(
                 title,
-                analysis: format!(
-                    "Random Vibration PSD (In {:.1} / Out {:.1} Grms)",
-                    rv.input_grms, rv.max_accel_1sigma_g
-                ),
-                material: mat_id,
-                field_name: "3-Sigma Von Mises".into(),
-                unit: "MPa".into(),
-                min_val: 0.0,
-                max_val: (rv.max_vm_3sigma_pa * 1e-6).max(1e-4),
-                fos: Some(rv.steinberg.fos_3sigma),
-                zz_error_pct: None,
-                max_disp_mm: rv.max_disp_3sigma_m * 1e3,
-                hotspot_mm: [
-                    rv.peak_vm_pos.x * 1e3,
-                    rv.peak_vm_pos.y * 1e3,
-                    rv.peak_vm_pos.z * 1e3,
-                ],
-                default_deform_scale: auto_deform_scale(&exec.mesh, rv.max_disp_3sigma_m),
-                solver: format!("Modal PSD (zeta={:.3})", rv.damping_ratio),
-                extra_kpi: Some((
-                    "Steinberg Damage D".into(),
-                    format!("{:.4}", rv.steinberg.total_damage),
-                )),
-                extra_svg: Some(psd_svg),
-            };
-            format_html_viewer(
-                &exec.mesh,
-                &vm3_mpa,
-                Some(&rv.nodal_disp_3sigma_vec),
-                &meta,
-            )
+                format!("Random Vibration PSD (In {:.1} / Out {:.1} Grms)", rv.input_grms, rv.max_accel_1sigma_g),
+                mat_id,
+                "3-Sigma Von Mises",
+                "MPa",
+                0.0,
+                (rv.max_vm_3sigma_pa * 1e-6).max(1e-4),
+                Some(rv.steinberg.fos_3sigma),
+                None,
+                rv.max_disp_3sigma_m,
+                rv.peak_vm_pos,
+                auto_deform_scale(&exec.mesh, rv.max_disp_3sigma_m),
+                format!("Modal PSD (zeta={:.3})", rv.damping_ratio),
+                Some(("Steinberg Damage D".into(), format!("{:.4}", rv.steinberg.total_damage))),
+                Some(build_psd_log_log_svg(rv)),
+            );
+            format_html_viewer(&exec.mesh, &vm3_mpa, Some(&rv.nodal_disp_3sigma_vec), &meta)
         }
         SimulationOutcome::ResponseSpectrum(rs) => {
             let vm_mpa: Vec<f64> = rs.nodal_von_mises_pa.iter().map(|&v| v * 1e-6).collect();
-            let meta = HtmlViewerMeta {
+            let meta = html_meta(
                 title,
-                analysis: format!(
-                    "Response Spectrum ({}, Base Shear {:.1} N)",
-                    rs.method.as_str(),
-                    rs.base_shear_n
-                ),
-                material: mat_id,
-                field_name: format!("{} Von Mises", rs.method.as_str()),
-                unit: "MPa".into(),
-                min_val: 0.0,
-                max_val: (rs.max_von_mises_pa * 1e-6).max(1e-4),
-                fos: Some(rs.min_safety_factor),
-                zz_error_pct: None,
-                max_disp_mm: rs.max_disp_m * 1e3,
-                hotspot_mm: [
-                    rs.peak_vm_pos.x * 1e3,
-                    rs.peak_vm_pos.y * 1e3,
-                    rs.peak_vm_pos.z * 1e3,
-                ],
-                default_deform_scale: auto_deform_scale(&exec.mesh, rs.max_disp_m),
-                solver: format!(
-                    "Modal {} (zeta={:.3}, mass={:.1}%)",
-                    rs.method.as_str(),
-                    rs.damping_ratio,
-                    rs.cumulative_dir_mass_ratio * 100.0
-                ),
-                extra_kpi: Some((
-                    "Base Shear".into(),
-                    format!("{:.1} N", rs.base_shear_n),
-                )),
-                extra_svg: None,
-            };
+                format!("Response Spectrum ({}, Base Shear {:.1} N)", rs.method.as_str(), rs.base_shear_n),
+                mat_id,
+                &format!("{} Von Mises", rs.method.as_str()),
+                "MPa",
+                0.0,
+                (rs.max_von_mises_pa * 1e-6).max(1e-4),
+                Some(rs.min_safety_factor),
+                None,
+                rs.max_disp_m,
+                rs.peak_vm_pos,
+                auto_deform_scale(&exec.mesh, rs.max_disp_m),
+                format!("Modal {} (zeta={:.3}, mass={:.1}%)", rs.method.as_str(), rs.damping_ratio, rs.cumulative_dir_mass_ratio * 100.0),
+                Some(("Base Shear".into(), format!("{:.1} N", rs.base_shear_n))),
+                None,
+            );
             format_html_viewer(&exec.mesh, &vm_mpa, Some(&rs.nodal_disp_vec), &meta)
         }
         SimulationOutcome::TopOpt(tp) => {
             let r = &tp.optimized_static;
             let vm: Vec<f64> = r.nodal_von_mises.iter().map(|&v| v * 1e-6).collect();
-            let meta = HtmlViewerMeta {
+            render_static_html(
+                &tp.optimized_mesh,
                 title,
-                analysis: "SIMP Topology Optimized".into(),
-                material: mat_id,
-                field_name: "Von Mises".into(),
-                unit: "MPa".into(),
-                min_val: 0.0,
-                max_val: r.max_von_mises * 1e-6,
-                fos: Some(r.min_safety_factor),
-                zz_error_pct: Some(r.zz_error_pct),
-                max_disp_mm: r.max_displacement * 1e3,
-                hotspot_mm: [
-                    r.max_von_mises_pos.x * 1e3,
-                    r.max_von_mises_pos.y * 1e3,
-                    r.max_von_mises_pos.z * 1e3,
-                ],
-                default_deform_scale: auto_deform_scale(&tp.optimized_mesh, r.max_displacement),
-                solver: r.solver_name.clone(),
-                extra_kpi: Some((
-                    "Mass Saved".into(),
-                    format!("-{:.1}%", tp.mass_reduction_pct),
-                )),
-                extra_svg: None,
-            };
-            format_html_viewer(&tp.optimized_mesh, &vm, Some(&r.displacements), &meta)
+                "SIMP Topology Optimized".into(),
+                mat_id,
+                "Von Mises",
+                "MPa",
+                &vm,
+                r.max_von_mises * 1e-6,
+                r,
+                None,
+                None,
+                Some(("Mass Saved".into(), format!("-{:.1}%", tp.mass_reduction_pct))),
+                None,
+            )
         }
     }
 }
@@ -2090,6 +2010,14 @@ pub fn write_html_for_executed(path: &Path, exec: &ExecutedSimulation) -> Result
     Ok(())
 }
 
+#[inline(never)]
+fn wrap_svg_card(title: &str, h: usize, inner: &str) -> String {
+    format!(
+        "<div class='ctl'><div style='font-weight:600;color:#e2e8f0'>{title}</div>\
+        <svg viewBox='0 0 260 {h}' style='width:100%;height:{h}px;background:#0b1120;border:1px solid #243452;border-radius:4px'>{inner}</svg></div>"
+    )
+}
+
 fn build_frf_svg(hm: &HarmonicResult) -> String {
     if hm.sweep.len() < 2 {
         return String::new();
@@ -2103,13 +2031,14 @@ fn build_frf_svg(hm: &HarmonicResult) -> String {
         let y = 78.0 - (p.max_amplitude_m / a_max).clamp(0.0, 1.0) * 66.0;
         let _ = write!(pts, "{x:.1},{y:.1} ");
     }
-    format!(
-        "<div class='ctl'><div style='font-weight:600;color:#e2e8f0'>FRF Sweep ({:.0}..{:.0} Hz)</div>\
-        <svg viewBox='0 0 260 88' style='width:100%;height:88px;background:#0b1120;border:1px solid #243452;border-radius:4px'>\
-        <polyline fill='none' stroke='#38bdf8' stroke-width='2' points='{pts}'/>\
-        <text x='8' y='14' fill='#94a3b8' font-size='9'>Peak {:.1}Hz (Q={:.1}x)</text>\
-        </svg></div>",
-        f_min, f_max, hm.peak_freq_hz, hm.peak_amplification_q
+    wrap_svg_card(
+        &format!("FRF Sweep ({f_min:.0}..{f_max:.0} Hz)"),
+        88,
+        &format!(
+            "<polyline fill='none' stroke='#38bdf8' stroke-width='2' points='{pts}'/>\
+            <text x='8' y='14' fill='#94a3b8' font-size='9'>Peak {:.1}Hz (Q={:.1}x)</text>",
+            hm.peak_freq_hz, hm.peak_amplification_q
+        ),
     )
 }
 
@@ -2139,11 +2068,7 @@ fn build_loadcase_bar_svg(env: &LoadcaseEnvelopeResult) -> String {
             vm_mpa = vm * 1e-6
         );
     }
-    format!(
-        "<div class='ctl'><div style='font-weight:600;color:#e2e8f0'>Loadcase Envelope (MPa)</div>\
-        <svg viewBox='0 0 260 {h_svg}' style='width:100%;height:{h_svg}px;background:#0b1120;border:1px solid #243452;border-radius:4px'>\
-        {bars}</svg></div>"
-    )
+    wrap_svg_card("Loadcase Envelope (MPa)", h_svg, &bars)
 }
 
 fn build_psd_log_log_svg(rv: &RandomVibResult) -> String {
@@ -2188,17 +2113,16 @@ fn build_psd_log_log_svg(rv: &RandomVibResult) -> String {
         let _ = write!(in_pts, "{x:.1},{yi:.1} ");
         let _ = write!(resp_pts, "{x:.1},{yr:.1} ");
     }
-    format!(
-        "<div class='ctl'><div style='font-weight:600;color:#e2e8f0'>Log-Log Response PSD ({:.0}..{:.0} Hz)</div>\
-        <svg viewBox='0 0 260 88' style='width:100%;height:88px;background:#0b1120;border:1px solid #243452;border-radius:4px'>\
-        <polyline fill='none' stroke='#64748b' stroke-dasharray='3,2' stroke-width='1.5' points='{in_pts}'/>\
-        <polyline fill='none' stroke='#22d3ee' stroke-width='2' points='{resp_pts}'/>\
-        <text x='8' y='13' fill='#94a3b8' font-size='9'>Out {:.1} Grms | 3s VM {:.1} MPa</text>\
-        </svg></div>",
-        f_min,
-        f_max,
-        rv.max_accel_1sigma_g,
-        rv.max_vm_3sigma_pa * 1e-6
+    wrap_svg_card(
+        &format!("Log-Log Response PSD ({f_min:.0}..{f_max:.0} Hz)"),
+        88,
+        &format!(
+            "<polyline fill='none' stroke='#64748b' stroke-dasharray='3,2' stroke-width='1.5' points='{in_pts}'/>\
+            <polyline fill='none' stroke='#22d3ee' stroke-width='2' points='{resp_pts}'/>\
+            <text x='8' y='13' fill='#94a3b8' font-size='9'>Out {:.1} Grms | 3s VM {:.1} MPa</text>",
+            rv.max_accel_1sigma_g,
+            rv.max_vm_3sigma_pa * 1e-6
+        ),
     )
 }
 
@@ -2214,15 +2138,15 @@ fn build_time_history_svg(td: &TransientDynamicResult) -> String {
         let y = 78.0 - (s.max_displacement_m / d_max).clamp(0.0, 1.0) * 66.0;
         let _ = write!(pts, "{x:.1},{y:.1} ");
     }
-    format!(
-        "<div class='ctl'><div style='font-weight:600;color:#e2e8f0'>Time History (0..{:.1} ms)</div>\
-        <svg viewBox='0 0 260 88' style='width:100%;height:88px;background:#0b1120;border:1px solid #243452;border-radius:4px'>\
-        <polyline fill='none' stroke='#f59e0b' stroke-width='2' points='{pts}'/>\
-        <text x='8' y='14' fill='#94a3b8' font-size='9'>Peak {:.3}mm @ {:.1}ms</text>\
-        </svg></div>",
-        t_max * 1e3,
-        d_max * 1e3,
-        td.peak_time_s * 1e3
+    wrap_svg_card(
+        &format!("Time History (0..{:.1} ms)", t_max * 1e3),
+        88,
+        &format!(
+            "<polyline fill='none' stroke='#f59e0b' stroke-width='2' points='{pts}'/>\
+            <text x='8' y='14' fill='#94a3b8' font-size='9'>Peak {:.3}mm @ {:.1}ms</text>",
+            d_max * 1e3,
+            td.peak_time_s * 1e3
+        ),
     )
 }
 
@@ -2245,18 +2169,18 @@ fn build_creep_svg(cr: &CreepResult) -> String {
         let _ = write!(pts_ec, "{x:.1},{y_ec:.1} ");
         let _ = write!(pts_vm, "{x:.1},{y_vm:.1} ");
     }
-    format!(
-        "<div class='ctl'><div style='font-weight:600;color:#e2e8f0'>Creep Strain &amp; Stress Relaxation (0..{:.0} h)</div>\
-        <svg viewBox='0 0 260 88' style='width:100%;height:88px;background:#0b1120;border:1px solid #243452;border-radius:4px'>\
-        <polyline fill='none' stroke='#38bdf8' stroke-width='1.6' stroke-dasharray='3,2' points='{pts_vm}'/>\
-        <polyline fill='none' stroke='#f59e0b' stroke-width='2' points='{pts_ec}'/>\
-        <text x='8' y='13' fill='#f59e0b' font-size='8.5'>eps_c {:.4}%</text>\
-        <text x='128' y='13' fill='#38bdf8' font-size='8.5'>VM {:.0}-&gt;{:.0} MPa</text>\
-        </svg></div>",
-        t_max,
-        ec_max * 100.0,
-        cr.initial_max_von_mises_pa * 1e-6,
-        cr.final_max_von_mises_pa * 1e-6
+    wrap_svg_card(
+        &format!("Creep Strain &amp; Stress Relaxation (0..{t_max:.0} h)"),
+        88,
+        &format!(
+            "<polyline fill='none' stroke='#38bdf8' stroke-width='1.6' stroke-dasharray='3,2' points='{pts_vm}'/>\
+            <polyline fill='none' stroke='#f59e0b' stroke-width='2' points='{pts_ec}'/>\
+            <text x='8' y='13' fill='#f59e0b' font-size='8.5'>eps_c {:.4}%</text>\
+            <text x='128' y='13' fill='#38bdf8' font-size='8.5'>VM {:.0}-&gt;{:.0} MPa</text>",
+            ec_max * 100.0,
+            cr.initial_max_von_mises_pa * 1e-6,
+            cr.final_max_von_mises_pa * 1e-6
+        ),
     )
 }
 
@@ -2703,6 +2627,7 @@ pub fn executed_simulation_to_json(exec: &ExecutedSimulation) -> JsonValue {
     attach_submodel_json(&mut report, exec.submodel_result.as_deref());
     attach_laminate_json(&mut report, exec.laminate_audit.as_ref());
     attach_fracture_json(&mut report, exec.fracture_audit.as_ref());
+    attach_hertz_json(&mut report, exec.hertz_contact.as_ref());
     if let Some(f_spec) = exec.spec.fatigue {
         let peak_vm = match &exec.outcome {
             SimulationOutcome::Static(r) => Some(r.max_von_mises),

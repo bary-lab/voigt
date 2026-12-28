@@ -7,7 +7,7 @@ use std::process;
 
 use voigt::audit::{audit_executed_simulation, diff_simulations};
 use voigt::dsl::{
-    SimulationOutcome, SolveSpec, execute_spec, format_dsl_diagnostics_json, inspect_dsl, parse_dsl,
+    SimulationOutcome, execute_spec, format_dsl_diagnostics_json, inspect_dsl, parse_dsl,
 };
 use voigt::element::audit_mesh_quality;
 use voigt::error::Result;
@@ -22,10 +22,7 @@ use voigt::mcp::run_mcp_stdio;
 use voigt::mesh::VolumeMesh;
 use voigt::mesher::volume_mesh_to_trimesh;
 use voigt::render::Colormap;
-use voigt::report_gfx::{
-    ViewAngle, render_modal_gallery_png, render_plastic_report_png, render_static_report_png,
-    render_thermal_coupled_png, render_topopt_comparison_png,
-};
+use voigt::report_gfx::{ViewAngle, render_executed_png};
 use voigt::step_io::import_step_file;
 use voigt::structural::{LinearSolverChoice, StaticProblem, StructuralLoad, solve_static};
 
@@ -252,18 +249,6 @@ fn run_cli() -> Result<()> {
                             r.contact_active_nodes, r.contact_detached_nodes, r.contact_iterations
                         );
                     }
-                    if let Some(ref p) = out_png {
-                        render_static_report_png(
-                            Path::new(p),
-                            &exec.spec.name.to_uppercase(),
-                            &exec.mesh,
-                            &exec.material,
-                            r,
-                            view,
-                            cm,
-                            None,
-                        )?;
-                    }
                 }
                 SimulationOutcome::LoadcaseEnvelope(env) => {
                     println!(
@@ -276,23 +261,6 @@ fn run_cli() -> Result<()> {
                         env.shared_setup_time_ms,
                         env.total_time_ms
                     );
-                    if let Some(ref p) = out_png {
-                        let gov = &env.cases[env.governing_loadcase_idx];
-                        render_static_report_png(
-                            Path::new(p),
-                            &format!(
-                                "{} (ENVELOPE GOV: {})",
-                                exec.spec.name.to_uppercase(),
-                                env.governing_loadcase.to_uppercase()
-                            ),
-                            &exec.mesh,
-                            &exec.material,
-                            &gov.result,
-                            view,
-                            cm,
-                            None,
-                        )?;
-                    }
                 }
                 SimulationOutcome::NonlinearStatic(nl) => {
                     let r = &nl.static_result;
@@ -320,22 +288,6 @@ fn run_cli() -> Result<()> {
                             nl.total_time_ms
                         );
                     }
-                    if let Some(ref p) = out_png {
-                        render_static_report_png(
-                            Path::new(p),
-                            &format!(
-                                "{} ({})",
-                                exec.spec.name.to_uppercase(),
-                                if nl.is_hyperelastic { "HYPERELASTIC" } else { "NONLINEAR" }
-                            ),
-                            &exec.mesh,
-                            &exec.material,
-                            r,
-                            view,
-                            cm,
-                            Some(1.0),
-                        )?;
-                    }
                 }
                 SimulationOutcome::Plastic(pl) => {
                     let r = &pl.static_result;
@@ -350,20 +302,8 @@ fn run_cli() -> Result<()> {
                         pl.total_nr_iterations,
                         pl.total_time_ms
                     );
-                    if let Some(ref p) = out_png {
-                        render_plastic_report_png(
-                            Path::new(p),
-                            &exec.spec.name.to_uppercase(),
-                            &exec.mesh,
-                            &exec.material,
-                            pl,
-                            view,
-                            cm,
-                        )?;
-                    }
                 }
                 SimulationOutcome::Creep(cr) => {
-                    let r = &cr.static_result;
                     println!(
                         "  [Norton Creep] {:.0} h @ {:.0} C | max_eps_c={:.4}% (lim {:.2}%) | VM {:.2}->{:.2} MPa (relax {:.1}%) | LM t_r={:.0} h (FoS {:.2}x) ({:.1} ms)",
                         cr.duration_hours,
@@ -377,18 +317,6 @@ fn run_cli() -> Result<()> {
                         cr.rupture_life_fos,
                         cr.total_time_ms
                     );
-                    if let Some(ref p) = out_png {
-                        render_static_report_png(
-                            Path::new(p),
-                            &format!("{} (CREEP {:.0}H)", exec.spec.name.to_uppercase(), cr.duration_hours),
-                            &exec.mesh,
-                            &exec.material,
-                            r,
-                            view,
-                            cm,
-                            None,
-                        )?;
-                    }
                 }
                 SimulationOutcome::Thermal(th) => {
                     println!(
@@ -405,17 +333,6 @@ fn run_cli() -> Result<()> {
                         st.min_safety_factor,
                         st.max_displacement * 1e3
                     );
-                    if let Some(ref p) = out_png {
-                        render_thermal_coupled_png(
-                            Path::new(p),
-                            &exec.spec.name.to_uppercase(),
-                            &exec.mesh,
-                            &exec.material,
-                            th,
-                            st,
-                            view,
-                        )?;
-                    }
                 }
                 SimulationOutcome::ElectroThermal(et) => {
                     println!(
@@ -435,17 +352,6 @@ fn run_cli() -> Result<()> {
                             st.min_safety_factor,
                             st.max_displacement * 1e3
                         );
-                        if let Some(ref p) = out_png {
-                            render_thermal_coupled_png(
-                                Path::new(p),
-                                &exec.spec.name.to_uppercase(),
-                                &exec.mesh,
-                                &exec.material,
-                                &et.thermal_result,
-                                st,
-                                view,
-                            )?;
-                        }
                     }
                 }
                 SimulationOutcome::Modal(md) => {
@@ -454,21 +360,6 @@ fn run_cli() -> Result<()> {
                             "  [Modal] Mode {}: {:.2} Hz [{}]",
                             m.mode_index, m.frequency_hz, m.dominant_axis
                         );
-                    }
-                    let ex = match exec.spec.solve {
-                        SolveSpec::Modal { excitation_hz, .. } => excitation_hz,
-                        _ => None,
-                    };
-                    if let Some(ref p) = out_png {
-                        render_modal_gallery_png(
-                            Path::new(p),
-                            &exec.spec.name.to_uppercase(),
-                            &exec.mesh,
-                            &exec.material,
-                            md,
-                            view,
-                            ex,
-                        )?;
                     }
                 }
                 SimulationOutcome::PrestressedModal(pm) => {
@@ -486,21 +377,6 @@ fn run_cli() -> Result<()> {
                             fp,
                             sh
                         );
-                    }
-                    let ex = match exec.spec.solve {
-                        SolveSpec::PrestressedModal { excitation_hz, .. } => excitation_hz,
-                        _ => None,
-                    };
-                    if let Some(ref p) = out_png {
-                        render_modal_gallery_png(
-                            Path::new(p),
-                            &format!("{} (PRE-STRESSED)", exec.spec.name.to_uppercase()),
-                            &exec.mesh,
-                            &exec.material,
-                            &pm.prestressed_modal,
-                            view,
-                            ex,
-                        )?;
                     }
                 }
                 SimulationOutcome::Acoustic(ac) => {
@@ -608,19 +484,12 @@ fn run_cli() -> Result<()> {
                         tp.optimized_static.min_safety_factor,
                         tp.total_time_ms
                     );
-                    if let Some(ref p) = out_png {
-                        render_topopt_comparison_png(
-                            Path::new(p),
-                            &exec.spec.name.to_uppercase(),
-                            &exec.mesh,
-                            &exec.material,
-                            tp,
-                            view,
-                        )?;
-                    }
                 }
             }
 
+            if let Some(ref p) = out_png {
+                render_executed_png(Path::new(p), &exec, view, cm)?;
+            }
             if let Some(ref p) = out_vtu {
                 write_vtu_for_executed(Path::new(p), &exec)?;
             }
@@ -636,6 +505,22 @@ fn run_cli() -> Result<()> {
                     fr.propagation_cycles,
                     fr.inspection_interval_cycles,
                     fr.arrested
+                );
+            }
+            if let Some(ref hz) = exec.hertz_contact {
+                println!(
+                    "  [Hertz Contact] {} ({}/{}) F={:.1} N [{}] | p0={:.1} MPa | half_w={:.4} mm | tau_max={:.1} MPa @ z={:.4} mm | SF_y={:.2}x SF_spall={:.2}x",
+                    hz.contact_type.as_str(),
+                    hz.material_1,
+                    hz.material_2,
+                    hz.force_n,
+                    hz.force_source,
+                    hz.max_pressure_mpa,
+                    hz.contact_half_width_mm,
+                    hz.max_subsurface_shear_mpa,
+                    hz.max_shear_depth_mm,
+                    hz.shear_yield_fos,
+                    hz.spalling_fos
                 );
             }
             if let Some(ref la) = exec.laminate_audit {
@@ -811,7 +696,7 @@ fn run_cli() -> Result<()> {
             } else {
                 println!(
                     "=== VOIGT ENGINEERING AUDIT: {} ===",
-                    audit.model_name.to_uppercase()
+                    audit.model_name.to_ascii_uppercase()
                 );
                 println!(
                     "Verdict: {} | Score: {}/100 | Analysis: {}",
@@ -870,6 +755,17 @@ fn run_cli() -> Result<()> {
                         } else {
                             format!("{:.2e} cycles", f.predicted_cycles)
                         }
+                    );
+                }
+                if let Some(ref hz) = audit.hertz_contact {
+                    println!(
+                        "Hertz Contact ({}): p0={:.1} MPa | tau_max={:.1} MPa @ z={:.4} mm | SF_y={:.2}x | SF_spall={:.2}x",
+                        hz.contact_type.as_str(),
+                        hz.max_pressure_mpa,
+                        hz.max_subsurface_shear_mpa,
+                        hz.max_shear_depth_mm,
+                        hz.shear_yield_fos,
+                        hz.spalling_fos
                     );
                 }
                 for step in &audit.adaptive_history {

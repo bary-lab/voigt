@@ -5137,3 +5137,219 @@ fn golden_3d_darcy_seepage_and_heterogeneous_layers() {
     assert!(!resp.contains("\"isError\":true"));
     assert!(resp.contains("darcy_seepage") && resp.contains("PIPING_RISK"));
 }
+
+/// Golden Benchmark #38 (v3.6.18): Classical Hertzian Elastic Contact Mechanics
+/// (Sphere-on-Flat Point Contact, Parallel Cylinder Line Contact, Conforming Pin-in-Hole
+/// Negative-Curvature Contact, Exact Subsurface Maximum Principal Shear Stress & Depth,
+/// and 3D FEA Support-Reaction-Coupled Spalling/Yield Audit).
+#[test]
+fn golden_hertzian_contact_sphere_and_cylinder() {
+    use voigt::dsl::{execute_spec, parse_dsl};
+    use voigt::harmonic::{HertzContactType, HertzSpec, evaluate_hertz};
+    use voigt::mcp::handle_mcp_message;
+    use voigt::wasm_api::{eval_dsl_json, export_html_viewer, solve_dsl_json};
+
+    let pi = std::f64::consts::PI;
+
+    // 1. Sphere-on-Flat Point Contact (nu = 0.30 Steel ball R1 = 10 mm on flat, F = 1000 N)
+    //    Exact Johnson (1985) Contact Mechanics Ch. 3:
+    //      E* = E / (2*(1-nu^2)), a = (3 F R / (4 E*))^(1/3), p0 = 3 F / (2 pi a^2), delta = a^2 / R
+    //      At nu = 0.30: z_tau/a = 0.48090389, tau_max/p0 = 0.31002975
+    let mut steel30 = lookup_material("Steel_4140").unwrap();
+    steel30.youngs_modulus = 210.0e9;
+    steel30.poissons_ratio = 0.30;
+    let r1_s = 0.010_f64;
+    let f_s = 1000.0_f64;
+    let spec_s = HertzSpec {
+        contact_type: HertzContactType::Sphere,
+        r1_m: r1_s,
+        r2_m: None,
+        length_m: None,
+        force_n: Some(f_s),
+        anchor: None,
+        mat2_id: None,
+    };
+    let res_s = evaluate_hertz(&steel30, &steel30, &spec_s, None, "explicit").unwrap();
+
+    let e_star_s = steel30.youngs_modulus / (2.0 * (1.0 - 0.30_f64.powi(2)));
+    let a_exact = (0.75 * f_s * r1_s / e_star_s).cbrt();
+    let p0_exact = 1.5 * f_s / (pi * a_exact * a_exact);
+    let delta_exact = a_exact * a_exact / r1_s;
+    // Exact analytical stationary point d(tau)/d(zeta) = 0 for Johnson Eq. (3.45) at nu = 0.30:
+    //   -3*zeta/(1+zeta^2)^2 + (1+nu)*(atan(1/zeta) - zeta/(1+zeta^2)) = 0
+    let mut lo = 0.2_f64;
+    let mut hi = 0.8_f64;
+    for _ in 0..80 {
+        let z = 0.5 * (lo + hi);
+        let d_tau = -3.0 * z / (1.0 + z * z).powi(2)
+            + (1.0 + 0.30) * ((1.0 / z).atan() - z / (1.0 + z * z));
+        if d_tau > 0.0 {
+            lo = z;
+        } else {
+            hi = z;
+        }
+    }
+    let z_ratio_ref = 0.5 * (lo + hi);
+    let tau_ratio_ref = 0.5
+        * (1.5 / (1.0 + z_ratio_ref * z_ratio_ref)
+            - 1.30 * (1.0 - z_ratio_ref * (1.0 / z_ratio_ref).atan()));
+    assert!((z_ratio_ref - 0.481).abs() < 5e-4);
+    assert!((tau_ratio_ref - 0.310).abs() < 5e-4);
+    let tau_exact = tau_ratio_ref * p0_exact;
+    let z_tau_exact = z_ratio_ref * a_exact;
+
+    let err_a = (res_s.contact_half_width_mm * 1e-3 - a_exact).abs() / a_exact;
+    let err_p0 = (res_s.max_pressure_mpa * 1e6 - p0_exact).abs() / p0_exact;
+    let err_d = (res_s.approach_mm * 1e-3 - delta_exact).abs() / delta_exact;
+    let err_tau = (res_s.max_subsurface_shear_mpa * 1e6 - tau_exact).abs() / tau_exact;
+    let err_zt = (res_s.max_shear_depth_mm * 1e-3 - z_tau_exact).abs() / z_tau_exact;
+    println!(
+        "[Hertz Sphere-on-Flat] a={:.5}mm (err={:.5}%) | p0={:.2}MPa (err={:.5}%) | delta={:.5}mm (err={:.5}%) | tau_max={:.2}MPa (err={:.5}%) @ z/a={:.6} (err={:.5}%)",
+        res_s.contact_half_width_mm,
+        err_a * 100.0,
+        res_s.max_pressure_mpa,
+        err_p0 * 100.0,
+        res_s.approach_mm,
+        err_d * 100.0,
+        res_s.max_subsurface_shear_mpa,
+        err_tau * 100.0,
+        res_s.max_shear_depth_ratio,
+        err_zt * 100.0
+    );
+    assert!(err_a < 1e-10, "Sphere a err {:.6}%", err_a * 100.0);
+    assert!(err_p0 < 1e-10, "Sphere p0 err {:.6}%", err_p0 * 100.0);
+    assert!(err_d < 1e-10, "Sphere delta err {:.6}%", err_d * 100.0);
+    assert!(err_tau < 1e-10, "Sphere tau_max err {:.6}%", err_tau * 100.0);
+    assert!(err_zt < 1e-6, "Sphere z_tau err {:.6}%", err_zt * 100.0);
+
+    // 2. Parallel Steel Cylinders / Gear Mesh Line Contact (R1=20mm, R2=30mm, L=15mm, F=5000N)
+    //    Exact closed-form golden-ratio subsurface peak (Johnson Eq. 4.48):
+    //      z_tau/b = sqrt((sqrt(5)-1)/2) = 0.7861513778, tau_max/p0 = phi^(-5/2) = 0.3002831060
+    let r1_c = 0.020_f64;
+    let r2_c = 0.030_f64;
+    let len_c = 0.015_f64;
+    let f_c = 5000.0_f64;
+    let spec_c = HertzSpec {
+        contact_type: HertzContactType::Cylinder,
+        r1_m: r1_c,
+        r2_m: Some(r2_c),
+        length_m: Some(len_c),
+        force_n: Some(f_c),
+        anchor: None,
+        mat2_id: None,
+    };
+    let res_c = evaluate_hertz(&steel30, &steel30, &spec_c, None, "explicit").unwrap();
+    let r_star_c = (r1_c * r2_c) / (r1_c + r2_c);
+    let b_exact = (4.0 * f_c * r_star_c / (pi * len_c * e_star_s)).sqrt();
+    let p0_c_exact = 2.0 * f_c / (pi * b_exact * len_c);
+    let phi = 0.5 * (1.0 + 5.0_f64.sqrt());
+    let z_line_exact = (1.0 / phi).sqrt(); // 0.7861513777574233
+    let tau_line_exact = phi.powf(-2.5) * p0_c_exact; // 0.3002831060007776 * p0
+
+    let err_b = (res_c.contact_half_width_mm * 1e-3 - b_exact).abs() / b_exact;
+    let err_p0c = (res_c.max_pressure_mpa * 1e6 - p0_c_exact).abs() / p0_c_exact;
+    let err_tauc = (res_c.max_subsurface_shear_mpa * 1e6 - tau_line_exact).abs() / tau_line_exact;
+    let err_ztc = (res_c.max_shear_depth_ratio - z_line_exact).abs() / z_line_exact;
+    println!(
+        "[Hertz Parallel Cylinders] b={:.5}mm (err={:.5}%) | p0={:.2}MPa (err={:.5}%) | tau_max={:.2}MPa (err={:.5}%) @ z/b={:.6} (err={:.5}%)",
+        res_c.contact_half_width_mm,
+        err_b * 100.0,
+        res_c.max_pressure_mpa,
+        err_p0c * 100.0,
+        res_c.max_subsurface_shear_mpa,
+        err_tauc * 100.0,
+        res_c.max_shear_depth_ratio,
+        err_ztc * 100.0
+    );
+    assert!(err_b < 1e-10, "Cylinder b err {:.6}%", err_b * 100.0);
+    assert!(err_p0c < 1e-10, "Cylinder p0 err {:.6}%", err_p0c * 100.0);
+    assert!(err_tauc < 1e-10, "Cylinder tau_max err {:.6}%", err_tauc * 100.0);
+    assert!(err_ztc < 1e-6, "Cylinder z_tau err {:.6}%", err_ztc * 100.0);
+
+    // 3. Conforming Internal Pin-in-Hole Negative-Curvature Contact (Steel pin R1=10.0mm in Al6061 bore R2=10.1mm)
+    let al = lookup_material("Al6061_T6").unwrap();
+    let r_pin = 0.0100_f64;
+    let r_hole = 0.0101_f64;
+    let len_p = 0.020_f64;
+    let f_p = 8000.0_f64;
+    let spec_p = HertzSpec {
+        contact_type: HertzContactType::PinInHole,
+        r1_m: r_pin,
+        r2_m: Some(r_hole),
+        length_m: Some(len_p),
+        force_n: Some(f_p),
+        anchor: None,
+        mat2_id: Some("Al6061_T6".into()),
+    };
+    let res_p = evaluate_hertz(&steel30, &al, &spec_p, None, "explicit").unwrap();
+    let e_star_p = 1.0
+        / ((1.0 - steel30.poissons_ratio.powi(2)) / steel30.youngs_modulus
+            + (1.0 - al.poissons_ratio.powi(2)) / al.youngs_modulus);
+    let r_star_p = (r_pin * r_hole) / (r_hole - r_pin);
+    let b_p_exact = (4.0 * f_p * r_star_p / (pi * len_p * e_star_p)).sqrt();
+    let p0_p_exact = 2.0 * f_p / (pi * b_p_exact * len_p);
+    let err_rp = (res_p.effective_radius_mm * 1e-3 - r_star_p).abs() / r_star_p;
+    let err_bp = (res_p.contact_half_width_mm * 1e-3 - b_p_exact).abs() / b_p_exact;
+    let err_p0p = (res_p.max_pressure_mpa * 1e6 - p0_p_exact).abs() / p0_p_exact;
+    println!(
+        "[Hertz Pin-in-Hole] R*={:.2}mm (err={:.5}%) | b={:.4}mm (err={:.5}%) | p0={:.2}MPa (err={:.5}%) | SF_y={:.2}x",
+        res_p.effective_radius_mm,
+        err_rp * 100.0,
+        res_p.contact_half_width_mm,
+        err_bp * 100.0,
+        res_p.max_pressure_mpa,
+        err_p0p * 100.0,
+        res_p.shear_yield_fos
+    );
+    assert!(err_rp < 1e-10, "Pin-in-hole R* err");
+    assert!(err_bp < 1e-10, "Pin-in-hole b err");
+    assert!(err_p0p < 1e-10, "Pin-in-hole p0 err");
+    assert!((res_p.max_shear_depth_ratio - z_line_exact).abs() < 1e-6);
+
+    // 4. End-to-End 3D FEA Support-Reaction-Coupled `.vgt` DSL (`hertz(...)` with NO explicit force)
+    //    6000 N shear load on fixed lug -> anchor reaction at `left` = 6000.0 N automatically drives
+    //    Steel_4140 ball (r1=5mm) against Al6061_T6 flat -> triggers HERTZ_YIELD_RISK!
+    let dsl_hertz = r#"model "bearing_seat_hertz" {
+  geometry: box(100mm, 40mm, 40mm)
+  mesh: hex8(size=20mm)
+  material: Steel_4140
+  fix(face="left")
+  load(face="right", force=[0, -6000N, 0])
+  hertz(type=sphere, r1=5mm, mat2=Al6061_T6, anchor="left")
+  solve: static(target_fos=2.0)
+}"#;
+    let exec = execute_spec(parse_dsl(dsl_hertz).unwrap(), None).unwrap();
+    let hz = exec
+        .hertz_contact
+        .as_ref()
+        .expect("Expected Hertz contact result");
+    assert!(
+        (hz.force_n - 6000.0).abs() / 6000.0 < 1e-6,
+        "Reaction-coupled force {:.3} N != 6000 N",
+        hz.force_n
+    );
+    assert_eq!(hz.force_source, "reaction:left");
+    assert!(hz.shear_yield_fos < 1.0 && !hz.passes);
+
+    let s_json = solve_dsl_json(dsl_hertz);
+    assert!(s_json.contains("\"ok\":true") && s_json.contains("\"hertz_contact\""));
+    assert!(s_json.contains("\"max_subsurface_shear_mpa\"") && s_json.contains("\"shear_yield_fos\""));
+
+    let e_json = eval_dsl_json(dsl_hertz);
+    assert!(e_json.contains("\"ok\":true") && e_json.contains("HERTZ_YIELD_RISK"));
+
+    let html = export_html_viewer(dsl_hertz).unwrap();
+    assert!(html.contains("Hertz p0 / SF"));
+    assert!(!html.contains("https://") && !html.contains("http://"));
+
+    let escaped = dsl_hertz
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n");
+    let req = format!(
+        r#"{{"jsonrpc":"2.0","id":180,"method":"tools/call","params":{{"name":"voigt_eval","arguments":{{"dsl":"{escaped}"}}}}}}"#
+    );
+    let resp = handle_mcp_message(&req).unwrap().to_json_string();
+    assert!(!resp.contains("\"isError\":true"));
+    assert!(resp.contains("hertz_contact") && resp.contains("HERTZ_YIELD_RISK"));
+}

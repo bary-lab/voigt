@@ -7,9 +7,9 @@ use crate::error::{Result, VoigtError};
 use crate::geometry::{NamedHole, ParametricPart, SdfNode, TriMesh, builtin_part};
 use crate::harmonic::{
     CrackType, FatigueSpec, FractureResult, FractureSpec, HarmonicProblem, HarmonicResult,
-    evaluate_fracture, solve_harmonic,
+    HertzContactType, HertzResult, HertzSpec, evaluate_fracture, evaluate_hertz, solve_harmonic,
 };
-use crate::json::JsonValue;
+use crate::json::{JsonValue, j_bool, j_num, j_str, j_val};
 use crate::material::{
     LaminateAudit, LaminateProperties, LaminateSpec, Material, evaluate_laminate_fpf_on_stresses,
     homogenize_laminate, lookup_material,
@@ -300,6 +300,7 @@ pub struct SimulationSpec {
     pub adaptive: Option<AdaptiveConfig>,
     pub fatigue: Option<FatigueSpec>,
     pub fracture: Option<FractureSpec>,
+    pub hertz: Option<HertzSpec>,
     pub statements: Vec<DslStatement>,
     pub loadcases: Vec<DslLoadcase>,
     pub scl_lines: Vec<SclSpec>,
@@ -342,6 +343,7 @@ pub struct ExecutedSimulation {
     pub laminate: Option<LaminateProperties>,
     pub laminate_audit: Option<LaminateAudit>,
     pub fracture_audit: Option<FractureResult>,
+    pub hertz_contact: Option<HertzResult>,
 }
 
 /// Parse a compact Voigt `.vgt` simulation DSL script.
@@ -360,6 +362,7 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
     let mut adaptive: Option<AdaptiveConfig> = None;
     let mut fatigue: Option<FatigueSpec> = None;
     let mut fracture: Option<FractureSpec> = None;
+    let mut hertz: Option<HertzSpec> = None;
     let mut statements = Vec::new();
     let mut loadcases: Vec<DslLoadcase> = Vec::new();
     let mut scl_lines: Vec<SclSpec> = Vec::new();
@@ -493,6 +496,11 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
                     let args_str = split_call(val).map(|(_, a)| a).unwrap_or(val);
                     let map = parse_named_args(args_str, line_no + 1)?;
                     fracture = Some(parse_fracture_spec(&map, line_no + 1)?);
+                }
+                "hertz" | "hertz_contact" => {
+                    let args_str = split_call(val).map(|(_, a)| a).unwrap_or(val);
+                    let map = parse_named_args(args_str, line_no + 1)?;
+                    hertz = Some(parse_hertz_spec(&map, line_no + 1)?);
                 }
                 "gravity" => {
                     let v = parse_vec3_expr(val, line_no + 1)?;
@@ -756,6 +764,9 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
                 }
                 "fracture" | "lefm" => {
                     fracture = Some(parse_fracture_spec(&args, line_no + 1)?);
+                }
+                "hertz" | "hertz_contact" => {
+                    hertz = Some(parse_hertz_spec(&args, line_no + 1)?);
                 }
                 "transient_structural" | "transient_dynamic" | "newmark" => {
                     solve = parse_transient_dynamic_spec(&args, line_no + 1)?;
@@ -1107,6 +1118,7 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
         adaptive,
         fatigue,
         fracture,
+        hertz,
         statements,
         loadcases,
         scl_lines,
@@ -1541,6 +1553,70 @@ pub fn execute_spec(spec: SimulationSpec, base_dir: Option<&Path>) -> Result<Exe
         None
     };
 
+    // Evaluate Hertzian elastic contact & subsurface shear spalling audit if requested
+    let hertz_contact = if let Some(ref h_spec) = spec.hertz {
+        let mat2 = if let Some(ref m2_id) = h_spec.mat2_id {
+            lookup_material(m2_id)?
+        } else {
+            material.clone()
+        };
+        let reactions_opt = match &final_outcome {
+            SimulationOutcome::Static(r) => Some(r.anchor_reactions.as_slice()),
+            SimulationOutcome::LoadcaseEnvelope(env) => env
+                .cases
+                .get(env.governing_loadcase_idx)
+                .map(|c| c.result.anchor_reactions.as_slice()),
+            SimulationOutcome::NonlinearStatic(nl) => {
+                Some(nl.static_result.anchor_reactions.as_slice())
+            }
+            SimulationOutcome::Plastic(pl) => Some(pl.static_result.anchor_reactions.as_slice()),
+            SimulationOutcome::Creep(cr) => Some(cr.static_result.anchor_reactions.as_slice()),
+            SimulationOutcome::ThermoElastic(_, st) => Some(st.anchor_reactions.as_slice()),
+            SimulationOutcome::ElectroThermal(et) => et
+                .static_result
+                .as_ref()
+                .map(|st| st.anchor_reactions.as_slice()),
+            SimulationOutcome::PrestressedModal(pm) => {
+                Some(pm.preload_static.anchor_reactions.as_slice())
+            }
+            SimulationOutcome::TopOpt(tp) => Some(tp.optimized_static.anchor_reactions.as_slice()),
+            _ => None,
+        };
+        let (fallback_force, src) = if h_spec.force_n.is_some() {
+            (None, "explicit".to_string())
+        } else if let Some(rx) = reactions_opt {
+            let picked = if let Some(ref anchor_name) = h_spec.anchor {
+                rx.iter()
+                    .find(|r| r.anchor.eq_ignore_ascii_case(anchor_name))
+                    .or_else(|| {
+                        rx.iter()
+                            .find(|r| {
+                                r.anchor
+                                    .to_ascii_lowercase()
+                                    .contains(&anchor_name.to_ascii_lowercase())
+                            })
+                    })
+            } else {
+                rx.iter().max_by(|a, b| {
+                    a.force_n
+                        .norm()
+                        .partial_cmp(&b.force_n.norm())
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+            };
+            if let Some(r) = picked {
+                (Some(r.force_n.norm()), format!("reaction:{}", r.anchor))
+            } else {
+                (None, "none".to_string())
+            }
+        } else {
+            (None, "none".to_string())
+        };
+        Some(evaluate_hertz(&material, &mat2, h_spec, fallback_force, &src)?)
+    } else {
+        None
+    };
+
     Ok(ExecutedSimulation {
         spec,
         material,
@@ -1553,7 +1629,92 @@ pub fn execute_spec(spec: SimulationSpec, base_dir: Option<&Path>) -> Result<Exe
         laminate: laminate_props,
         laminate_audit,
         fracture_audit,
+        hertz_contact,
     })
+}
+
+#[inline(never)]
+fn resolve_structural_load_stmt(
+    stmt: &DslStatement,
+    mesh: &VolumeMesh,
+    holes: &[NamedHole],
+    loads: &mut Vec<StructuralLoad>,
+) -> Result<bool> {
+    match stmt {
+        DslStatement::ForceLoad { anchor, force } => {
+            let faces = resolve_anchor_faces(mesh, holes, anchor)?;
+            if !faces.is_empty() {
+                loads.push(StructuralLoad::TotalFaceForce {
+                    face_indices: faces,
+                    total_force: *force,
+                });
+            } else {
+                let nodes = resolve_anchor_nodes(mesh, holes, anchor)?;
+                let per = *force * (1.0 / nodes.len().max(1) as f64);
+                for node in nodes {
+                    loads.push(StructuralLoad::PointForce { node, force: per });
+                }
+            }
+            Ok(true)
+        }
+        DslStatement::BearingLoad { anchor, force } => {
+            loads.push(StructuralLoad::BearingLoad {
+                face_indices: resolve_anchor_faces(mesh, holes, anchor)?,
+                total_force: *force,
+            });
+            Ok(true)
+        }
+        DslStatement::BoltPreload { anchor, preload_n } => {
+            loads.push(StructuralLoad::BoltPreload {
+                face_indices: resolve_anchor_faces(mesh, holes, anchor)?,
+                preload_n: *preload_n,
+            });
+            Ok(true)
+        }
+        DslStatement::PressureLoad {
+            anchor,
+            pressure_pa,
+        } => {
+            loads.push(StructuralLoad::SurfacePressure {
+                face_indices: resolve_anchor_faces(mesh, holes, anchor)?,
+                pressure: *pressure_pa,
+            });
+            Ok(true)
+        }
+        DslStatement::HydrostaticLoad {
+            anchor,
+            fluid_density,
+            gravity,
+            surface_level,
+            up_axis,
+        } => {
+            loads.push(StructuralLoad::Hydrostatic {
+                face_indices: resolve_anchor_faces(mesh, holes, anchor)?,
+                fluid_density: *fluid_density,
+                gravity: *gravity,
+                surface_level: *surface_level,
+                up_axis: *up_axis,
+            });
+            Ok(true)
+        }
+        DslStatement::Gravity(g) => {
+            loads.push(StructuralLoad::Gravity(*g));
+            Ok(true)
+        }
+        DslStatement::Centrifugal {
+            omega_rad_s,
+            axis,
+            origin,
+        } => {
+            loads.push(StructuralLoad::Centrifugal {
+                omega_rad_s: *omega_rad_s,
+                axis: *axis,
+                origin: *origin,
+            });
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
 }
 
 fn run_solve_on_mesh(
@@ -1632,74 +1793,14 @@ fn run_solve_on_mesh(
                 });
                 foundations.push(ElasticFoundation::new(faces, *k_normal, *k_tangent));
             }
-            DslStatement::ForceLoad { anchor, force } => {
-                let faces = resolve_anchor_faces(mesh, holes, anchor)?;
-                if !faces.is_empty() {
-                    struct_loads.push(StructuralLoad::TotalFaceForce {
-                        face_indices: faces,
-                        total_force: *force,
-                    });
-                } else {
-                    let nodes = resolve_anchor_nodes(mesh, holes, anchor)?;
-                    let per = *force * (1.0 / nodes.len().max(1) as f64);
-                    for node in nodes {
-                        struct_loads.push(StructuralLoad::PointForce { node, force: per });
-                    }
-                }
-            }
-            DslStatement::BearingLoad { anchor, force } => {
-                let faces = resolve_anchor_faces(mesh, holes, anchor)?;
-                struct_loads.push(StructuralLoad::BearingLoad {
-                    face_indices: faces,
-                    total_force: *force,
-                });
-            }
-            DslStatement::BoltPreload { anchor, preload_n } => {
-                let faces = resolve_anchor_faces(mesh, holes, anchor)?;
-                struct_loads.push(StructuralLoad::BoltPreload {
-                    face_indices: faces,
-                    preload_n: *preload_n,
-                });
-            }
-            DslStatement::PressureLoad {
-                anchor,
-                pressure_pa,
-            } => {
-                let faces = resolve_anchor_faces(mesh, holes, anchor)?;
-                struct_loads.push(StructuralLoad::SurfacePressure {
-                    face_indices: faces,
-                    pressure: *pressure_pa,
-                });
-            }
-            DslStatement::HydrostaticLoad {
-                anchor,
-                fluid_density,
-                gravity,
-                surface_level,
-                up_axis,
-            } => {
-                let faces = resolve_anchor_faces(mesh, holes, anchor)?;
-                struct_loads.push(StructuralLoad::Hydrostatic {
-                    face_indices: faces,
-                    fluid_density: *fluid_density,
-                    gravity: *gravity,
-                    surface_level: *surface_level,
-                    up_axis: *up_axis,
-                });
-            }
-            DslStatement::Gravity(g) => {
-                struct_loads.push(StructuralLoad::Gravity(*g));
-            }
-            DslStatement::Centrifugal {
-                omega_rad_s,
-                axis,
-                origin,
-            } => {
-                struct_loads.push(StructuralLoad::Centrifugal {
-                    omega_rad_s: *omega_rad_s,
-                    axis: *axis,
-                    origin: *origin,
-                });
+            DslStatement::ForceLoad { .. }
+            | DslStatement::BearingLoad { .. }
+            | DslStatement::BoltPreload { .. }
+            | DslStatement::PressureLoad { .. }
+            | DslStatement::HydrostaticLoad { .. }
+            | DslStatement::Gravity(_)
+            | DslStatement::Centrifugal { .. } => {
+                resolve_structural_load_stmt(stmt, mesh, holes, &mut struct_loads)?;
             }
             DslStatement::FixedTemp { anchor, temp_c } => {
                 let nodes = resolve_anchor_nodes(mesh, holes, anchor)?;
@@ -1814,94 +1915,22 @@ fn run_solve_on_mesh(
                     let mut lc_loads = Vec::new();
                     let mut lc_disps = Vec::new();
                     for stmt in &lc.statements {
-                        match stmt {
-                            DslStatement::PrescribedDisp {
-                                anchor,
-                                axes,
-                                values,
-                            } => {
-                                let nodes = resolve_anchor_nodes(mesh, holes, anchor)?;
-                                for n in nodes {
-                                    lc_disps.push(NodeConstraint {
-                                        node: n,
-                                        mask: *axes,
-                                        values: *values,
-                                    });
-                                }
-                            }
-                            DslStatement::ForceLoad { anchor, force } => {
-                                let faces = resolve_anchor_faces(mesh, holes, anchor)?;
-                                if !faces.is_empty() {
-                                    lc_loads.push(StructuralLoad::TotalFaceForce {
-                                        face_indices: faces,
-                                        total_force: *force,
-                                    });
-                                } else {
-                                    let nodes = resolve_anchor_nodes(mesh, holes, anchor)?;
-                                    let per = *force * (1.0 / nodes.len().max(1) as f64);
-                                    for node in nodes {
-                                        lc_loads.push(StructuralLoad::PointForce {
-                                            node,
-                                            force: per,
-                                        });
-                                    }
-                                }
-                            }
-                            DslStatement::BearingLoad { anchor, force } => {
-                                let faces = resolve_anchor_faces(mesh, holes, anchor)?;
-                                lc_loads.push(StructuralLoad::BearingLoad {
-                                    face_indices: faces,
-                                    total_force: *force,
+                        if let DslStatement::PrescribedDisp {
+                            anchor,
+                            axes,
+                            values,
+                        } = stmt
+                        {
+                            let nodes = resolve_anchor_nodes(mesh, holes, anchor)?;
+                            for n in nodes {
+                                lc_disps.push(NodeConstraint {
+                                    node: n,
+                                    mask: *axes,
+                                    values: *values,
                                 });
                             }
-                            DslStatement::BoltPreload { anchor, preload_n } => {
-                                let faces = resolve_anchor_faces(mesh, holes, anchor)?;
-                                lc_loads.push(StructuralLoad::BoltPreload {
-                                    face_indices: faces,
-                                    preload_n: *preload_n,
-                                });
-                            }
-                            DslStatement::PressureLoad {
-                                anchor,
-                                pressure_pa,
-                            } => {
-                                let faces = resolve_anchor_faces(mesh, holes, anchor)?;
-                                lc_loads.push(StructuralLoad::SurfacePressure {
-                                    face_indices: faces,
-                                    pressure: *pressure_pa,
-                                });
-                            }
-                            DslStatement::HydrostaticLoad {
-                                anchor,
-                                fluid_density,
-                                gravity,
-                                surface_level,
-                                up_axis,
-                            } => {
-                                let faces = resolve_anchor_faces(mesh, holes, anchor)?;
-                                lc_loads.push(StructuralLoad::Hydrostatic {
-                                    face_indices: faces,
-                                    fluid_density: *fluid_density,
-                                    gravity: *gravity,
-                                    surface_level: *surface_level,
-                                    up_axis: *up_axis,
-                                });
-                            }
-                            DslStatement::Gravity(g) => {
-                                lc_loads.push(StructuralLoad::Gravity(*g));
-                            }
-                            DslStatement::Centrifugal {
-                                omega_rad_s,
-                                axis,
-                                origin,
-                            } => {
-                                lc_loads.push(StructuralLoad::Centrifugal {
-                                    omega_rad_s: *omega_rad_s,
-                                    axis: *axis,
-                                    origin: *origin,
-                                });
-                            }
-                            _ => {}
+                        } else {
+                            resolve_structural_load_stmt(stmt, mesh, holes, &mut lc_loads)?;
                         }
                     }
                     lc_specs.push(LoadcaseSpec {
@@ -3041,57 +3070,41 @@ pub struct DslDiagnostics {
 impl DslDiagnostics {
     pub fn to_json(&self) -> JsonValue {
         use std::collections::BTreeMap;
+        let str_arr = |v: &[String]| -> JsonValue {
+            JsonValue::Array(v.iter().map(|s| JsonValue::String(s.clone())).collect())
+        };
         let mut root = BTreeMap::new();
-        root.insert(
-            "schema".into(),
-            JsonValue::String("voigt.inspect.v1".into()),
-        );
-        root.insert("name".into(), JsonValue::String(self.name.clone()));
+        j_str(&mut root, "schema", "voigt.inspect.v1");
+        j_str(&mut root, "name", &self.name);
 
         let mut geom = BTreeMap::new();
-        geom.insert("kind".into(), JsonValue::String(self.geometry_kind.clone()));
-        geom.insert(
-            "source".into(),
-            JsonValue::String(self.geometry_source.clone()),
-        );
+        j_str(&mut geom, "kind", &self.geometry_kind);
+        j_str(&mut geom, "source", &self.geometry_source);
         if let Some(bb) = self.bbox_mm {
-            geom.insert(
-                "bbox_mm".into(),
+            j_val(
+                &mut geom,
+                "bbox_mm",
                 JsonValue::Array(bb.iter().map(|&v| JsonValue::Number(v)).collect()),
             );
         }
-        root.insert("geometry".into(), JsonValue::Object(geom));
+        j_val(&mut root, "geometry", JsonValue::Object(geom));
 
         let mut mesh = BTreeMap::new();
-        mesh.insert(
-            "element_kind".into(),
-            JsonValue::String(self.element_kind.clone()),
-        );
-        mesh.insert("cell_size_mm".into(), JsonValue::Number(self.cell_size_mm));
-        mesh.insert("surface_snap".into(), JsonValue::Bool(self.surface_snap));
-        mesh.insert(
-            "estimated_elements".into(),
-            JsonValue::Number(self.estimated_elements as f64),
-        );
-        mesh.insert(
-            "estimated_nodes".into(),
-            JsonValue::Number(self.estimated_nodes as f64),
-        );
-        mesh.insert(
-            "estimated_dofs".into(),
-            JsonValue::Number(self.estimated_dofs as f64),
-        );
-        mesh.insert(
-            "estimated_ram_mb".into(),
-            JsonValue::Number(self.estimated_ram_mb),
-        );
-        root.insert("mesh".into(), JsonValue::Object(mesh));
+        j_str(&mut mesh, "element_kind", &self.element_kind);
+        j_num(&mut mesh, "cell_size_mm", self.cell_size_mm);
+        j_bool(&mut mesh, "surface_snap", self.surface_snap);
+        j_num(&mut mesh, "estimated_elements", self.estimated_elements as f64);
+        j_num(&mut mesh, "estimated_nodes", self.estimated_nodes as f64);
+        j_num(&mut mesh, "estimated_dofs", self.estimated_dofs as f64);
+        j_num(&mut mesh, "estimated_ram_mb", self.estimated_ram_mb);
+        j_val(&mut root, "mesh", JsonValue::Object(mesh));
 
         let mut mat = BTreeMap::new();
-        mat.insert("id".into(), JsonValue::String(self.material_id.clone()));
-        mat.insert("orthotropic".into(), JsonValue::Bool(self.is_orthotropic));
-        mat.insert(
-            "orientation_deg".into(),
+        j_str(&mut mat, "id", &self.material_id);
+        j_bool(&mut mat, "orthotropic", self.is_orthotropic);
+        j_val(
+            &mut mat,
+            "orientation_deg",
             JsonValue::Array(
                 self.orientation_deg
                     .iter()
@@ -3099,60 +3112,25 @@ impl DslDiagnostics {
                     .collect(),
             ),
         );
-        mat.insert(
-            "region_materials".into(),
-            JsonValue::Array(
-                self.region_materials
-                    .iter()
-                    .map(|s| JsonValue::String(s.clone()))
-                    .collect(),
-            ),
-        );
-        root.insert("material".into(), JsonValue::Object(mat));
+        j_val(&mut mat, "region_materials", str_arr(&self.region_materials));
+        j_val(&mut root, "material", JsonValue::Object(mat));
 
-        root.insert(
-            "solver".into(),
-            JsonValue::String(self.solver_kind.clone()),
-        );
-        root.insert(
-            "boundary_conditions".into(),
-            JsonValue::Array(
-                self.boundary_conditions
-                    .iter()
-                    .map(|s| JsonValue::String(s.clone()))
-                    .collect(),
-            ),
-        );
-        root.insert(
-            "loads".into(),
-            JsonValue::Array(
-                self.loads
-                    .iter()
-                    .map(|s| JsonValue::String(s.clone()))
-                    .collect(),
-            ),
-        );
-        root.insert(
-            "loadcases".into(),
-            JsonValue::Array(
-                self.loadcases
-                    .iter()
-                    .map(|s| JsonValue::String(s.clone()))
-                    .collect(),
-            ),
-        );
+        j_str(&mut root, "solver", &self.solver_kind);
+        j_val(&mut root, "boundary_conditions", str_arr(&self.boundary_conditions));
+        j_val(&mut root, "loads", str_arr(&self.loads));
+        j_val(&mut root, "loadcases", str_arr(&self.loadcases));
 
         let mut cfg = BTreeMap::new();
-        cfg.insert("scl_count".into(), JsonValue::Number(self.scl_count as f64));
-        cfg.insert("fatigue".into(), JsonValue::Bool(self.has_fatigue));
-        cfg.insert("adaptive".into(), JsonValue::Bool(self.has_adaptive));
-        root.insert("analysis_options".into(), JsonValue::Object(cfg));
+        j_num(&mut cfg, "scl_count", self.scl_count as f64);
+        j_bool(&mut cfg, "fatigue", self.has_fatigue);
+        j_bool(&mut cfg, "adaptive", self.has_adaptive);
+        j_val(&mut root, "analysis_options", JsonValue::Object(cfg));
 
         let mut src = BTreeMap::new();
-        src.insert("lines".into(), JsonValue::Number(self.line_count as f64));
-        src.insert("tokens".into(), JsonValue::Number(self.token_count as f64));
-        src.insert("bytes".into(), JsonValue::Number(self.byte_count as f64));
-        root.insert("source".into(), JsonValue::Object(src));
+        j_num(&mut src, "lines", self.line_count as f64);
+        j_num(&mut src, "tokens", self.token_count as f64);
+        j_num(&mut src, "bytes", self.byte_count as f64);
+        j_val(&mut root, "source", JsonValue::Object(src));
 
         JsonValue::Object(root)
     }
@@ -3646,6 +3624,54 @@ fn parse_fracture_spec(
         dk_th_override,
         paris_c_override,
         paris_m_override,
+    })
+}
+
+fn parse_hertz_spec(
+    map: &std::collections::BTreeMap<String, String>,
+    line_no: usize,
+) -> Result<HertzSpec> {
+    let contact_type = match map
+        .get("type")
+        .or_else(|| map.get("mode"))
+        .or_else(|| map.get("contact"))
+        .map(|s| unquote(s).unwrap_or_else(|| s.clone()).to_ascii_lowercase())
+        .unwrap_or_else(|| "sphere".into())
+        .as_str()
+    {
+        "sphere" | "ball" | "point" => HertzContactType::Sphere,
+        "cylinder" | "roller" | "gear" | "line" => HertzContactType::Cylinder,
+        "pin_in_hole" | "pin" | "bore" | "internal" | "journal" => HertzContactType::PinInHole,
+        other => {
+            return Err(VoigtError::Parse(format!(
+                "Line {line_no}: unknown hertz contact type '{other}' (expected sphere, cylinder, or pin_in_hole)"
+            )));
+        }
+    };
+    let r1_m = opt_arg_f64(map, &["r1", "radius", "r", "r_pin"], line_no)?.ok_or_else(|| {
+        VoigtError::Parse(format!("Line {line_no}: hertz(...) requires r1=..."))
+    })?;
+    let r2_m = opt_arg_f64(map, &["r2", "r_hole", "r_bore"], line_no)?;
+    let length_m = opt_arg_f64(map, &["length", "l", "width", "b"], line_no)?;
+    let force_n = opt_arg_f64(map, &["force", "f", "load"], line_no)?;
+    let anchor = map
+        .get("anchor")
+        .or_else(|| map.get("face"))
+        .map(|s| unquote(s).unwrap_or_else(|| s.clone()));
+    let mat2_id = map
+        .get("mat2")
+        .or_else(|| map.get("material2"))
+        .or_else(|| map.get("counterface"))
+        .map(|s| unquote(s).unwrap_or_else(|| s.clone()));
+
+    Ok(HertzSpec {
+        contact_type,
+        r1_m,
+        r2_m,
+        length_m,
+        force_n,
+        anchor,
+        mat2_id,
     })
 }
 

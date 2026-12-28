@@ -841,6 +841,321 @@ pub fn evaluate_fracture(
     }
 }
 
+/// Geometry class for classical Hertzian elastic contact mechanics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HertzContactType {
+    /// Point contact: sphere-on-flat (`r2 = None`), sphere-on-sphere (`r2 > 0`), or ball-in-socket (`r2 < 0`).
+    Sphere,
+    /// Line contact: cylinder-on-flat (`r2 = None`) or parallel cylinders / gear teeth (`r2 > 0`).
+    Cylinder,
+    /// Conforming internal cylindrical line contact: pin (`r1`) inside bore (`r2 > r1`), `1/R* = 1/r1 - 1/r2`.
+    PinInHole,
+}
+
+impl HertzContactType {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            HertzContactType::Sphere => "sphere",
+            HertzContactType::Cylinder => "cylinder",
+            HertzContactType::PinInHole => "pin_in_hole",
+        }
+    }
+}
+
+/// Configuration for classical Hertzian elastic contact & subsurface shear spalling audit.
+#[derive(Debug, Clone)]
+pub struct HertzSpec {
+    pub contact_type: HertzContactType,
+    /// Radius of body 1 (sphere, roller, or pin) [m].
+    pub r1_m: f64,
+    /// Optional radius of counterface body 2 [m] (`None` = flat half-space; for `PinInHole`, hole radius `> r1_m`).
+    pub r2_m: Option<f64>,
+    /// Line-contact axial length `L` [m] (used for `Cylinder` and `PinInHole`; default 10 mm).
+    pub length_m: Option<f64>,
+    /// Optional explicit normal contact force `F` [N]; if `None`, derived from FEA anchor reaction force.
+    pub force_n: Option<f64>,
+    /// Optional named `fix(...)` anchor whose 3D reaction force drives the contact load.
+    pub anchor: Option<String>,
+    /// Optional counterface material ID (`None` = self-mated with model material).
+    pub mat2_id: Option<String>,
+}
+
+/// Complete Hertzian contact pressure, indentation, subsurface shear stress, and spalling audit result.
+#[derive(Debug, Clone)]
+pub struct HertzResult {
+    pub contact_type: HertzContactType,
+    pub material_1: String,
+    pub material_2: String,
+    pub force_n: f64,
+    pub force_source: String,
+    pub r1_mm: f64,
+    pub r2_mm: Option<f64>,
+    pub effective_radius_mm: f64,
+    pub contact_length_mm: Option<f64>,
+    pub effective_modulus_gpa: f64,
+    /// Point-contact circle radius `a` [mm] or line-contact half-width `b` [mm].
+    pub contact_half_width_mm: f64,
+    pub contact_area_mm2: f64,
+    /// Peak Hertzian normal pressure `p0` [MPa].
+    pub max_pressure_mpa: f64,
+    pub mean_pressure_mpa: f64,
+    /// Normal elastic approach / indentation `delta` [mm].
+    pub approach_mm: f64,
+    /// Exact subsurface maximum principal shear stress `tau_max` [MPa].
+    pub max_subsurface_shear_mpa: f64,
+    /// Depth `z_tau` beneath the contact surface where `tau_max` occurs [mm].
+    pub max_shear_depth_mm: f64,
+    /// Dimensionless depth `z_tau / a` (point) or `z_tau / b` (line).
+    pub max_shear_depth_ratio: f64,
+    /// Peak subsurface Von Mises equivalent stress along symmetry axis [MPa].
+    pub subsurface_von_mises_mpa: f64,
+    /// Governing Tresca shear yield limit `tau_y = 0.5 * min(Sy1, Sy2)` [MPa].
+    pub allowable_shear_mpa: f64,
+    /// Governing subsurface contact-fatigue spalling shear limit [MPa].
+    pub spalling_limit_mpa: f64,
+    /// Subsurface static shear yield safety factor `SF_hertz = tau_y / tau_max`.
+    pub shear_yield_fos: f64,
+    /// Subsurface rolling/contact fatigue spalling safety factor `tau_spall / tau_max`.
+    pub spalling_fos: f64,
+    pub passes: bool,
+}
+
+fn golden_section_max<F: Fn(f64) -> f64>(f: F, mut a: f64, mut b: f64, iters: usize) -> (f64, f64) {
+    let inv_phi = 0.5 * (5.0_f64.sqrt() - 1.0);
+    let mut c = b - inv_phi * (b - a);
+    let mut d = a + inv_phi * (b - a);
+    let mut fc = f(c);
+    let mut fd = f(d);
+    for _ in 0..iters {
+        if fc < fd {
+            a = c;
+            c = d;
+            fc = fd;
+            d = a + inv_phi * (b - a);
+            fd = f(d);
+        } else {
+            b = d;
+            d = c;
+            fd = fc;
+            c = b - inv_phi * (b - a);
+            fc = f(c);
+        }
+    }
+    let x = 0.5 * (a + b);
+    (x, f(x))
+}
+
+fn material_spalling_shear_limit_pa(mat: &Material) -> f64 {
+    let id_lo = mat.id.to_ascii_lowercase();
+    let se_ratio = if id_lo.contains("steel") || id_lo.contains("inconel") || id_lo.contains("ti") {
+        0.50
+    } else if id_lo.contains("al") || id_lo.contains("copper") {
+        0.35
+    } else {
+        0.30
+    };
+    let se = (se_ratio * mat.ultimate_strength).min(0.80 * mat.yield_strength);
+    0.5 * se
+}
+
+/// Evaluate exact Hertzian elastic contact (`Sphere`, `Cylinder`, `PinInHole`) and subsurface
+/// principal shear stress distribution per K.L. Johnson (*Contact Mechanics*, 1985).
+pub fn evaluate_hertz(
+    mat1: &Material,
+    mat2: &Material,
+    spec: &HertzSpec,
+    fallback_force_n: Option<f64>,
+    force_source: &str,
+) -> Result<HertzResult> {
+    let r1 = spec.r1_m;
+    if !r1.is_finite() || r1 <= 0.0 {
+        return Err(VoigtError::InvalidInput(
+            "Hertz contact radius r1 must be positive".into(),
+        ));
+    }
+    let force_n = spec.force_n.or(fallback_force_n).unwrap_or(0.0);
+    if !force_n.is_finite() || force_n <= 0.0 {
+        return Err(VoigtError::InvalidInput(
+            "Hertz contact force must be positive (specify force=... or run a loaded structural solve)"
+                .into(),
+        ));
+    }
+
+    let e1 = mat1.youngs_modulus;
+    let nu1 = mat1.poissons_ratio;
+    let e2 = mat2.youngs_modulus;
+    let nu2 = mat2.poissons_ratio;
+    let inv_e_star = (1.0 - nu1 * nu1) / e1 + (1.0 - nu2 * nu2) / e2;
+    if !inv_e_star.is_finite() || inv_e_star <= 0.0 {
+        return Err(VoigtError::InvalidInput(
+            "Invalid elastic constants for Hertz contact".into(),
+        ));
+    }
+    let e_star = 1.0 / inv_e_star;
+
+    let r_star = match spec.contact_type {
+        HertzContactType::PinInHole => {
+            let r2 = spec.r2_m.ok_or_else(|| {
+                VoigtError::InvalidInput("Hertz pin_in_hole requires hole radius r2 > r1".into())
+            })?;
+            if !r2.is_finite() || r2 <= r1 {
+                return Err(VoigtError::InvalidInput(
+                    "Hertz pin_in_hole requires hole radius r2 strictly greater than pin radius r1"
+                        .into(),
+                ));
+            }
+            (r1 * r2) / (r2 - r1)
+        }
+        HertzContactType::Sphere | HertzContactType::Cylinder => match spec.r2_m {
+            None => r1,
+            Some(r2) if r2.is_finite() && r2 > 0.0 => (r1 * r2) / (r1 + r2),
+            Some(r2) if r2.is_finite() && r2 < 0.0 && r2.abs() > r1 => {
+                (r1 * r2.abs()) / (r2.abs() - r1)
+            }
+            _ => {
+                return Err(VoigtError::InvalidInput(
+                    "Invalid counterface radius r2 for Hertz contact".into(),
+                ));
+            }
+        },
+    };
+
+    let tau_y1 = 0.5 * mat1.yield_strength;
+    let tau_y2 = 0.5 * mat2.yield_strength;
+    let nu_gov = if tau_y1 <= tau_y2 { nu1 } else { nu2 };
+    let tau_y_pa = tau_y1.min(tau_y2);
+    let tau_spall_pa = material_spalling_shear_limit_pa(mat1).min(material_spalling_shear_limit_pa(mat2));
+
+    let pi = std::f64::consts::PI;
+    let (half_w_m, area_m2, p0_pa, p_mean_pa, approach_m, z_ratio, tau_ratio, vm_ratio, len_mm) =
+        match spec.contact_type {
+            HertzContactType::Sphere => {
+                let a = (0.75 * force_n * r_star / e_star).cbrt();
+                let p0 = 1.5 * force_n / (pi * a * a);
+                let p_mean = (2.0 / 3.0) * p0;
+                let area = pi * a * a;
+                let delta = (a * a) / r_star;
+                // Johnson Eq. (3.45): principal stresses along z-axis (zeta = z/a)
+                let tau_fn = |zeta: f64| -> f64 {
+                    let z2 = zeta * zeta;
+                    let inv1z2 = 1.0 / (1.0 + z2);
+                    let atan_term = if zeta <= 1e-12 {
+                        0.0
+                    } else {
+                        zeta * (1.0 / zeta).atan()
+                    };
+                    let sz = -inv1z2;
+                    let sr = -(1.0 + nu_gov) * (1.0 - atan_term) + 0.5 * inv1z2;
+                    0.5 * (sr - sz).abs()
+                };
+                let (zr, tr) = golden_section_max(tau_fn, 0.0, 2.0, 64);
+                // On symmetry axis sigma_r == sigma_theta, so Von Mises = |sigma_r - sigma_z| = 2*tau_1
+                (a, area, p0, p_mean, delta, zr, tr, 2.0 * tr, None)
+            }
+            HertzContactType::Cylinder | HertzContactType::PinInHole => {
+                let length = spec.length_m.unwrap_or(0.01);
+                if !length.is_finite() || length <= 0.0 {
+                    return Err(VoigtError::InvalidInput(
+                        "Hertz line-contact length must be positive".into(),
+                    ));
+                }
+                let b = (4.0 * force_n * r_star / (pi * length * e_star)).sqrt();
+                let p0 = 2.0 * force_n / (pi * b * length);
+                let p_mean = 0.25 * pi * p0;
+                let area = 2.0 * b * length;
+                let delta = match (spec.contact_type, spec.r2_m) {
+                    (HertzContactType::Cylinder, Some(r2)) if r2 > 0.0 => {
+                        let t1 = ((1.0 - nu1 * nu1) / e1) * ((4.0 * r1 / b).max(1.0).ln() - 0.5);
+                        let t2 = ((1.0 - nu2 * nu2) / e2) * ((4.0 * r2 / b).max(1.0).ln() - 0.5);
+                        ((force_n / (pi * length)) * (t1 + t2)).max(0.0)
+                    }
+                    _ => ((force_n / (pi * length * e_star)) * ((4.0 * r1 / b).max(1.0).ln() - 0.5))
+                        .max(0.0),
+                };
+                // Johnson Eq. (4.46): plane-strain principal stresses along z-axis (zeta = z/b)
+                let stress_xyz = |zeta: f64| -> (f64, f64, f64) {
+                    let s = (1.0 + zeta * zeta).sqrt();
+                    let sx = -(1.0 + 2.0 * zeta * zeta) / s + 2.0 * zeta;
+                    let sz = -1.0 / s;
+                    let sy = -2.0 * nu_gov * (s - zeta);
+                    (sx, sy, sz)
+                };
+                let tau_fn = |zeta: f64| -> f64 {
+                    let (sx, sy, sz) = stress_xyz(zeta);
+                    let smax = sx.max(sy).max(sz);
+                    let smin = sx.min(sy).min(sz);
+                    0.5 * (smax - smin)
+                };
+                let vm_fn = |zeta: f64| -> f64 {
+                    let (sx, sy, sz) = stress_xyz(zeta);
+                    (0.5 * ((sx - sy).powi(2) + (sy - sz).powi(2) + (sz - sx).powi(2))).sqrt()
+                };
+                // Search both low-z and analytical golden-ratio region to cover all nu in [0, 0.5]
+                let z_exact = (0.5 * (5.0_f64.sqrt() - 1.0)).sqrt();
+                let (z1, t1) = golden_section_max(tau_fn, 0.0, z_exact, 64);
+                let (z2, t2) = golden_section_max(tau_fn, 0.5, 1.5, 64);
+                let t_ex = tau_fn(z_exact);
+                let (mut zr, mut tr) = if t1 >= t2 { (z1, t1) } else { (z2, t2) };
+                if t_ex >= tr {
+                    zr = z_exact;
+                    tr = t_ex;
+                }
+                let (_, vmr) = golden_section_max(vm_fn, 0.0, 2.0, 64);
+                (
+                    b,
+                    area,
+                    p0,
+                    p_mean,
+                    delta,
+                    zr,
+                    tr,
+                    vmr,
+                    Some(length * 1e3),
+                )
+            }
+        };
+
+    let tau_max_pa = tau_ratio * p0_pa;
+    let vm_max_pa = vm_ratio * p0_pa;
+    let shear_yield_fos = if tau_max_pa > 1e-6 {
+        (tau_y_pa / tau_max_pa).min(999.0)
+    } else {
+        999.0
+    };
+    let spalling_fos = if tau_max_pa > 1e-6 {
+        (tau_spall_pa / tau_max_pa).min(999.0)
+    } else {
+        999.0
+    };
+
+    Ok(HertzResult {
+        contact_type: spec.contact_type,
+        material_1: mat1.id.clone(),
+        material_2: mat2.id.clone(),
+        force_n,
+        force_source: force_source.to_string(),
+        r1_mm: r1 * 1e3,
+        r2_mm: spec.r2_m.map(|v| v * 1e3),
+        effective_radius_mm: r_star * 1e3,
+        contact_length_mm: len_mm,
+        effective_modulus_gpa: e_star * 1e-9,
+        contact_half_width_mm: half_w_m * 1e3,
+        contact_area_mm2: area_m2 * 1e6,
+        max_pressure_mpa: p0_pa * 1e-6,
+        mean_pressure_mpa: p_mean_pa * 1e-6,
+        approach_mm: approach_m * 1e3,
+        max_subsurface_shear_mpa: tau_max_pa * 1e-6,
+        max_shear_depth_mm: z_ratio * half_w_m * 1e3,
+        max_shear_depth_ratio: z_ratio,
+        subsurface_von_mises_mpa: vm_max_pa * 1e-6,
+        allowable_shear_mpa: tau_y_pa * 1e-6,
+        spalling_limit_mpa: tau_spall_pa * 1e-6,
+        shear_yield_fos,
+        spalling_fos,
+        passes: shear_yield_fos >= 1.5 && spalling_fos >= 1.2,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

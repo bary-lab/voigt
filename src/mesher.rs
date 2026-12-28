@@ -191,6 +191,11 @@ pub fn mesh_trimesh_clipped(
 
 /// Core 3D Conformal Voxel-Hex / Parity-Tet4 / Curved-Tet10 Volume Mesher.
 pub fn mesh_solid<O: SolidOracle>(oracle: &O, cfg: &MesherConfig) -> Result<VolumeMesh> {
+    mesh_solid_dyn(oracle, cfg)
+}
+
+#[inline(never)]
+fn mesh_solid_dyn(oracle: &dyn SolidOracle, cfg: &MesherConfig) -> Result<VolumeMesh> {
     let bb = oracle.bbox();
     let size = bb.size();
     let max_dim = size.x.max(size.y).max(size.z);
@@ -420,10 +425,10 @@ pub fn mesh_solid<O: SolidOracle>(oracle: &O, cfg: &MesherConfig) -> Result<Volu
 }
 
 #[allow(clippy::too_many_arguments)]
-fn snap_and_smooth_hex_mesh<O: SolidOracle>(
+fn snap_and_smooth_hex_mesh(
     mesh: &mut VolumeMesh,
     hex_elems: &[[usize; 8]],
-    oracle: &O,
+    oracle: &dyn SolidOracle,
     bb: BBox,
     min_h: f64,
     surface_snap: bool,
@@ -786,10 +791,10 @@ pub fn fair_organic_hex_mesh(
     mesh.rebuild_surface_faces();
 }
 
-fn snap_tet10_midedges_guarded<O: SolidOracle>(
+fn snap_tet10_midedges_guarded(
     tet10: &mut VolumeMesh,
     tet4: &VolumeMesh,
-    oracle: &O,
+    oracle: &dyn SolidOracle,
     snap_limit: f64,
 ) {
     let n_corner = tet4.num_nodes();
