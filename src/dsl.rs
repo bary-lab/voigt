@@ -91,6 +91,8 @@ pub enum SolveSpec {
         num_steps: usize,
         load_profile: DynamicLoadProfile,
         damping_ratio: f64,
+        rayleigh_alpha_m: Option<f64>,
+        rayleigh_beta_k: Option<f64>,
         target_fos: f64,
     },
     RandomVibration {
@@ -755,6 +757,9 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
                 }
                 "fracture" | "lefm" => {
                     fracture = Some(parse_fracture_spec(&args, line_no + 1)?);
+                }
+                "transient_structural" | "transient_dynamic" | "newmark" => {
+                    solve = parse_transient_dynamic_spec(&args, line_no + 1)?;
                 }
                 "region" => {
                     let box_str = args.get("box").ok_or_else(|| {
@@ -1829,6 +1834,8 @@ fn run_solve_on_mesh(
             num_steps,
             load_profile,
             damping_ratio,
+            rayleigh_alpha_m,
+            rayleigh_beta_k,
             ..
         } => {
             let mut prob = TransientDynamicProblem::new(
@@ -1838,6 +1845,8 @@ fn run_solve_on_mesh(
                 *load_profile,
                 *damping_ratio,
             );
+            prob.rayleigh_alpha_m = *rayleigh_alpha_m;
+            prob.rayleigh_beta_k = *rayleigh_beta_k;
             prob.constraints = constraints;
             prob.foundations = foundations;
             prob.loads = struct_loads;
@@ -2428,63 +2437,8 @@ fn parse_solve_expr(val: &str, line_no: usize) -> Result<SolveSpec> {
                     num_modes: modes.max(1),
                 })
             }
-            "transient_dynamic" | "dynamic" | "newmark" | "impact" => {
-                let duration_s = map
-                    .get("duration")
-                    .or_else(|| map.get("time"))
-                    .map(|s| parse_value_with_unit(s, line_no))
-                    .transpose()?
-                    .unwrap_or(0.05);
-                let num_steps = map
-                    .get("steps")
-                    .map(|s| parse_value_with_unit(s, line_no))
-                    .transpose()?
-                    .unwrap_or(50.0) as usize;
-                let damping = map
-                    .get("damping")
-                    .or_else(|| map.get("zeta"))
-                    .map(|s| parse_value_with_unit(s, line_no))
-                    .transpose()?
-                    .unwrap_or(0.02);
-                let pulse_s = map
-                    .get("pulse")
-                    .or_else(|| map.get("pulse_duration"))
-                    .map(|s| parse_value_with_unit(s, line_no))
-                    .transpose()?
-                    .unwrap_or(duration_s * 0.25);
-                let freq_hz = map
-                    .get("freq")
-                    .map(|s| parse_value_with_unit(s, line_no))
-                    .transpose()?
-                    .unwrap_or(20.0);
-                let lt = map
-                    .get("load_type")
-                    .or_else(|| map.get("profile"))
-                    .map(|s| unquote(s).unwrap_or_else(|| s.clone()).to_ascii_lowercase())
-                    .unwrap_or_else(|| "step".into());
-                let load_profile = match lt.as_str() {
-                    "impulse" => DynamicLoadProfile::Impulse {
-                        pulse_duration_s: pulse_s,
-                    },
-                    "half_sine" | "halfsine" | "shock" | "drop" => DynamicLoadProfile::HalfSine {
-                        pulse_duration_s: pulse_s,
-                    },
-                    "sine" | "harmonic" => DynamicLoadProfile::Sine { freq_hz },
-                    _ => DynamicLoadProfile::Step,
-                };
-                let fos = map
-                    .get("safety_factor")
-                    .or_else(|| map.get("fos"))
-                    .map(|s| parse_value_with_unit(s, line_no))
-                    .transpose()?
-                    .unwrap_or(2.0);
-                Ok(SolveSpec::TransientDynamic {
-                    duration_s: duration_s.max(1e-6),
-                    num_steps: num_steps.max(2),
-                    load_profile,
-                    damping_ratio: damping.clamp(0.0, 0.99),
-                    target_fos: fos,
-                })
+            "transient_dynamic" | "transient_structural" | "dynamic" | "newmark" | "impact" => {
+                parse_transient_dynamic_spec(&map, line_no)
             }
             "random_vibration" | "psd" | "random_vib" => {
                 let damping = map
@@ -3391,6 +3345,95 @@ fn parse_fracture_spec(
         dk_th_override,
         paris_c_override,
         paris_m_override,
+    })
+}
+
+fn parse_transient_dynamic_spec(
+    map: &std::collections::HashMap<String, String>,
+    line_no: usize,
+) -> Result<SolveSpec> {
+    let duration_s = map
+        .get("duration")
+        .or_else(|| map.get("time"))
+        .map(|s| parse_value_with_unit(s, line_no))
+        .transpose()?
+        .unwrap_or(0.05)
+        .max(1e-6);
+    let num_steps = if let Some(dt_str) = map.get("dt") {
+        let dt = parse_value_with_unit(dt_str, line_no)?.max(1e-8);
+        ((duration_s / dt).round() as usize).clamp(2, 20_000)
+    } else {
+        map.get("steps")
+            .map(|s| parse_value_with_unit(s, line_no))
+            .transpose()?
+            .unwrap_or(50.0) as usize
+    };
+    let damping = map
+        .get("damping")
+        .or_else(|| map.get("zeta"))
+        .map(|s| parse_value_with_unit(s, line_no))
+        .transpose()?
+        .unwrap_or(0.02);
+    let rayleigh_alpha_m = map
+        .get("alpha")
+        .or_else(|| map.get("rayleigh_alpha"))
+        .map(|s| parse_value_with_unit(s, line_no))
+        .transpose()?;
+    let rayleigh_beta_k = map
+        .get("beta")
+        .or_else(|| map.get("rayleigh_beta"))
+        .map(|s| parse_value_with_unit(s, line_no))
+        .transpose()?;
+    let pulse_s = map
+        .get("pulse")
+        .or_else(|| map.get("pulse_duration"))
+        .map(|s| parse_value_with_unit(s, line_no))
+        .transpose()?
+        .unwrap_or(duration_s * 0.25);
+    let rise_s = map
+        .get("rise_time")
+        .or_else(|| map.get("rise"))
+        .map(|s| parse_value_with_unit(s, line_no))
+        .transpose()?
+        .unwrap_or(duration_s * 0.25);
+    let freq_hz = map
+        .get("freq")
+        .map(|s| parse_value_with_unit(s, line_no))
+        .transpose()?
+        .unwrap_or(20.0);
+    let lt = map
+        .get("waveform")
+        .or_else(|| map.get("load_type"))
+        .or_else(|| map.get("profile"))
+        .map(|s| unquote(s).unwrap_or_else(|| s.clone()).to_ascii_lowercase())
+        .unwrap_or_else(|| "step".into());
+    let load_profile = match lt.as_str() {
+        "impulse" => DynamicLoadProfile::Impulse {
+            pulse_duration_s: pulse_s,
+        },
+        "half_sine" | "halfsine" | "shock" | "drop" => DynamicLoadProfile::HalfSine {
+            pulse_duration_s: pulse_s,
+        },
+        "ramp" => DynamicLoadProfile::Ramp {
+            rise_time_s: rise_s,
+        },
+        "sine" | "harmonic" => DynamicLoadProfile::Sine { freq_hz },
+        _ => DynamicLoadProfile::Step,
+    };
+    let fos = map
+        .get("safety_factor")
+        .or_else(|| map.get("fos"))
+        .map(|s| parse_value_with_unit(s, line_no))
+        .transpose()?
+        .unwrap_or(2.0);
+    Ok(SolveSpec::TransientDynamic {
+        duration_s,
+        num_steps: num_steps.max(2),
+        load_profile,
+        damping_ratio: damping.clamp(0.0, 0.99),
+        rayleigh_alpha_m,
+        rayleigh_beta_k,
+        target_fos: fos,
     })
 }
 

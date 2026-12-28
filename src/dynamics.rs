@@ -25,6 +25,8 @@ pub enum DynamicLoadProfile {
     Impulse { pulse_duration_s: f64 },
     /// Half-sine shock/drop pulse: g(t) = sin(pi * t / pulse_duration_s) for t <= pulse_duration_s, else 0.0.
     HalfSine { pulse_duration_s: f64 },
+    /// Linear ramp-to-hold loading: g(t) = min(1.0, t / rise_time_s) for t >= 0.
+    Ramp { rise_time_s: f64 },
     /// Continuous harmonic sine forcing: g(t) = sin(2 * pi * freq_hz * t).
     Sine { freq_hz: f64 },
 }
@@ -47,6 +49,13 @@ impl DynamicLoadProfile {
                     0.0
                 }
             }
+            DynamicLoadProfile::Ramp { rise_time_s } => {
+                if rise_time_s > 1e-12 {
+                    (t / rise_time_s).min(1.0)
+                } else {
+                    1.0
+                }
+            }
             DynamicLoadProfile::Sine { freq_hz } => (2.0 * PI * freq_hz * t).sin(),
         }
     }
@@ -56,6 +65,7 @@ impl DynamicLoadProfile {
             DynamicLoadProfile::Step => "step",
             DynamicLoadProfile::Impulse { .. } => "impulse",
             DynamicLoadProfile::HalfSine { .. } => "half_sine",
+            DynamicLoadProfile::Ramp { .. } => "ramp",
             DynamicLoadProfile::Sine { .. } => "sine",
         }
     }
@@ -85,6 +95,10 @@ pub struct TransientDynamicProblem {
     /// Newmark parameters (default unconditional average acceleration: beta=0.25, gamma=0.5).
     pub beta: f64,
     pub gamma: f64,
+    /// Optional initial displacement vector u(0) [m] (length 3*num_nodes) for free-vibration / drop tests.
+    pub initial_displacement: Option<Vec<f64>>,
+    /// Optional initial velocity vector v(0) [m/s] (length 3*num_nodes).
+    pub initial_velocity: Option<Vec<f64>>,
     pub incompatible_modes: bool,
     pub lumped_mass: bool,
 }
@@ -111,6 +125,8 @@ impl TransientDynamicProblem {
             rayleigh_beta_k: None,
             beta: 0.25,
             gamma: 0.5,
+            initial_displacement: None,
+            initial_velocity: None,
             incompatible_modes: true,
             lumped_mass: false,
         }
@@ -133,6 +149,7 @@ pub struct DynamicStepRecord {
     pub probe_displacement_m: f64,
     pub kinetic_energy_j: f64,
     pub strain_energy_j: f64,
+    pub total_energy_j: f64,
 }
 
 /// Complete output of a 3D Implicit Newmark-beta Transient Structural Dynamics solve.
@@ -149,6 +166,10 @@ pub struct TransientDynamicResult {
     pub peak_time_s: f64,
     /// Peak displacement magnitude over the full transient [m].
     pub peak_displacement_m: f64,
+    /// Equivalent static displacement magnitude under spatial load F_0 [m].
+    pub static_displacement_m: f64,
+    /// Dynamic Amplification Factor: DAF = peak_displacement_m / static_displacement_m.
+    pub daf: f64,
     /// Node index where peak displacement occurred.
     pub peak_displacement_node: usize,
     /// Peak Von Mises stress evaluated at the peak dynamic response instant [Pa].
@@ -330,19 +351,36 @@ pub fn solve_transient_dynamic(
     {
         (am.max(0.0), bk.max(0.0))
     } else if problem.damping_ratio > 0.0 {
-        let mut mp = ModalProblem::new(problem.material.clone(), 1);
+        let n_free_est = n_dof.saturating_sub(fixed_dofs.len());
+        let probe_modes = n_free_est.clamp(1, 6);
+        let mut mp = ModalProblem::new(problem.material.clone(), probe_modes);
         mp.constraints = problem.constraints.clone();
         mp.foundations = problem.foundations.clone();
         mp.point_masses = problem.point_masses.clone();
         mp.incompatible_modes = problem.incompatible_modes;
         mp.lumped_mass = problem.lumped_mass;
         let mod_res = solve_modal(mesh, &mp)?;
-        let omega1 = mod_res
+        // Anchor Rayleigh damping at the dominant mode excited by spatial load F_0
+        // (maximizing modal strain energy (phi_k^T F_0)^2 / omega_k^2) so the excited mode has exact zeta!
+        let mut dom_omega = mod_res
             .modes
             .first()
             .map(|m| m.omega_rad_s)
-            .unwrap_or(100.0)
-            .max(1e-3);
+            .unwrap_or(100.0);
+        let mut best_work = -1.0_f64;
+        for m in &mod_res.modes {
+            let mut pf = 0.0_f64;
+            for (ni, &d) in m.displacements.iter().enumerate() {
+                pf += (d.x * f0[3 * ni] + d.y * f0[3 * ni + 1] + d.z * f0[3 * ni + 2])
+                    * m.m_norm_scale;
+            }
+            let work = (pf * pf) / m.omega_rad_s.powi(2).max(1e-12);
+            if work > best_work {
+                best_work = work;
+                dom_omega = m.omega_rad_s;
+            }
+        }
+        let omega1 = dom_omega.max(1e-3);
         let z = problem.damping_ratio;
         (z * omega1, z / omega1)
     } else {
@@ -380,13 +418,59 @@ pub fn solve_transient_dynamic(
         }
     }
 
-    // Initial state at t = 0: u = 0, v = 0, M * a_0 = g(0) * F_0
-    let mut u = vec![0.0; n_dof];
-    let mut v = vec![0.0; n_dof];
+    // Reference static displacement under spatial load F_0 for exact Dynamic Amplification Factor (DAF)
+    let static_displacement_m = if max_f0 > 1e-18 {
+        let mut k_stat = k_orig.clone();
+        let mut f_stat = f0.clone();
+        k_stat.apply_dirichlet(&mut f_stat, &fixed_pairs);
+        let (stat_sol, _) = ReusableEffSolver::build(k_stat)?;
+        let u_stat = stat_sol.solve(&f_stat, &vec![0.0; n_dof])?;
+        let mut s_max = 0.0_f64;
+        for ni in 0..n_nodes {
+            s_max = s_max.max(Vec3::new(u_stat[3 * ni], u_stat[3 * ni + 1], u_stat[3 * ni + 2]).norm());
+        }
+        s_max
+    } else {
+        0.0
+    };
+
+    // Initial state at t = 0: u(0), v(0), and M * a_0 = g(0) * F_0 - C * v_0 - K * u_0
+    let mut u = problem
+        .initial_displacement
+        .clone()
+        .filter(|x| x.len() == n_dof)
+        .unwrap_or_else(|| vec![0.0; n_dof]);
+    let mut v = problem
+        .initial_velocity
+        .clone()
+        .filter(|x| x.len() == n_dof)
+        .unwrap_or_else(|| vec![0.0; n_dof]);
+    for i in 0..n_dof {
+        if is_fixed[i] {
+            u[i] = 0.0;
+            v[i] = 0.0;
+        }
+    }
     let g0 = problem.load_profile.eval(0.0);
-    let mut a = if g0.abs() > 1e-15 {
+    let mut mv = vec![0.0; n_dof];
+    let mut ku = vec![0.0; n_dof];
+    let mut kv0 = vec![0.0; n_dof];
+    m_orig.spmv(&v, &mut mv);
+    k_orig.spmv(&u, &mut ku);
+    if beta_k > 0.0 {
+        k_orig.spmv(&v, &mut kv0);
+    }
+    let mut rhs0 = vec![0.0; n_dof];
+    let mut rhs0_norm = 0.0_f64;
+    for i in 0..n_dof {
+        if !is_fixed[i] {
+            let r = g0 * f0[i] - ku[i] - alpha_m * mv[i] - beta_k * kv0[i];
+            rhs0[i] = r;
+            rhs0_norm = rhs0_norm.max(r.abs());
+        }
+    }
+    let mut a = if rhs0_norm > 1e-18 {
         let mut m_bc = m_orig.clone();
-        let mut rhs0: Vec<f64> = f0.iter().map(|&x| g0 * x).collect();
         m_bc.apply_dirichlet(&mut rhs0, &fixed_pairs);
         let (m_sol, _) = ReusableEffSolver::build(m_bc)?;
         m_sol.solve(&rhs0, &vec![0.0; n_dof])?
@@ -394,21 +478,34 @@ pub fn solve_transient_dynamic(
         vec![0.0; n_dof]
     };
 
+    let ke0 = (0.5 * v.iter().zip(mv.iter()).map(|(&x, &y)| x * y).sum::<f64>()).max(0.0);
+    let se0 = (0.5 * u.iter().zip(ku.iter()).map(|(&x, &y)| x * y).sum::<f64>()).max(0.0);
+    let mut u0_max = 0.0_f64;
+    let mut u0_node = 0usize;
+    for ni in 0..n_nodes {
+        let mag = Vec3::new(u[3 * ni], u[3 * ni + 1], u[3 * ni + 2]).norm();
+        if mag > u0_max {
+            u0_max = mag;
+            u0_node = ni;
+        }
+    }
+
     let mut time_history = Vec::with_capacity(n_steps + 1);
     time_history.push(DynamicStepRecord {
         step: 0,
         time_s: 0.0,
         load_scale: g0,
-        max_displacement_m: 0.0,
-        probe_displacement_m: 0.0,
-        kinetic_energy_j: 0.0,
-        strain_energy_j: 0.0,
+        max_displacement_m: u0_max,
+        probe_displacement_m: u[probe_dof],
+        kinetic_energy_j: ke0,
+        strain_energy_j: se0,
+        total_energy_j: ke0 + se0,
     });
 
-    let mut peak_disp = 0.0_f64;
-    let mut peak_node = 0usize;
+    let mut peak_disp = u0_max;
+    let mut peak_node = u0_node;
     let mut peak_time = 0.0_f64;
-    let mut peak_u = vec![0.0; n_dof];
+    let mut peak_u = u.clone();
 
     let mut m_vec = vec![0.0; n_dof];
     let mut c_vec = vec![0.0; n_dof];
@@ -416,8 +513,6 @@ pub fn solve_transient_dynamic(
     let mut c_m_acc = vec![0.0; n_dof];
     let mut c_k_acc = vec![0.0; n_dof];
     let mut rhs_eff = vec![0.0; n_dof];
-    let mut mv = vec![0.0; n_dof];
-    let mut ku = vec![0.0; n_dof];
 
     for step in 1..=n_steps {
         let t_next = step as f64 * dt;
@@ -480,14 +575,17 @@ pub fn solve_transient_dynamic(
             peak_u.copy_from_slice(&u);
         }
 
+        let ke_pos = ke_j.max(0.0);
+        let se_pos = se_j.max(0.0);
         time_history.push(DynamicStepRecord {
             step,
             time_s: t_next,
             load_scale: g_t,
             max_displacement_m: step_max,
             probe_displacement_m: u[probe_dof],
-            kinetic_energy_j: ke_j.max(0.0),
-            strain_energy_j: se_j.max(0.0),
+            kinetic_energy_j: ke_pos,
+            strain_energy_j: se_pos,
+            total_energy_j: ke_pos + se_pos,
         });
     }
 
@@ -564,6 +662,12 @@ pub fn solve_transient_dynamic(
     };
     let min_safety_factor = if multi { vm_fos.min(elem_min_fos) } else { vm_fos };
 
+    let daf = if static_displacement_m > 1e-15 {
+        peak_disp / static_displacement_m
+    } else {
+        0.0
+    };
+
     Ok(TransientDynamicResult {
         time_history,
         duration_s: problem.duration_s,
@@ -574,6 +678,8 @@ pub fn solve_transient_dynamic(
         load_profile_name: problem.load_profile.name().to_string(),
         peak_time_s: peak_time,
         peak_displacement_m: peak_disp,
+        static_displacement_m,
+        daf,
         peak_displacement_node: peak_node,
         peak_von_mises_pa: peak_vm,
         peak_von_mises_node: peak_vm_node,

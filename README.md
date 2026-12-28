@@ -1,4 +1,4 @@
-# Voigt `v3.6.10`
+# Voigt `v3.6.11`
 
 **English** | [简体中文](./README.zh-CN.md) | [Competitor Analysis](./COMPETITOR_ANALYSIS.md) | [Benchmark Report](./BENCHMARK_REPORT.md) | [Iteration Log](./ITERATION_LOG.md)
 
@@ -48,7 +48,7 @@
 
 ## Analytical Verification & Scaling Benchmarks
 
-All analytical, nonlinear, dynamic, random-vibration, fatigue, multi-material, and NAFEMS benchmarks are enforced automatically via `cargo test --test analytical_benchmarks` (**69/69** total unit + analytical + chaos tests passing):
+All analytical, nonlinear, dynamic, random-vibration, fatigue, multi-material, and NAFEMS benchmarks are enforced automatically via `cargo test --test analytical_benchmarks` (**70/70** total unit + analytical + chaos tests passing):
 
 | Verification Benchmark | Exact / Analytical Reference | Voigt Error | Status |
 | :--- | :--- | ---: | :---: |
@@ -82,6 +82,7 @@ All analytical, nonlinear, dynamic, random-vibration, fatigue, multi-material, a
 | CLT Composite Laminates (`[0/90]s`, `[0/45/-45/90]s`) + 3D Ply-by-Ply Tsai-Wu FPF | Exact CLT $E_x, \nu_{xy}$, quasi-isotropic $G_{xy}=E_x/(2(1+\nu_{xy}))$, 90° ply `matrix_tension` RF | **0.00000% (CLT & 3D FPF RF)** | PASS |
 | Response Spectrum (`SRSS` & Der Kiureghian `CQC`) + 3-Axis Modal Mass Conservation | 3-axis mass `1.0000`, flat $10g$ $u_1$/$V_b$, 45° degenerate $\rho_{12}=1.00000$ & CQC/SRSS $=\sqrt{2}$ | **0.00000% (1-mode) / 0.0006% (CQC/SRSS)** | PASS |
 | LEFM Fracture ($K_I / a_c$) & Adaptive RK4 Paris Crack Growth (`through`/`edge`/`surface`) | Exact $a_c=(K_{Ic}/\sigma)^2/\pi$, closed-form Paris $N_{\text{exact}}$, edge $Y(0)=1.1215$, $\Delta K_{\text{th}}$ arrest | **0.00000% ($a_c$, $Y(0)$) / 0.000000% ($N_{\text{prop}}$)** | PASS |
+| Transient Structural Newmark-$\beta$ (`DAF`, Damped $\zeta=0.10$, 4-Cycle Energy Conservation) | Exact undamped $\text{DAF}=2.000$, damped $1+e^{-\pi\zeta/\sqrt{1-\zeta^2}}=1.72925$, $E(t)=\text{const}$ | **0.0032% / 0.0017% (DAF) / 0.000000% (Energy)** | PASS |
 
 ### Real Scale & OS Memory Benchmarks (`release`, `975 KB`, 8-Core Apple Silicon)
 

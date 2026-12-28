@@ -493,8 +493,9 @@ fn run_cli() -> Result<()> {
                 }
                 SimulationOutcome::TransientDynamic(td) => {
                     println!(
-                        "  [Transient Newmark] peak_disp={:.3} mm @ t={:.2} ms | peak_VM={:.2} MPa | FoS={:.2}x | steps={} ({:.1} ms)",
+                        "  [Transient Newmark] peak_disp={:.3} mm (DAF={:.3}x) @ t={:.2} ms | peak_VM={:.2} MPa | FoS={:.2}x | steps={} ({:.1} ms)",
                         td.peak_displacement_m * 1e3,
+                        td.daf,
                         td.peak_time_s * 1e3,
                         td.peak_von_mises_pa * 1e-6,
                         td.min_safety_factor,

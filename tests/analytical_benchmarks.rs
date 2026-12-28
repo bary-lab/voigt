@@ -3878,3 +3878,178 @@ fn golden_lefm_fracture_and_paris_crack_growth() {
     assert!(!resp.contains("\"isError\":true"));
     assert!(resp.contains("fracture_audit") && resp.contains("critical_crack_mm"));
 }
+
+#[test]
+fn golden_transient_structural_newmark_daf_and_energy() {
+    use std::f64::consts::PI;
+    use voigt::dsl::{SimulationOutcome, execute_spec, parse_dsl};
+    use voigt::dynamics::{
+        DynamicLoadProfile, TransientDynamicProblem, solve_transient_dynamic,
+    };
+    use voigt::mcp::handle_mcp_message;
+    use voigt::modal::{ModalProblem, PointMass, solve_modal};
+    use voigt::structural::ElasticFoundation;
+    use voigt::wasm_api::{eval_dsl_json, export_html_viewer, solve_dsl_json};
+
+    // Single-DOF-like rigid steel block on soft rubber Winkler foundation (0 hard clamps, pure vertical bounce!):
+    // Block: 0.20 x 0.10 x 0.20 m (m = 32 kg), k_n = 1e7 N/m^3 -> K_eff = 4e5 N/m, f_1 = 17.794 Hz, T_1 = 56.198 ms!
+    let steel = lookup_material("Steel_304").unwrap();
+    let block = VolumeMesh::structured_hex8_box(Vec3::ZERO, Vec3::new(0.20, 0.10, 0.20), 2, 2, 2);
+    let bot_faces = block.select_faces(|f| f.centroid.y.abs() < 1e-6 && f.normal.y < -0.5);
+    let top_faces = block.select_faces(|f| (f.centroid.y - 0.10).abs() < 1e-6 && f.normal.y > 0.5);
+
+    // 1. Undamped Step Load -> Exact DAF = 2.000!
+    let mut p_undamped = TransientDynamicProblem::new(
+        steel.clone(),
+        0.070,
+        280, // dt = 0.25 ms (~225 steps/period!)
+        DynamicLoadProfile::Step,
+        0.0,
+    );
+    p_undamped
+        .foundations
+        .push(ElasticFoundation::new(bot_faces.clone(), 1.0e7, 2.0e6));
+    p_undamped.loads.push(StructuralLoad::TotalFaceForce {
+        face_indices: top_faces.clone(),
+        total_force: Vec3::new(0.0, -4000.0, 0.0),
+    });
+    let r_undamped = solve_transient_dynamic(&block, &p_undamped).unwrap();
+    let err_daf0 = (r_undamped.daf - 2.0).abs() / 2.0;
+    println!(
+        "[Newmark Undamped Step] u_stat={:.4} mm | u_dyn_max={:.4} mm | DAF={:.5} (exact 2.00000, err={:.4}%)",
+        r_undamped.static_displacement_m * 1e3,
+        r_undamped.peak_displacement_m * 1e3,
+        r_undamped.daf,
+        err_daf0 * 100.0
+    );
+    assert!(
+        err_daf0 < 0.01,
+        "Undamped step DAF err {:.4}% >= 1.0%",
+        err_daf0 * 100.0
+    );
+
+    // 2. Damped Step Load (zeta = 0.10) -> Exact analytical overshoot DAF = 1 + exp(-pi * zeta / sqrt(1 - zeta^2)) = 1.72924!
+    let zeta = 0.10_f64;
+    let daf_exact_z = 1.0 + (-PI * zeta / (1.0 - zeta * zeta).sqrt()).exp();
+    let mut p_damped = p_undamped.clone();
+    p_damped.damping_ratio = zeta;
+    let r_damped = solve_transient_dynamic(&block, &p_damped).unwrap();
+    let err_daf_z = (r_damped.daf - daf_exact_z).abs() / daf_exact_z;
+    println!(
+        "[Newmark Damped Step zeta=0.10] DAF={:.5} (exact {:.5}, err={:.4}%)",
+        r_damped.daf,
+        daf_exact_z,
+        err_daf_z * 100.0
+    );
+    assert!(
+        err_daf_z < 0.01,
+        "Damped step (zeta=0.10) DAF err {:.4}% >= 1.0%",
+        err_daf_z * 100.0
+    );
+
+    // 3. Undamped Multi-Cycle Free Vibration Mechanical Energy Conservation:
+    //    E(t) = 0.5 v^T M v + 0.5 u^T K u must remain constant to < 0.05% across 4 full periods!
+    let n_nodes = block.num_nodes();
+    let mut u0 = vec![0.0; 3 * n_nodes];
+    for i in 0..n_nodes {
+        u0[3 * i + 1] = -0.010; // initial uniform -10 mm vertical compression
+    }
+    let mut p_free = TransientDynamicProblem::new(
+        steel.clone(),
+        0.225, // ~4 full bounce periods
+        450,
+        DynamicLoadProfile::Step,
+        0.0,
+    );
+    p_free
+        .foundations
+        .push(ElasticFoundation::new(bot_faces.clone(), 1.0e7, 2.0e6));
+    p_free.initial_displacement = Some(u0);
+    let r_free = solve_transient_dynamic(&block, &p_free).unwrap();
+    let e0 = r_free.time_history[0].total_energy_j;
+    assert!(e0 > 1.0, "Initial strain energy should be ~20 J, got {e0}");
+    let mut max_e_drift = 0.0_f64;
+    let mut max_ke = 0.0_f64;
+    for rec in &r_free.time_history {
+        let drift = (rec.total_energy_j - e0).abs() / e0;
+        max_e_drift = max_e_drift.max(drift);
+        max_ke = max_ke.max(rec.kinetic_energy_j);
+    }
+    println!(
+        "[Newmark Free-Vib Energy Conservation] E0={:.6} J | peak_KE={:.6} J | max_drift over 4 cycles={:.6}%",
+        e0,
+        max_ke,
+        max_e_drift * 100.0
+    );
+    assert!(max_ke > 0.9 * e0, "Energy must exchange cleanly between strain and kinetic energy");
+    assert!(
+        max_e_drift < 5e-4,
+        "Newmark average-acceleration mechanical energy drift {:.6}% >= 0.05%",
+        max_e_drift * 100.0
+    );
+
+    // 4. Ramp-to-Hold & Half-Sine Shock Pulse + `.vgt` DSL `transient_structural(...)` + WASM API + MCP!
+    //    Check smooth ramp with rise_time = 2 * T_1 significantly attenuates DAF vs instantaneous step!
+    let mut p_ramp = p_undamped.clone();
+    p_ramp.duration_s = 0.160;
+    p_ramp.num_steps = 320;
+    p_ramp.load_profile = DynamicLoadProfile::Ramp { rise_time_s: 0.112 };
+    let r_ramp = solve_transient_dynamic(&block, &p_ramp).unwrap();
+    assert!(
+        r_ramp.daf < 1.30 && r_ramp.daf > 0.95,
+        "Slow ramp should attenuate overshoot well below 2.0, got DAF={:.3}",
+        r_ramp.daf
+    );
+
+    // Also test a lumped-mass axial rod with tip point mass to confirm classic cantilever/rod support
+    let al = lookup_material("Al6061_T6").unwrap();
+    let rod = VolumeMesh::structured_hex8_box(Vec3::ZERO, Vec3::new(0.40, 0.03, 0.03), 6, 1, 1);
+    let left_n = rod.select_nodes(|_, p| p.x.abs() < 1e-9);
+    let right_n = rod.select_nodes(|_, p| (p.x - 0.40).abs() < 1e-9);
+    let mut mp_rod = ModalProblem::new(al.clone(), 1);
+    mp_rod.fix_nodes(&left_n);
+    for &n in &right_n {
+        mp_rod.point_masses.push(PointMass { node: n, mass_kg: 0.5 });
+    }
+    let m_rod = solve_modal(&rod, &mp_rod).unwrap();
+    assert!(m_rod.modes[0].frequency_hz > 10.0);
+
+    let dsl_ts = r#"model "shock_pulse_bracket" {
+  geometry: box(240mm, 24mm, 24mm)
+  mesh: hex8(size=12mm)
+  material: Al6061_T6
+  fix(face="left")
+  load(face="right", force=[0, -600N, 0])
+  transient_structural(duration=30ms, dt=0.5ms, waveform=half_sine, pulse=8ms, damping=0.05)
+}"#;
+    let exec = execute_spec(parse_dsl(dsl_ts).unwrap(), None).unwrap();
+    match &exec.outcome {
+        SimulationOutcome::TransientDynamic(td) => {
+            assert_eq!(td.load_profile_name, "half_sine");
+            assert_eq!(td.time_history.len(), 61);
+            assert!(td.daf > 0.5 && td.peak_von_mises_pa > 1.0e6);
+        }
+        _ => panic!("Expected TransientDynamic outcome"),
+    }
+
+    let s_json = solve_dsl_json(dsl_ts);
+    assert!(s_json.contains("\"ok\":true") && s_json.contains("\"transient_structural\""));
+    assert!(s_json.contains("\"daf\"") && s_json.contains("\"total_energy_j\""));
+
+    let e_json = eval_dsl_json(dsl_ts);
+    assert!(e_json.contains("\"ok\":true") && e_json.contains("\"daf\""));
+
+    let html = export_html_viewer(dsl_ts).unwrap();
+    assert!(!html.contains("https://") && !html.contains("http://"));
+
+    let escaped = dsl_ts
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n");
+    let req = format!(
+        r#"{{"jsonrpc":"2.0","id":111,"method":"tools/call","params":{{"name":"voigt_eval","arguments":{{"dsl":"{escaped}"}}}}}}"#
+    );
+    let resp = handle_mcp_message(&req).unwrap().to_json_string();
+    assert!(!resp.contains("\"isError\":true"));
+    assert!(resp.contains("daf") && resp.contains("transient_dynamic_newmark"));
+}

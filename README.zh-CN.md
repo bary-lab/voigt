@@ -1,4 +1,4 @@
-# Voigt `v3.6.10`
+# Voigt `v3.6.11`
 
 [English](./README.md) | **简体中文** | [竞品分析](./COMPETITOR_ANALYSIS.md) | [性能基准报告](./BENCHMARK_REPORT.md) | [本地迭代日志](./ITERATION_LOG.md)
 
@@ -48,7 +48,7 @@
 
 ## 黄金解析解精度与大规模压测结果
 
-全部解析解与非线性基准固化于 `tests/analytical_benchmarks.rs`，混沌边界测试固化于 `tests/chaos_hardening.rs`（**69/69 全绿**）：
+全部解析解与非线性基准固化于 `tests/analytical_benchmarks.rs`，混沌边界测试固化于 `tests/chaos_hardening.rs`（**70/70 全绿**）：
 
 | 规模档位（HEX8 C3D8I 悬臂梁） | 单元数 | 自由度（DOFs） | 并行组装 | AMG-PCG 求解 | 迭代步 | OS 峰值内存 | Timoshenko 误差 |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -56,7 +56,7 @@
 | **50k DOF** | 14,400 | 49,920 | **139.0 ms** | **2.69 s** | 155 | 386 MB | **1.009%** |
 | **200k DOF** | 62,500 | 204,828 | **472.4 ms** | **11.63 s** | 191 | 1,587 MB | **0.925%** |
 
-详细对比与全部 30 项 NAFEMS/解析解/非线性/LEFM 断裂力学/响应谱 CQC/CLT 层合板/子模型/螺栓审计/强制位移/热辐射/多材料/瞬态动力学/随机振动/谐响应/疲劳/STEP 曲面误差数据请参阅 [BENCHMARK_REPORT.md](./BENCHMARK_REPORT.md)。
+详细对比与全部 31 项 NAFEMS/解析解/非线性/瞬态结构 DAF 与能量守恒/LEFM 断裂力学/响应谱 CQC/CLT 层合板/子模型/螺栓审计/强制位移/热辐射/多材料/随机振动/谐响应/疲劳/STEP 曲面误差数据请参阅 [BENCHMARK_REPORT.md](./BENCHMARK_REPORT.md)。
 
 ---
 

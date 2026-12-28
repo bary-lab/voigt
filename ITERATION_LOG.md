@@ -404,3 +404,17 @@
     - 单边裂纹小裂纹极限 `Y(a/W->0) = 1.121500`（误差 **0.00000%**），同步验证 Newman-Raju 表面裂纹与 $\Delta K < \Delta K_{\text{th}}$ 裂纹止裂；
     - 3D 实体 `.vgt` 单轴拉伸模型端到端传入第一主应力 $\sigma_1 = 150\,\text{MPa}$ 并验证 JSON / 零 CDN HTML5 / WASM API / MCP 全闭环。
   - 全量验收：`#![forbid(unsafe_code)]`、`PRODUCTION_UNWRAP_EXPECT_COUNT=0`、唯一依赖 `flate2`、`cargo clippy --all-targets -- -D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings` 零警告、`wasm32-unknown-unknown` 零警告、`cargo test` **69/69 全绿**、`release-lite` **1,076 KB**（`1,101,584 bytes` / `1.05 MiB`，严格 `<= 1.15 MB`）、`release` **1.66 MiB**（`1,742,144 bytes`）。
+
+
+## v3.6.11 — 3D 瞬态结构动力学隐式 Newmark-$\beta$ 增强（`DAF`、斜坡/半正弦波形、自由振动能量守恒与 `transient_structural()`）
+- **隐式 Newmark-$\beta$（平均加速度法 $\gamma=0.5, \beta=0.25$）全功能升级（`src/dynamics.rs`, `src/dsl.rs`, `src/export.rs`, `src/audit.rs`, `src/main.rs`）**：
+  - 新增 `DynamicLoadProfile::Ramp { rise_time_s }` 斜坡加载波形、可选初位移/初速度（`initial_displacement` / `initial_velocity`）自由振动初始平衡求解（$\mathbf{M}\mathbf{a}_0 = g(0)\mathbf{F}_0 - \mathbf{C}\mathbf{v}_0 - \mathbf{K}\mathbf{u}_0$）、静态参考位移求解与自动 **动力放大系数（$\text{DAF} = u_{\text{dyn,max}} / u_{\text{static}}$）**、逐时间步总机械能 `total_energy_j = KE + SE` 输出。
+  - 升级自动 Rayleigh 阻尼标定：按外载模态应变能 $(\boldsymbol{\phi}_k^T\mathbf{F}_0)^2/\omega_k^2$ 自动锁定受激主导模态并精确锚定 $\alpha_M=\zeta\omega_{k^*}, \beta_K=\zeta/\omega_{k^*}$，同时支持 DSL 显式指定 `alpha`/`beta` 与步长 `dt`。
+  - 在 `.vgt` DSL 新增声明式 `transient_structural(duration=..., dt=..., waveform=step|half_sine|ramp|sine, damping=0.05, pulse=..., rise_time=...)` 指令，全链路贯通 JSON（`transient_structural`、`daf`、`static_displacement_mm`、`total_energy_j`）、CLI 报告、MCP、零 CDN HTML5 查看器与 `wasm_api`。
+- **第 31 项黄金解析基准（突破 70/70 全绿里程碑）与全红线验收**：
+  - 新增 `golden_transient_structural_newmark_daf_and_energy`：
+    - 无阻尼阶跃突加载荷：`DAF = 1.99994` vs 精确 `2.00000`（误差 **0.0032%**）；
+    - 阻尼阶跃超调（$\zeta = 0.10$）：`DAF = 1.72928` vs 精确 $1+e^{-\pi\zeta/\sqrt{1-\zeta^2}}=1.72925$（误差 **0.0017%**）；
+    - 无阻尼自由振动 4 周期机械能守恒：$E_0 = 20.000000\,\text{J}$，动能峰值 `19.999879 J`，4 周期总机械能漂移 **`0.000000%`**；
+    - 同步验证斜坡缓冲加载衰减效应、半正弦冲击 `.vgt` DSL `transient_structural(...)`、WASM API 与 MCP 端到端贯通。
+  - 全量验收：`#![forbid(unsafe_code)]`、`PRODUCTION_UNWRAP_EXPECT_COUNT=0`、唯一依赖 `flate2`、`cargo clippy --all-targets -- -D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings` 零警告、`wasm32-unknown-unknown` 零警告、`cargo test` **70/70 全绿**、`release-lite` **1,076 KB**（`1,101,600 bytes` / `1.05 MiB`，仅 `+16 bytes`，严格 `<= 1.15 MB`）、`release` **1.66 MiB**（`1,742,144 bytes`）。

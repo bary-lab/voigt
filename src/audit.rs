@@ -96,6 +96,7 @@ pub struct EngineeringAudit {
     pub max_green_strain: Option<f64>,
     pub harmonic_peak_freq_hz: Option<f64>,
     pub harmonic_peak_q: Option<f64>,
+    pub dynamic_amplification_factor: Option<f64>,
     pub fatigue: Option<FatigueResult>,
     pub adaptive_history: Vec<AdaptiveStep>,
     pub max_temp_c: Option<f64>,
@@ -166,6 +167,9 @@ impl EngineeringAudit {
         }
         if let Some(v) = self.harmonic_peak_q {
             m.insert("harmonic_peak_amplification_q".into(), JsonValue::Number(r2(v)));
+        }
+        if let Some(v) = self.dynamic_amplification_factor {
+            m.insert("daf".into(), JsonValue::Number(r4(v)));
         }
         if let Some(ref f) = self.fatigue {
             let mut fm = BTreeMap::new();
@@ -976,6 +980,7 @@ pub fn audit_static(
         max_green_strain: None,
         harmonic_peak_freq_hz: None,
         harmonic_peak_q: None,
+        dynamic_amplification_factor: None,
         fatigue: None,
         adaptive_history: Vec::new(),
         max_temp_c: None,
@@ -1155,6 +1160,7 @@ pub fn audit_thermal(
         max_green_strain: None,
         harmonic_peak_freq_hz: None,
         harmonic_peak_q: None,
+        dynamic_amplification_factor: None,
         fatigue: None,
         adaptive_history: Vec::new(),
         max_temp_c: Some(th.max_temp_c),
@@ -1293,6 +1299,7 @@ pub fn audit_modal(
         max_green_strain: None,
         harmonic_peak_freq_hz: None,
         harmonic_peak_q: None,
+        dynamic_amplification_factor: None,
         fatigue: None,
         adaptive_history: Vec::new(),
         max_temp_c: None,
@@ -1365,6 +1372,7 @@ pub fn audit_harmonic(model_name: &str, hm: &HarmonicResult) -> EngineeringAudit
         max_green_strain: None,
         harmonic_peak_freq_hz: Some(hm.peak_freq_hz),
         harmonic_peak_q: Some(hm.peak_amplification_q),
+        dynamic_amplification_factor: None,
         fatigue: None,
         adaptive_history: Vec::new(),
         max_temp_c: None,
@@ -1445,6 +1453,7 @@ pub fn audit_transient_dynamic(
         max_green_strain: None,
         harmonic_peak_freq_hz: None,
         harmonic_peak_q: None,
+        dynamic_amplification_factor: Some(td.daf),
         fatigue: None,
         adaptive_history: Vec::new(),
         max_temp_c: None,
@@ -1542,6 +1551,7 @@ pub fn audit_random_vibration(
         max_green_strain: None,
         harmonic_peak_freq_hz: rv.modal_participation.first().map(|m| m.freq_hz),
         harmonic_peak_q: Some(0.5 / rv.damping_ratio.max(1e-4)),
+        dynamic_amplification_factor: None,
         fatigue: None,
         adaptive_history: Vec::new(),
         max_temp_c: None,
@@ -1709,6 +1719,7 @@ pub fn audit_response_spectrum(
         max_green_strain: None,
         harmonic_peak_freq_hz: None,
         harmonic_peak_q: None,
+        dynamic_amplification_factor: None,
         fatigue: None,
         adaptive_history: Vec::new(),
         max_temp_c: None,

@@ -743,6 +743,19 @@ pub fn transient_dynamic_result_to_json(
         JsonValue::Number(round6(td.peak_displacement_m * 1e3)),
     );
     m.insert(
+        "static_displacement_mm".into(),
+        JsonValue::Number(round6(td.static_displacement_m * 1e3)),
+    );
+    m.insert("daf".into(), JsonValue::Number(round4(td.daf)));
+    m.insert(
+        "rayleigh_alpha_m".into(),
+        JsonValue::Number(round6(td.rayleigh_alpha_m)),
+    );
+    m.insert(
+        "rayleigh_beta_k".into(),
+        JsonValue::Number(round6(td.rayleigh_beta_k)),
+    );
+    m.insert(
         "peak_von_mises_mpa".into(),
         JsonValue::Number(round4(td.peak_von_mises_pa * 1e-6)),
     );
@@ -766,10 +779,38 @@ pub fn transient_dynamic_result_to_json(
                 "probe_displacement_mm".into(),
                 JsonValue::Number(round6(s.probe_displacement_m * 1e3)),
             );
+            sm.insert(
+                "kinetic_energy_j".into(),
+                JsonValue::Number(round6(s.kinetic_energy_j)),
+            );
+            sm.insert(
+                "strain_energy_j".into(),
+                JsonValue::Number(round6(s.strain_energy_j)),
+            );
+            sm.insert(
+                "total_energy_j".into(),
+                JsonValue::Number(round6(s.total_energy_j)),
+            );
             JsonValue::Object(sm)
         })
         .collect();
     m.insert("time_history".into(), JsonValue::Array(hist));
+    let mut ts_sum = BTreeMap::new();
+    ts_sum.insert(
+        "waveform".into(),
+        JsonValue::String(td.load_profile_name.clone()),
+    );
+    ts_sum.insert("dt_s".into(), JsonValue::Number(round6(td.dt_s)));
+    ts_sum.insert("daf".into(), JsonValue::Number(round4(td.daf)));
+    ts_sum.insert(
+        "peak_time_s".into(),
+        JsonValue::Number(round6(td.peak_time_s)),
+    );
+    ts_sum.insert(
+        "peak_displacement_mm".into(),
+        JsonValue::Number(round6(td.peak_displacement_m * 1e3)),
+    );
+    m.insert("transient_structural".into(), JsonValue::Object(ts_sum));
     m.insert("solver".into(), JsonValue::String(td.solver_name.clone()));
     m.insert("solve_time_ms".into(), JsonValue::Number(round4(td.solve_time_ms)));
     JsonValue::Object(m)
