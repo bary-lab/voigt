@@ -9,7 +9,7 @@ use crate::export::{
     electro_thermal_summary_json, fatigue_summary_json, fracture_result_to_json,
     hertz_result_to_json, hyperelastic_summary_json, laminate_audit_to_json,
     param_optimize_summary_json, port_stiffness_summary_json, psd_fatigue_summary_json,
-    response_spectrum_summary_json,
+    response_spectrum_summary_json, thermal_shock_summary_json,
 };
 use crate::geometry::NamedHole;
 use crate::harmonic::{FatigueResult, FractureResult, HarmonicResult, HertzResult, evaluate_fatigue};
@@ -25,7 +25,7 @@ use crate::structural::{
     AnchorReaction, LoadcaseEnvelopeResult, PortStiffnessResult, StaticResult,
     StressLinearizationResult,
 };
-use crate::thermal::{DarcyResult, ElectroThermalResult, ThermalResult};
+use crate::thermal::{DarcyResult, ElectroThermalResult, ThermalResult, ThermalShockResult};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuditVerdict {
@@ -162,6 +162,7 @@ pub struct EngineeringAudit {
     pub darcy_seepage: Option<Box<DarcyResult>>,
     pub param_optimize: Option<Box<ParamOptResult>>,
     pub psd_fatigue: Option<Box<PsdFatigueResult>>,
+    pub thermal_shock: Option<Box<ThermalShockResult>>,
     pub modal_mass_ratios_xyz: Option<[f64; 3]>,
     pub response_spectrum: Option<Box<ResponseSpectrumResult>>,
     pub hotspots: Vec<HotspotInfo>,
@@ -213,6 +214,7 @@ impl EngineeringAudit {
             darcy_seepage: None,
             param_optimize: None,
             psd_fatigue: None,
+            thermal_shock: None,
             modal_mass_ratios_xyz: None,
             response_spectrum: None,
             hotspots: Vec::new(),
@@ -343,6 +345,9 @@ impl EngineeringAudit {
         if let Some(ref pf) = self.psd_fatigue {
             j_val(&mut m, "psd_fatigue", psd_fatigue_summary_json(pf));
         }
+        if let Some(ref ts) = self.thermal_shock {
+            j_val(&mut m, "thermal_shock", thermal_shock_summary_json(ts));
+        }
         if let Some(mr) = self.modal_mass_ratios_xyz {
             j_val(&mut m, "cumulative_modal_mass_ratios_xyz", JsonValue::Array(mr.iter().map(|&v| JsonValue::Number(r4(v))).collect()));
         }
@@ -466,6 +471,50 @@ pub fn audit_executed_simulation(exec: &ExecutedSimulation) -> EngineeringAudit 
                 _ => 2.0,
             };
             audit_thermal(&exec.spec.name, &exec.mesh, &exec.material, th, Some(st), target)
+        }
+        SimulationOutcome::ThermalShock(ts) => {
+            let target = match exec.spec.solve {
+                SolveSpec::ThermalShock { target_fos, .. } => target_fos,
+                _ => 1.5,
+            };
+            let mut a = audit_static(
+                &exec.spec.name,
+                &exec.mesh,
+                &exec.material,
+                &ts.peak_static,
+                target,
+            );
+            a.analysis = "transient_thermal_shock".into();
+            a.max_temp_c = Some(ts.peak_thermal.max_temp_c.max(ts.initial_temp_c));
+            a.thermal_margin_c =
+                Some(exec.material.max_service_temp_c - ts.peak_thermal.max_temp_c);
+            if ts.min_safety_factor < target || ts.shock_amplification > 1.5 {
+                let is_fail = ts.min_safety_factor < 1.0;
+                if is_fail {
+                    a.verdict = AuditVerdict::Fail;
+                    a.score_0_100 = a.score_0_100.min(25);
+                } else if a.verdict == AuditVerdict::Pass && ts.min_safety_factor < target {
+                    a.verdict = AuditVerdict::Warning;
+                    a.score_0_100 = a.score_0_100.min(65);
+                }
+                prepend_rec(
+                    &mut a.recommendations,
+                    "THERMAL_SHOCK_RISK",
+                    if is_fail { "CRITICAL" } else { "RECOMMENDED" },
+                    format!(
+                        "Transient thermal shock peak {:.1} MPa @ t={:.2}s (FoS {:.2}x, amp {:.2}x, grad {:.1} C/mm, Bi={:.2})",
+                        ts.peak_von_mises_pa * 1e-6,
+                        ts.critical_time_s,
+                        ts.min_safety_factor,
+                        ts.shock_amplification,
+                        ts.max_temp_gradient_c_per_mm,
+                        ts.biot_number
+                    ),
+                    "Reduce quench rate / heat transfer coefficient h, lower section thickness L_c to cut Biot number, or switch to higher k/(E*alpha) alloy (e.g. Copper/Al or low-CTE Ti/Invar).".into(),
+                );
+            }
+            a.thermal_shock = Some(ts.clone());
+            a
         }
         SimulationOutcome::ElectroThermal(et) => {
             let target = match exec.spec.solve {
@@ -1992,6 +2041,7 @@ fn outcome_mass_kg(exec: &ExecutedSimulation) -> f64 {
         SimulationOutcome::Plastic(pl) => pl.static_result.total_mass_kg,
         SimulationOutcome::Creep(cr) => cr.static_result.total_mass_kg,
         SimulationOutcome::ThermoElastic(_, st) => st.total_mass_kg,
+        SimulationOutcome::ThermalShock(ts) => ts.peak_static.total_mass_kg,
         SimulationOutcome::ElectroThermal(et) => et
             .static_result
             .as_ref()

@@ -2,7 +2,8 @@ use crate::parallel::Timer;
 
 use crate::amg::AmgPreconditioner;
 use crate::element::{
-    element_electric_field_and_joule, element_scalar_volumetric_load, element_thermal_matrices,
+    compute_max_scalar_gradient, element_electric_field_and_joule, element_scalar_volumetric_load,
+    element_thermal_matrices, element_thermal_matrices_aniso,
 };
 use crate::error::{Result, VoigtError};
 use crate::material::Material;
@@ -13,7 +14,10 @@ use crate::sparse::{
     CsrMatrix, Ic0Preconditioner, JacobiPreconditioner, PcgConfig, SkylineLdlt, TripletBuilder,
     pcg_solve,
 };
-use crate::structural::{StaticProblem, StaticResult, StructuralLoad, solve_static};
+use crate::structural::{
+    LoadcaseSpec, NodeConstraint, StaticProblem, StaticResult, StructuralLoad, solve_static,
+    solve_static_loadcases,
+};
 
 /// Stefan-Boltzmann physical constant sigma [W / (m^2 * K^4)].
 pub const STEFAN_BOLTZMANN: f64 = 5.670_374_419e-8;
@@ -82,6 +86,8 @@ pub struct ThermalResult {
     pub max_temp_node: usize,
     pub max_temp_pos: Vec3,
     pub total_heat_in_w: f64,
+    /// Exact total heat conducted through the solid (sum of positive nodal thermal reactions K*T) [W].
+    pub total_heat_conducted_w: f64,
     pub total_heat_convected_w: f64,
     pub total_heat_radiated_w: f64,
     pub assembly_time_ms: f64,
@@ -116,6 +122,7 @@ struct AssembledThermal {
 
 struct ThermalSolveMeta {
     total_heat_in: f64,
+    total_heat_conducted: f64,
     assembly_time_ms: f64,
     solve_time_ms: f64,
     iterations: usize,
@@ -142,9 +149,9 @@ fn assemble_thermal_system(
         for ei in lo..hi {
             let elem = &mesh.elements[ei];
             let mat_e = mesh.material_for_element(ei, &problem.material);
-            let k_cond = mat_e.thermal_conductivity;
+            let k_tensor = mat_e.thermal_conductivity_tensor();
             let rho_cp = mat_e.density * mat_e.specific_heat;
-            let (ke, ce, vol) = element_thermal_matrices(elem, &mesh.nodes, k_cond, rho_cp)?;
+            let (ke, ce, vol) = element_thermal_matrices_aniso(elem, &mesh.nodes, &k_tensor, rho_cp)?;
             vol_per_elem.push(vol);
             let en = elem.nodes();
             let m = en.len();
@@ -615,6 +622,7 @@ fn build_thermal_result(
         max_temp_node: max_node,
         max_temp_pos: mesh.nodes[max_node],
         total_heat_in_w: meta.total_heat_in,
+        total_heat_conducted_w: meta.total_heat_conducted,
         total_heat_convected_w: q_conv,
         total_heat_radiated_w: q_rad,
         assembly_time_ms: meta.assembly_time_ms,
@@ -652,6 +660,7 @@ pub fn solve_thermal_steady(
     }
 
     if !has_rad {
+        let k_orig = k.clone();
         k.apply_dirichlet(&mut rhs, &fixed_pairs);
         let assembly_time_ms = t0.elapsed_ms();
 
@@ -668,6 +677,8 @@ pub fn solve_thermal_steady(
             problem.pcg_max_iters,
         )?;
         let solve_time_ms = t1.elapsed_ms();
+        let q_nodal = k_orig.mul_vec(&temps);
+        let total_heat_conducted: f64 = q_nodal.iter().copied().filter(|&v| v > 0.0).sum();
 
         return Ok(build_thermal_result(
             mesh,
@@ -675,6 +686,7 @@ pub fn solve_thermal_steady(
             temps,
             ThermalSolveMeta {
                 total_heat_in,
+                total_heat_conducted,
                 assembly_time_ms,
                 solve_time_ms,
                 iterations: iters,
@@ -789,12 +801,15 @@ pub fn solve_thermal_steady(
     }
     let solve_time_ms = t1.elapsed_ms();
 
+    let q_nodal = k.mul_vec(&temps);
+    let total_heat_conducted: f64 = q_nodal.iter().copied().filter(|&v| v > 0.0).sum();
     Ok(build_thermal_result(
         mesh,
         problem,
         temps,
         ThermalSolveMeta {
             total_heat_in,
+            total_heat_conducted,
             assembly_time_ms,
             solve_time_ms,
             iterations: total_iters,
@@ -813,6 +828,20 @@ pub fn solve_thermal_transient(
     num_steps: usize,
     theta: f64,
 ) -> Result<TransientThermalResult> {
+    let (res, _) = solve_thermal_transient_inner(mesh, problem, initial_temp_c, dt_s, num_steps, theta, false)?;
+    Ok(res)
+}
+
+#[inline(never)]
+fn solve_thermal_transient_inner(
+    mesh: &VolumeMesh,
+    problem: &ThermalProblem,
+    initial_temp_c: f64,
+    dt_s: f64,
+    num_steps: usize,
+    theta: f64,
+    capture_snapshots: bool,
+) -> Result<(TransientThermalResult, Vec<Vec<f64>>)> {
     if !(dt_s.is_finite() && dt_s > 0.0) || num_steps == 0 {
         return Err(VoigtError::inv("Transient thermal requires dt_s > 0 and num_steps >= 1"));
     }
@@ -866,6 +895,11 @@ pub fn solve_thermal_transient(
         max_temp_c: initial_temp_c,
         avg_temp_c: initial_temp_c,
     });
+    let mut snapshots = if capture_snapshots {
+        Vec::with_capacity(num_steps)
+    } else {
+        Vec::new()
+    };
 
     let mut total_iters = 0usize;
     let mut last_res = 0.0;
@@ -950,8 +984,13 @@ pub fn solve_thermal_transient(
             max_temp_c: max_t,
             avg_temp_c: sum_t / temps.len().max(1) as f64,
         });
+        if capture_snapshots {
+            snapshots.push(temps.clone());
+        }
     }
     let solve_time_ms = t1.elapsed_ms();
+    let q_nodal = k.mul_vec(&temps);
+    let total_heat_conducted: f64 = q_nodal.iter().copied().filter(|&v| v > 0.0).sum();
 
     let final_result = build_thermal_result(
         mesh,
@@ -959,15 +998,302 @@ pub fn solve_thermal_transient(
         temps,
         ThermalSolveMeta {
             total_heat_in,
+            total_heat_conducted,
             assembly_time_ms,
             solve_time_ms,
             iterations: total_iters,
             relative_residual: last_res,
         },
     );
-    Ok(TransientThermalResult {
-        final_result,
-        history,
+    Ok((
+        TransientThermalResult {
+            final_result,
+            history,
+        },
+        snapshots,
+    ))
+}
+
+/// Per-time-step summary of a 3D Transient Thermal Shock coupled simulation.
+#[derive(Debug, Clone)]
+pub struct ThermalShockStep {
+    pub time_s: f64,
+    pub min_temp_c: f64,
+    pub max_temp_c: f64,
+    pub max_temp_grad_c_per_mm: f64,
+    pub max_von_mises_pa: f64,
+    pub max_principal_pa: f64,
+    pub max_disp_m: f64,
+}
+
+/// Complete specification for 3D Transient Thermal Shock thermo-elastic coupling.
+#[derive(Debug, Clone)]
+pub struct ThermalShockProblem {
+    pub thermal: ThermalProblem,
+    pub structural: StaticProblem,
+    pub initial_temp_c: f64,
+    pub ref_temp_c: f64,
+    pub duration_s: f64,
+    pub num_steps: usize,
+    /// Theta-method time integration parameter (`1.0` = L-stable Backward Euler default, `0.5` = Crank-Nicolson).
+    pub theta: f64,
+}
+
+impl ThermalShockProblem {
+    pub fn new(
+        material: Material,
+        initial_temp_c: f64,
+        ref_temp_c: f64,
+        duration_s: f64,
+        num_steps: usize,
+    ) -> Self {
+        Self {
+            thermal: ThermalProblem::new(material.clone()),
+            structural: StaticProblem::new(material),
+            initial_temp_c,
+            ref_temp_c,
+            duration_s,
+            num_steps: num_steps.max(1),
+            theta: 1.0,
+        }
+    }
+}
+
+/// Complete results of a 3D Transient Thermal Shock thermo-elastic analysis.
+#[derive(Debug, Clone)]
+pub struct ThermalShockResult {
+    pub peak_thermal: ThermalResult,
+    pub peak_static: StaticResult,
+    pub final_thermal: ThermalResult,
+    pub final_static: StaticResult,
+    pub initial_temp_c: f64,
+    pub ref_temp_c: f64,
+    pub duration_s: f64,
+    pub critical_time_s: f64,
+    pub critical_step: usize,
+    pub peak_von_mises_pa: f64,
+    pub final_von_mises_pa: f64,
+    pub shock_amplification: f64,
+    pub max_temp_gradient_c_per_mm: f64,
+    pub biot_number: f64,
+    pub min_safety_factor: f64,
+    pub time_history: Vec<ThermalShockStep>,
+    pub total_time_ms: f64,
+}
+
+/// Build 6-DOF isostatic 3-2-1 rigid-body pinning on three non-collinear nodes so an otherwise
+/// unconstrained solid can expand freely with zero artificial thermal stress while staying SPD.
+fn add_isostatic_321_pins(mesh: &VolumeMesh, constraints: &mut Vec<NodeConstraint>) {
+    if mesh.num_nodes() < 3 {
+        return;
+    }
+    let n0 = 0usize;
+    let p0 = mesh.nodes[n0];
+    let mut n1 = 1usize;
+    let mut best_d2 = -1.0_f64;
+    for (i, &p) in mesh.nodes.iter().enumerate() {
+        let d2 = (p - p0).norm_sq();
+        if d2 > best_d2 {
+            best_d2 = d2;
+            n1 = i;
+        }
+    }
+    let v1 = mesh.nodes[n1] - p0;
+    let a1 = if v1.x.abs() >= v1.y.abs() && v1.x.abs() >= v1.z.abs() {
+        0usize
+    } else if v1.y.abs() >= v1.z.abs() {
+        1usize
+    } else {
+        2usize
+    };
+    let rem = [(a1 + 1) % 3, (a1 + 2) % 3];
+    let mut n2 = 0usize;
+    let mut best_area2 = -1.0_f64;
+    for (i, &p) in mesh.nodes.iter().enumerate() {
+        let cr = v1.cross(p - p0);
+        let a2 = cr.norm_sq();
+        if a2 > best_area2 {
+            best_area2 = a2;
+            n2 = i;
+        }
+    }
+    let v2 = mesh.nodes[n2] - p0;
+    let v2_arr = v2.to_array();
+    let pin2_axis = if v2_arr[rem[0]].abs() >= v2_arr[rem[1]].abs() {
+        rem[1]
+    } else {
+        rem[0]
+    };
+    let mut m1 = [false; 3];
+    m1[rem[0]] = true;
+    m1[rem[1]] = true;
+    let mut m2 = [false; 3];
+    m2[pin2_axis] = true;
+    constraints.push(NodeConstraint::fixed_all(n0));
+    constraints.push(NodeConstraint {
+        node: n1,
+        mask: m1,
+        values: [0.0; 3],
+    });
+    constraints.push(NodeConstraint {
+        node: n2,
+        mask: m2,
+        values: [0.0; 3],
+    });
+}
+
+/// Solve 3D Transient Thermal Shock thermo-elastic coupling:
+/// 1. Advances 3D transient heat conduction `T(x, t_k)` with orthotropic `k_xyz` support.
+/// 2. Reuses a SINGLE pre-factored elastic stiffness solver (`PreparedLinearSolver` via `solve_static_loadcases`)
+///    to evaluate full 3D thermal stress at every transient time step.
+/// 3. Tracks peak shock stress, critical instant `t_crit`, shock amplification factor, max spatial
+///    temperature gradient `||grad T||` [degC/mm], and Biot number `Bi = h * L_c / k`.
+#[inline(never)]
+pub fn solve_thermal_shock(
+    mesh: &VolumeMesh,
+    problem: &ThermalShockProblem,
+) -> Result<ThermalShockResult> {
+    if !(problem.duration_s.is_finite() && problem.duration_s > 0.0) || problem.num_steps == 0 {
+        return Err(VoigtError::inv(
+            "Thermal shock requires duration_s > 0 and num_steps >= 1",
+        ));
+    }
+    let t_start = Timer::now();
+    let dt_s = problem.duration_s / problem.num_steps as f64;
+    let (tr_res, snapshots) = solve_thermal_transient_inner(
+        mesh,
+        &problem.thermal,
+        problem.initial_temp_c,
+        dt_s,
+        problem.num_steps,
+        problem.theta,
+        true,
+    )?;
+
+    let mut st_prob = problem.structural.clone();
+    if st_prob.constraints.is_empty() && st_prob.foundations.is_empty() {
+        add_isostatic_321_pins(mesh, &mut st_prob.constraints);
+    }
+
+    let step_loadcases: Vec<LoadcaseSpec> = snapshots
+        .iter()
+        .enumerate()
+        .map(|(i, temps)| LoadcaseSpec {
+            name: format!("step_{}", i + 1),
+            loads: vec![StructuralLoad::ThermalField {
+                nodal_temp_c: temps.clone(),
+                ref_temp_c: problem.ref_temp_c,
+            }],
+            prescribed_displacements: Vec::new(),
+        })
+        .collect();
+
+    let env = solve_static_loadcases(mesh, &st_prob, &step_loadcases)?;
+    let n_steps = env.cases.len();
+    let mut time_history = Vec::with_capacity(n_steps);
+    let mut max_grad_all = 0.0_f64;
+
+    for (i, (case, temps)) in env.cases.iter().zip(snapshots.iter()).enumerate() {
+        let h = &tr_res.history[i + 1];
+        let grad_mm = compute_max_scalar_gradient(mesh, temps) * 1e-3;
+        max_grad_all = max_grad_all.max(grad_mm);
+        time_history.push(ThermalShockStep {
+            time_s: h.time_s,
+            min_temp_c: h.min_temp_c,
+            max_temp_c: h.max_temp_c,
+            max_temp_grad_c_per_mm: grad_mm,
+            max_von_mises_pa: case.result.max_von_mises,
+            max_principal_pa: case.result.max_principal_stress,
+            max_disp_m: case.result.max_displacement,
+        });
+    }
+
+    let crit_idx = env.governing_loadcase_idx.min(n_steps.saturating_sub(1));
+    let peak_static = env.cases[crit_idx].result.clone();
+    let final_static = env.cases[n_steps - 1].result.clone();
+    let peak_temps = snapshots[crit_idx].clone();
+    let peak_thermal = build_thermal_result(
+        mesh,
+        &problem.thermal,
+        peak_temps,
+        ThermalSolveMeta {
+            total_heat_in: tr_res.final_result.total_heat_in_w,
+            total_heat_conducted: tr_res.final_result.total_heat_conducted_w,
+            assembly_time_ms: tr_res.final_result.assembly_time_ms,
+            solve_time_ms: tr_res.final_result.solve_time_ms,
+            iterations: tr_res.final_result.iterations,
+            relative_residual: tr_res.final_result.relative_residual,
+        },
+    );
+
+    // Compute Biot number Bi = h * L_c / k with L_c = V / A_conv (or V / A_surf)
+    let mut h_max = 0.0_f64;
+    let mut conv_area = 0.0_f64;
+    for bc in &problem.thermal.bcs {
+        if let ThermalBC::Convection {
+            face_indices,
+            h_w_m2k,
+            ..
+        } = bc
+        {
+            if *h_w_m2k > 0.0 && !face_indices.is_empty() {
+                h_max = h_max.max(*h_w_m2k);
+                for &fi in face_indices {
+                    if let Some(f) = mesh.surface_faces.get(fi) {
+                        conv_area += f.area;
+                    }
+                }
+            }
+        }
+    }
+    let total_surf_area: f64 = mesh.surface_faces.iter().map(|f| f.area).sum();
+    let lc = peak_static.total_volume
+        / (if conv_area > 1e-18 {
+            conv_area
+        } else {
+            total_surf_area.max(1e-18)
+        });
+    let k_min = problem
+        .thermal
+        .material
+        .thermal_conductivity_xyz
+        .map(|k| k[0].min(k[1]).min(k[2]))
+        .unwrap_or(problem.thermal.material.thermal_conductivity)
+        .max(1e-9);
+    let biot_number = if h_max > 0.0 {
+        h_max * lc / k_min
+    } else {
+        1.0e4
+    };
+
+    let peak_vm = peak_static.max_von_mises;
+    let final_vm = final_static.max_von_mises;
+    let shock_amplification = if final_vm > 1.0 {
+        (peak_vm / final_vm).min(999.0)
+    } else if peak_vm > 1.0 {
+        999.0
+    } else {
+        1.0
+    };
+
+    Ok(ThermalShockResult {
+        peak_thermal,
+        min_safety_factor: peak_static.min_safety_factor,
+        peak_static,
+        final_thermal: tr_res.final_result,
+        final_static,
+        initial_temp_c: problem.initial_temp_c,
+        ref_temp_c: problem.ref_temp_c,
+        duration_s: problem.duration_s,
+        critical_time_s: time_history[crit_idx].time_s,
+        critical_step: crit_idx + 1,
+        peak_von_mises_pa: peak_vm,
+        final_von_mises_pa: final_vm,
+        shock_amplification,
+        max_temp_gradient_c_per_mm: max_grad_all,
+        biot_number,
+        time_history,
+        total_time_ms: t_start.elapsed_ms(),
     })
 }
 

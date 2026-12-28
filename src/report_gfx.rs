@@ -1673,6 +1673,7 @@ fn scalar_thermal_stub(
         max_temp_node: 0,
         max_temp_pos: pos,
         total_heat_in_w: 0.0,
+        total_heat_conducted_w: 0.0,
         total_heat_convected_w: 0.0,
         total_heat_radiated_w: 0.0,
         assembly_time_ms: 0.0,
@@ -1825,6 +1826,15 @@ pub fn render_executed_png(
         SimulationOutcome::ThermoElastic(th, st) => {
             render_thermal_coupled_png(path, &name, &exec.mesh, &exec.material, th, st, view)
         }
+        SimulationOutcome::ThermalShock(ts) => render_thermal_coupled_png(
+            path,
+            &format!("{name} (THERMAL SHOCK @ {:.2}s)", ts.critical_time_s),
+            &exec.mesh,
+            &exec.material,
+            &ts.peak_thermal,
+            &ts.peak_static,
+            view,
+        ),
         SimulationOutcome::ElectroThermal(et) => {
             if let Some(ref st) = et.static_result {
                 render_thermal_coupled_png(

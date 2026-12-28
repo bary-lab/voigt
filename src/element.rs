@@ -693,13 +693,32 @@ pub fn element_centrifugal_load(
     }
 }
 
-/// Compute element scalar thermal conductivity matrix K_th and capacitance matrix C_th (1 DOF per node).
+/// Compute element scalar thermal conductivity matrix K_th and capacitance matrix C_th (1 DOF per node)
+/// with isotropic conductivity `k_cond`.
 pub fn element_thermal_matrices(
     elem: &Element,
     nodes: &[Vec3],
     k_cond: f64,
     rho_cp: f64,
 ) -> Result<(Vec<f64>, Vec<f64>, f64)> {
+    let k_iso = [[k_cond, 0.0, 0.0], [0.0, k_cond, 0.0], [0.0, 0.0, k_cond]];
+    element_thermal_matrices_aniso(elem, nodes, &k_iso, rho_cp)
+}
+
+/// Compute element scalar thermal conductivity matrix K_th = int B^T K B dV and capacitance matrix C_th
+/// with full 3x3 symmetric orthotropic/rotated conductivity tensor `k_tensor` [W/(m*K)].
+pub fn element_thermal_matrices_aniso(
+    elem: &Element,
+    nodes: &[Vec3],
+    k_tensor: &[[f64; 3]; 3],
+    rho_cp: f64,
+) -> Result<(Vec<f64>, Vec<f64>, f64)> {
+    let gkg = |ga: [f64; 3], gb: [f64; 3]| -> f64 {
+        let kb0 = k_tensor[0][0] * gb[0] + k_tensor[0][1] * gb[1] + k_tensor[0][2] * gb[2];
+        let kb1 = k_tensor[1][0] * gb[0] + k_tensor[1][1] * gb[1] + k_tensor[1][2] * gb[2];
+        let kb2 = k_tensor[2][0] * gb[0] + k_tensor[2][1] * gb[1] + k_tensor[2][2] * gb[2];
+        ga[0] * kb0 + ga[1] * kb1 + ga[2] * kb2
+    };
     match *elem {
         Element::Tet4(n) => {
             let p = [nodes[n[0]], nodes[n[1]], nodes[n[2]], nodes[n[3]]];
@@ -725,10 +744,7 @@ pub fn element_thermal_matrices(
             let cap = rho_cp * vol;
             for a in 0..4 {
                 for b in 0..4 {
-                    let dot = grads[a][0] * grads[b][0]
-                        + grads[a][1] * grads[b][1]
-                        + grads[a][2] * grads[b][2];
-                    kth[a * 4 + b] = k_cond * vol * dot;
+                    kth[a * 4 + b] = vol * gkg(grads[a], grads[b]);
                     cth[a * 4 + b] = if a == b { cap / 10.0 } else { cap / 20.0 };
                 }
             }
@@ -755,10 +771,7 @@ pub fn element_thermal_matrices(
                 }
                 for a in 0..10 {
                     for b in 0..10 {
-                        let dot = grads[a][0] * grads[b][0]
-                            + grads[a][1] * grads[b][1]
-                            + grads[a][2] * grads[b][2];
-                        kth[a * 10 + b] += k_cond * wt * dot;
+                        kth[a * 10 + b] += wt * gkg(grads[a], grads[b]);
                         cth[a * 10 + b] += rho_cp * wt * sf[a] * sf[b];
                     }
                 }
@@ -789,10 +802,7 @@ pub fn element_thermal_matrices(
                         }
                         for a in 0..8 {
                             for b in 0..8 {
-                                let dot = grads[a][0] * grads[b][0]
-                                    + grads[a][1] * grads[b][1]
-                                    + grads[a][2] * grads[b][2];
-                                kth[a * 8 + b] += k_cond * det * dot;
+                                kth[a * 8 + b] += det * gkg(grads[a], grads[b]);
                                 cth[a * 8 + b] += rho_cp * det * sf[a] * sf[b];
                             }
                         }
@@ -802,6 +812,86 @@ pub fn element_thermal_matrices(
             Ok((kth, cth, vol))
         }
     }
+}
+
+/// Compute maximum spatial scalar gradient magnitude `max ||grad T||` [degC/m] across all elements.
+pub fn compute_max_scalar_gradient(mesh: &VolumeMesh, field: &[f64]) -> f64 {
+    let mut max_g = 0.0_f64;
+    for elem in &mesh.elements {
+        let g = match *elem {
+            Element::Tet4(n) => {
+                let p = [
+                    mesh.nodes[n[0]],
+                    mesh.nodes[n[1]],
+                    mesh.nodes[n[2]],
+                    mesh.nodes[n[3]],
+                ];
+                let dn = [
+                    [-1.0, -1.0, -1.0],
+                    [1.0, 0.0, 0.0],
+                    [0.0, 1.0, 0.0],
+                    [0.0, 0.0, 1.0],
+                ];
+                if let Some((j_inv, _)) = jacobian_from_dn(&p, &dn).inverse() {
+                    let mut gr = [0.0; 3];
+                    for i in 0..4 {
+                        let gi = j_inv.mul_vec(dn[i]);
+                        let ti = field[n[i]];
+                        gr[0] += gi[0] * ti;
+                        gr[1] += gi[1] * ti;
+                        gr[2] += gi[2] * ti;
+                    }
+                    (gr[0] * gr[0] + gr[1] * gr[1] + gr[2] * gr[2]).sqrt()
+                } else {
+                    0.0
+                }
+            }
+            Element::Tet10(n) => {
+                let p: [Vec3; 10] = std::array::from_fn(|i| mesh.nodes[n[i]]);
+                let (_, dn) = tet10_shape(0.25, 0.25, 0.25);
+                if let Some((j_inv, _)) = jacobian_from_dn(&p, &dn).inverse() {
+                    let mut gr = [0.0; 3];
+                    for i in 0..10 {
+                        let gi = j_inv.mul_vec(dn[i]);
+                        let ti = field[n[i]];
+                        gr[0] += gi[0] * ti;
+                        gr[1] += gi[1] * ti;
+                        gr[2] += gi[2] * ti;
+                    }
+                    (gr[0] * gr[0] + gr[1] * gr[1] + gr[2] * gr[2]).sqrt()
+                } else {
+                    0.0
+                }
+            }
+            Element::Hex8(n) => {
+                let p: [Vec3; 8] = std::array::from_fn(|i| mesh.nodes[n[i]]);
+                let mut emax = 0.0_f64;
+                for &xi in &GAUSS_2_PTS {
+                    for &eta in &GAUSS_2_PTS {
+                        for &zeta in &GAUSS_2_PTS {
+                            let (_, dn) = hex8_shape(xi, eta, zeta);
+                            if let Some((j_inv, _)) = jacobian_from_dn(&p, &dn).inverse() {
+                                let mut gr = [0.0; 3];
+                                for i in 0..8 {
+                                    let gi = j_inv.mul_vec(dn[i]);
+                                    let ti = field[n[i]];
+                                    gr[0] += gi[0] * ti;
+                                    gr[1] += gi[1] * ti;
+                                    gr[2] += gi[2] * ti;
+                                }
+                                emax = emax.max(
+                                    (gr[0] * gr[0] + gr[1] * gr[1] + gr[2] * gr[2]).sqrt(),
+                                );
+                            }
+                        }
+                    }
+                }
+                emax
+            }
+        };
+        max_g = max_g.max(g);
+    }
+    max_g
 }
 
 /// Consistent nodal scalar load vector `q_a = int_Omega N_a * q_vol dOmega` for uniform element source `q_vol`.

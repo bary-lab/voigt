@@ -188,8 +188,11 @@ pub struct Material {
     pub ultimate_strength: f64,
     /// Mass density rho [kg/m^3]
     pub density: f64,
-    /// Thermal conductivity k [W/(m*K)]
+    /// Thermal conductivity k [W/(m*K)] (isotropic scalar or longitudinal k1)
     pub thermal_conductivity: f64,
+    /// Optional 3D orthotropic principal thermal conductivities [kx, ky, kz] [W/(m*K)] in material frame.
+    /// `None` uses isotropic `thermal_conductivity` along all three axes.
+    pub thermal_conductivity_xyz: Option<[f64; 3]>,
     /// Electrical conductivity sigma_e [S/m] (room temperature)
     pub electrical_conductivity: f64,
     /// Specific heat capacity cp [J/(kg*K)]
@@ -224,6 +227,36 @@ impl Material {
         self
     }
 
+    /// Set 3D orthotropic principal thermal conductivities `[kx, ky, kz]` [W/(m*K)].
+    pub fn with_thermal_conductivity_xyz(mut self, k_xyz: [f64; 3]) -> Self {
+        self.thermal_conductivity = k_xyz[0];
+        self.thermal_conductivity_xyz = Some(k_xyz);
+        self
+    }
+
+    /// Return the 3x3 symmetric global thermal conductivity tensor `K = R * diag(kx, ky, kz) * R^T` [W/(m*K)].
+    pub fn thermal_conductivity_tensor(&self) -> [[f64; 3]; 3] {
+        let [kx, ky, kz] = self.thermal_conductivity_xyz.unwrap_or([
+            self.thermal_conductivity,
+            self.thermal_conductivity,
+            self.thermal_conductivity,
+        ]);
+        if self.orientation_deg == [0.0, 0.0, 0.0] || (kx == ky && ky == kz) {
+            return [[kx, 0.0, 0.0], [0.0, ky, 0.0], [0.0, 0.0, kz]];
+        }
+        let r = self.rotation_matrix();
+        let d = [kx, ky, kz];
+        let mut out = [[0.0; 3]; 3];
+        for i in 0..3 {
+            for j in 0..3 {
+                out[i][j] = r[i][0] * d[0] * r[j][0]
+                    + r[i][1] * d[1] * r[j][1]
+                    + r[i][2] * d[2] * r[j][2];
+            }
+        }
+        out
+    }
+
     pub fn validate(&self) -> Result<()> {
         if !(self.youngs_modulus.is_finite() && self.youngs_modulus > 0.0) {
             return Err(VoigtError::InvalidInput(format!(
@@ -251,6 +284,14 @@ impl Material {
                 "Material '{}' thermal conductivity must be positive finite",
                 self.id
             )));
+        }
+        if let Some(kxyz) = self.thermal_conductivity_xyz {
+            if kxyz.iter().any(|&v| !(v.is_finite() && v > 0.0)) {
+                return Err(VoigtError::InvalidInput(format!(
+                    "Material '{}' orthotropic thermal conductivities [kx,ky,kz] must be positive finite",
+                    self.id
+                )));
+            }
         }
         if let Some(ortho) = &self.orthotropic {
             ortho.validate(&self.id)?;
@@ -567,6 +608,11 @@ pub fn builtin_materials() -> Vec<Material> {
                     )
                 })
                 .unwrap_or((None, None));
+            let thermal_conductivity_xyz = match idx {
+                7 => Some([7.0, 0.7, 0.7]), // CFRP UD: high longitudinal fiber k1, low transverse k2=k3
+                8 => Some([6.5, 6.5, 0.8]), // CFRP Woven: high in-plane k1=k2, low through-thickness k3
+                _ => None,
+            };
             Material {
                 id: id.into(),
                 name: name.into(),
@@ -577,6 +623,7 @@ pub fn builtin_materials() -> Vec<Material> {
                 ultimate_strength: n[3],
                 density: n[4],
                 thermal_conductivity: n[5],
+                thermal_conductivity_xyz,
                 electrical_conductivity: n[6],
                 specific_heat: n[7],
                 thermal_expansion: n[8],

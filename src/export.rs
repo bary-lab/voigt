@@ -21,7 +21,7 @@ use crate::structural::{
     LoadcaseEnvelopeResult, PortStiffnessResult, StaticResult, StressLinearizationResult,
     SubmodelResult,
 };
-use crate::thermal::{DarcyResult, ElectroThermalResult, ThermalResult};
+use crate::thermal::{DarcyResult, ElectroThermalResult, ThermalResult, ThermalShockResult};
 use crate::topopt::TopOptResult;
 
 /// Named point/cell data bundle for VTK XML `.vtu` UnstructuredGrid export (ParaView native).
@@ -1641,6 +1641,33 @@ pub fn format_html_for_executed(exec: &ExecutedSimulation) -> String {
             );
             format_html_viewer(&exec.mesh, &th.temperatures_c, Some(&st.displacements), &meta)
         }
+        SimulationOutcome::ThermalShock(ts) => {
+            let vm = scale_slice(&ts.peak_static.nodal_von_mises, 1e-6);
+            render_static_html(
+                &exec.mesh,
+                title,
+                format!(
+                    "Transient Thermal Shock (t_crit={:.2}s, Bi={:.2})",
+                    ts.critical_time_s, ts.biot_number
+                ),
+                mat_id,
+                "Shock Von Mises",
+                "MPa",
+                &vm,
+                (ts.peak_von_mises_pa * 1e-6).max(1e-4),
+                &ts.peak_static,
+                Some(ts.min_safety_factor),
+                None,
+                Some((
+                    "Shock Amp / Grad".into(),
+                    format!(
+                        "{:.2}x | {:.1} C/mm",
+                        ts.shock_amplification, ts.max_temp_gradient_c_per_mm
+                    ),
+                )),
+                Some(build_thermal_shock_svg(ts)),
+            )
+        }
         SimulationOutcome::ElectroThermal(et) => {
             let th = &et.thermal_result;
             let disp_ref = et.static_result.as_ref().map(|s| s.displacements.as_slice());
@@ -2140,6 +2167,84 @@ fn build_param_opt_svg(po: &ParamOptResult) -> String {
     )
 }
 
+#[inline(never)]
+fn build_thermal_shock_svg(ts: &ThermalShockResult) -> String {
+    if ts.time_history.len() < 2 {
+        return String::new();
+    }
+    let t_max = ts.duration_s.max(1e-9);
+    let vm_max = ts.peak_von_mises_pa.max(1.0);
+    let norm: Vec<(f64, f64)> = ts
+        .time_history
+        .iter()
+        .map(|s| (s.time_s / t_max, s.max_von_mises_pa / vm_max))
+        .collect();
+    let pts = svg_polyline_norm(&norm, 62.0);
+    wrap_svg_card(
+        &format!("Thermal Shock Stress History (0..{t_max:.2} s)"),
+        88,
+        &format!(
+            "<polyline fill='none' stroke='#ef4444' stroke-width='2' points='{pts}'/>\
+            <text x='8' y='13' fill='#94a3b8' font-size='9'>Peak {:.1}MPa @ {:.2}s (Amp {:.2}x)</text>",
+            ts.peak_von_mises_pa * 1e-6,
+            ts.critical_time_s,
+            ts.shock_amplification
+        ),
+    )
+}
+
+/// Compact structured JSON summary for 3D Transient Thermal Shock thermo-elastic analysis.
+#[inline(never)]
+pub fn thermal_shock_summary_json(ts: &ThermalShockResult) -> JsonValue {
+    let mut m = BTreeMap::new();
+    j_r4(&mut m, "initial_temp_c", ts.initial_temp_c);
+    j_r4(&mut m, "ref_temp_c", ts.ref_temp_c);
+    j_r4(&mut m, "duration_s", ts.duration_s);
+    j_r4(&mut m, "critical_time_s", ts.critical_time_s);
+    j_num(&mut m, "critical_step", ts.critical_step as f64);
+    j_r4(&mut m, "peak_von_mises_mpa", ts.peak_von_mises_pa * 1e-6);
+    j_r4(&mut m, "final_von_mises_mpa", ts.final_von_mises_pa * 1e-6);
+    j_r4(&mut m, "shock_amplification", ts.shock_amplification);
+    j_r4(&mut m, "max_temp_gradient_c_per_mm", ts.max_temp_gradient_c_per_mm);
+    j_r4(&mut m, "biot_number", ts.biot_number);
+    j_r4(&mut m, "min_safety_factor", ts.min_safety_factor);
+    j_r6(&mut m, "peak_displacement_mm", ts.peak_static.max_displacement * 1e3);
+    j_r4(&mut m, "peak_temp_min_c", ts.peak_thermal.min_temp_c);
+    j_r4(&mut m, "peak_temp_max_c", ts.peak_thermal.max_temp_c);
+    let hist: Vec<JsonValue> = ts
+        .time_history
+        .iter()
+        .map(|s| {
+            let mut sm = BTreeMap::new();
+            j_r4(&mut sm, "time_s", s.time_s);
+            j_r4(&mut sm, "min_temp_c", s.min_temp_c);
+            j_r4(&mut sm, "max_temp_c", s.max_temp_c);
+            j_r4(&mut sm, "max_temp_grad_c_per_mm", s.max_temp_grad_c_per_mm);
+            j_r4(&mut sm, "max_von_mises_mpa", s.max_von_mises_pa * 1e-6);
+            j_r4(&mut sm, "max_principal_mpa", s.max_principal_pa * 1e-6);
+            JsonValue::Object(sm)
+        })
+        .collect();
+    j_val(&mut m, "time_history", JsonValue::Array(hist));
+    JsonValue::Object(m)
+}
+
+/// Full JSON report for 3D Transient Thermal Shock coupled analysis.
+#[inline(never)]
+pub fn thermal_shock_result_to_json(
+    model_name: &str,
+    mesh: &VolumeMesh,
+    mat: &Material,
+    ts: &ThermalShockResult,
+) -> JsonValue {
+    let mut m = report_header("transient_thermal_shock", model_name, Some(mat), Some(mesh));
+    j_r4(&mut m, "peak_von_mises_mpa", ts.peak_von_mises_pa * 1e-6);
+    j_r4(&mut m, "min_safety_factor", ts.min_safety_factor);
+    j_val(&mut m, "thermal_shock", thermal_shock_summary_json(ts));
+    j_r4(&mut m, "total_time_ms", ts.total_time_ms);
+    JsonValue::Object(m)
+}
+
 /// Compact structured JSON summary for 3D Electro-Thermal / Joule Heating.
 pub fn electro_thermal_summary_json(et: &ElectroThermalResult) -> JsonValue {
     let mut m = BTreeMap::new();
@@ -2500,6 +2605,9 @@ pub fn write_vtu_for_executed(path: &Path, exec: &ExecutedSimulation) -> Result<
         SimulationOutcome::Creep(cr) => (&exec.mesh, vtu_fields_from_creep(cr)),
         SimulationOutcome::Thermal(th) => (&exec.mesh, vtu_fields_from_thermal(th, None)),
         SimulationOutcome::ThermoElastic(th, st) => (&exec.mesh, vtu_fields_from_thermal(th, Some(st))),
+        SimulationOutcome::ThermalShock(ts) => {
+            (&exec.mesh, vtu_fields_from_thermal(&ts.peak_thermal, Some(&ts.peak_static)))
+        }
         SimulationOutcome::ElectroThermal(et) => (&exec.mesh, vtu_fields_from_electro_thermal(et)),
         SimulationOutcome::Modal(md) => (&exec.mesh, vtu_fields_from_modal(md)),
         SimulationOutcome::PrestressedModal(pm) => (&exec.mesh, vtu_fields_from_modal(&pm.prestressed_modal)),
@@ -2541,6 +2649,9 @@ pub fn executed_simulation_to_json(exec: &ExecutedSimulation) -> JsonValue {
         }
         SimulationOutcome::ThermoElastic(th, st) => {
             thermal_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, th, Some(st))
+        }
+        SimulationOutcome::ThermalShock(ts) => {
+            thermal_shock_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, ts)
         }
         SimulationOutcome::ElectroThermal(et) => {
             electro_thermal_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, et)

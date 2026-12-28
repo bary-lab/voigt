@@ -45,8 +45,9 @@ use crate::structural::{
 };
 use crate::thermal::{
     DarcyBC, DarcyProblem, DarcyResult, ElectricalBC, ElectroThermalProblem, ElectroThermalResult,
-    ThermalBC, ThermalProblem, ThermalResult, darcy_medium_permeability, solve_darcy_seepage,
-    solve_electro_thermal, solve_thermal_steady, solve_thermo_elastic,
+    ThermalBC, ThermalProblem, ThermalResult, ThermalShockProblem, ThermalShockResult,
+    darcy_medium_permeability, solve_darcy_seepage, solve_electro_thermal, solve_thermal_shock,
+    solve_thermal_steady, solve_thermo_elastic,
 };
 use crate::topopt::{TopOptConfig, TopOptResult, run_topology_optimization};
 
@@ -83,6 +84,15 @@ pub enum SolveSpec {
     ThermoElastic {
         ref_temp_c: f64,
         target_fos: f64,
+    },
+    ThermalShock {
+        duration_s: f64,
+        num_steps: usize,
+        initial_temp_c: f64,
+        ref_temp_c: f64,
+        theta: f64,
+        target_fos: f64,
+        k_xyz_override: Option<[f64; 3]>,
     },
     JouleHeating {
         ref_temp_c: f64,
@@ -362,6 +372,7 @@ pub struct SimulationSpec {
     pub surface_snap: bool,
     pub material_id: String,
     pub electrical_conductivity_override: Option<f64>,
+    pub thermal_conductivity_xyz_override: Option<[f64; 3]>,
     pub orientation_deg: [f64; 3],
     pub laminate: Option<LaminateSpec>,
     pub material_regions: Vec<MaterialRegionSpec>,
@@ -388,6 +399,7 @@ pub enum SimulationOutcome {
     Creep(Box<CreepResult>),
     Thermal(ThermalResult),
     ThermoElastic(ThermalResult, StaticResult),
+    ThermalShock(Box<ThermalShockResult>),
     ElectroThermal(Box<ElectroThermalResult>),
     Modal(ModalResult),
     PrestressedModal(Box<PrestressedModalResult>),
@@ -426,6 +438,7 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
     let mut surface_snap = true;
     let mut material_id = "Al6061_T6".to_string();
     let mut electrical_conductivity_override: Option<f64> = None;
+    let mut thermal_conductivity_xyz_override: Option<[f64; 3]> = None;
     let mut orientation_deg = [0.0; 3];
     let mut explicit_solve = false;
     let mut laminate: Option<LaminateSpec> = None;
@@ -579,6 +592,10 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
                 "electrical_conductivity" | "sigma_e" | "conductivity" => {
                     electrical_conductivity_override =
                         Some(parse_value_with_unit(val, line_no + 1)?);
+                }
+                "thermal_conductivity" | "k_xyz" | "k_ortho" => {
+                    let v = parse_vec3_expr(val, line_no + 1)?;
+                    thermal_conductivity_xyz_override = Some(v.to_array());
                 }
                 "adaptive" => {
                     adaptive = Some(parse_adaptive_args(val, line_no + 1)?);
@@ -924,6 +941,10 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
                     };
                     explicit_solve = true;
                 }
+                "thermal_shock" | "quench" => {
+                    solve = parse_thermal_shock_spec(&args, line_no + 1)?;
+                    explicit_solve = true;
+                }
                 "voltage" | "potential" | "volt" => {
                     let anchor = get_anchor(&args, line_no + 1)?;
                     let volts = req_arg_f64(&args, "volts|v|value", line_no + 1, "voltage() requires volts=...")?;
@@ -1136,6 +1157,7 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
         surface_snap,
         material_id,
         electrical_conductivity_override,
+        thermal_conductivity_xyz_override,
         orientation_deg,
         laminate,
         material_regions,
@@ -1270,6 +1292,16 @@ fn execute_spec_single(
     if let Some(sig_e) = spec.electrical_conductivity_override {
         material.electrical_conductivity = sig_e;
     }
+    if let Some(kxyz) = spec.thermal_conductivity_xyz_override {
+        material = material.with_thermal_conductivity_xyz(kxyz);
+    }
+    if let SolveSpec::ThermalShock {
+        k_xyz_override: Some(kxyz),
+        ..
+    } = spec.solve
+    {
+        material = material.with_thermal_conductivity_xyz(kxyz);
+    }
 
     let loaded = match &spec.geometry {
         GeometrySpec::BuiltinPart(name) => LoadedGeometry::Part(builtin_part(name)?, false),
@@ -1359,6 +1391,11 @@ fn execute_spec_single(
                     st.max_von_mises * 1e-6,
                     st.max_displacement * 1e3,
                 )),
+                SimulationOutcome::ThermalShock(ts) => Some((
+                    ts.peak_static.zz_error_pct,
+                    ts.peak_static.max_von_mises * 1e-6,
+                    ts.peak_static.max_displacement * 1e3,
+                )),
                 _ => None,
             };
             if let Some((eta, vm_mpa, disp_mm)) = metrics {
@@ -1428,6 +1465,7 @@ fn execute_spec_single(
                 env.cases.get(env.governing_loadcase_idx).map(|c| &c.result)
             }
             SimulationOutcome::ThermoElastic(_, st) => Some(st),
+        SimulationOutcome::ThermalShock(ts) => Some(&ts.peak_static),
             _ => None,
         };
         if let Some(global_res) = global_static_opt {
@@ -1598,6 +1636,7 @@ pub fn primary_static_result(outcome: &SimulationOutcome) -> Option<&StaticResul
         SimulationOutcome::Plastic(pl) => Some(&pl.static_result),
         SimulationOutcome::Creep(cr) => Some(&cr.static_result),
         SimulationOutcome::ThermoElastic(_, st) => Some(st),
+        SimulationOutcome::ThermalShock(ts) => Some(&ts.peak_static),
         SimulationOutcome::ElectroThermal(et) => et.static_result.as_ref(),
         SimulationOutcome::PrestressedModal(pm) => Some(&pm.preload_static),
         SimulationOutcome::TopOpt(tp) => Some(&tp.optimized_static),
@@ -1980,6 +2019,29 @@ fn run_solve_on_mesh(
             st_prob.loads = struct_loads;
             let (th, st) = solve_thermo_elastic(mesh, &th_prob, st_prob, *ref_temp_c)?;
             SimulationOutcome::ThermoElastic(th, st)
+        }
+        SolveSpec::ThermalShock {
+            duration_s,
+            num_steps,
+            initial_temp_c,
+            ref_temp_c,
+            theta,
+            ..
+        } => {
+            let mut prob = ThermalShockProblem::new(
+                material.clone(),
+                *initial_temp_c,
+                *ref_temp_c,
+                *duration_s,
+                *num_steps,
+            );
+            prob.theta = *theta;
+            prob.thermal.bcs = thermal_bcs;
+            prob.structural.constraints = constraints;
+            prob.structural.reaction_groups = reaction_groups;
+            prob.structural.foundations = foundations;
+            prob.structural.loads = struct_loads;
+            SimulationOutcome::ThermalShock(Box::new(solve_thermal_shock(mesh, &prob)?))
         }
         SolveSpec::JouleHeating { ref_temp_c, .. } => {
             let mut prob = ElectroThermalProblem::new(material.clone());
@@ -3150,6 +3212,7 @@ fn parse_solve_expr(val: &str, params: &[DslParam], line_no: usize) -> Result<So
                     target_fos: fos,
                 })
             }
+            "thermal_shock" | "quench" => parse_thermal_shock_spec(&map, line_no),
             "joule_heating" | "electro_thermal" | "joule" | "em_thermal" => {
                 let ref_t = opt_arg_f64(&map, "ref_temp|t_ref", line_no)?
                     .unwrap_or(25.0);
@@ -3352,6 +3415,37 @@ fn parse_hyperelastic_spec(
         steps: steps.max(1),
         target_fos: fos,
         constitutive,
+    })
+}
+
+#[inline(never)]
+fn parse_thermal_shock_spec(
+    map: &std::collections::BTreeMap<String, String>,
+    line_no: usize,
+) -> Result<SolveSpec> {
+    let duration_s = opt_arg_f64(map, "duration|time|t_end", line_no)?.unwrap_or(5.0);
+    let num_steps = opt_arg_f64(map, "steps|n", line_no)?.unwrap_or(20.0) as usize;
+    let initial_temp_c = opt_arg_f64(map, "initial_temp|t0|t_init", line_no)?.unwrap_or(200.0);
+    let ref_temp_c = opt_arg_f64(map, "ref_temp|t_ref", line_no)?.unwrap_or(initial_temp_c);
+    let theta = opt_arg_f64(map, "theta", line_no)?.unwrap_or(1.0);
+    let target_fos = opt_arg_f64(map, "safety_factor|fos", line_no)?.unwrap_or(1.5);
+    let kx = opt_arg_f64(map, "kx", line_no)?;
+    let ky = opt_arg_f64(map, "ky", line_no)?;
+    let kz = opt_arg_f64(map, "kz", line_no)?;
+    let k_xyz_override = if kx.is_some() || ky.is_some() || kz.is_some() {
+        let k0 = kx.or(ky).or(kz).unwrap_or(10.0);
+        Some([kx.unwrap_or(k0), ky.unwrap_or(k0), kz.unwrap_or(k0)])
+    } else {
+        None
+    };
+    Ok(SolveSpec::ThermalShock {
+        duration_s: duration_s.max(1e-6),
+        num_steps: num_steps.max(1),
+        initial_temp_c,
+        ref_temp_c,
+        theta: theta.clamp(0.5, 1.0),
+        target_fos,
+        k_xyz_override,
     })
 }
 
@@ -3855,6 +3949,7 @@ pub fn inspect_dsl(dsl_text: &str, _base_dir: Option<&Path>) -> Result<DslDiagno
         SolveSpec::Creep { .. } => "creep",
         SolveSpec::Thermal => "thermal",
         SolveSpec::ThermoElastic { .. } => "thermo_elastic",
+        SolveSpec::ThermalShock { .. } => "thermal_shock",
         SolveSpec::JouleHeating { .. } => "joule_heating",
         SolveSpec::Modal { .. } => "modal",
         SolveSpec::PrestressedModal { .. } => "prestressed_modal",

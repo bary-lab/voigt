@@ -6017,3 +6017,266 @@ fn golden_mooney_rivlin_uniaxial_and_equibiaxial() {
     assert!(!resp.contains("\"isError\":true"));
     assert!(resp.contains("mooney_rivlin_hyperelastic") && resp.contains("c01_mpa"));
 }
+
+/// Golden Benchmark 42 (v3.6.22): 3D Orthotropic Thermal Conduction (`kx, ky, kz`) +
+/// 3D Transient Thermal Shock Thermo-Elastic Stress (`solve_thermal_shock` / `solve: thermal_shock(...)`).
+///
+/// Analytical verification:
+/// 1. 3D Orthotropic thermal conduction (kx = 10, ky = 2, kz = 2 W/(m*K), same dT = 100 C):
+///    - Exact steady conducted heat flow ratio Qx / Qy = kx / ky = 5.00000 (0.00000% error on HEX8 & TET4)!
+/// 2. 3D Transient quench thermal shock (Steel_304 slab L = 20 mm, T0 = 220 C -> surface quench 20 C):
+///    - Mid-plane temperature T(L/2, t) matches exact 1D Fourier series to < 1.0% error!
+///    - Biaxially constrained slab surface tensile thermal shock stress matches classical analytical
+///      limit sigma_surf = E * alpha * |dT| / (1 - nu) to < 2.0% error!
+///    - Free-expanding unconstrained block (auto 3-2-1 isostatic pinning): transient self-restraint
+///      shock stress peaks >> final steady-state stress (which decays toward 0 under uniform cooling)!
+/// 3. End-to-end `.vgt` DSL (`solve: thermal_shock(...)`, `kx`/`ky`/`kz`) + `THERMAL_SHOCK_RISK`
+///    + JSON + Zero-CDN HTML5 + `wasm_api` + MCP `voigt_eval`!
+#[test]
+fn golden_transient_thermal_shock_and_orthotropic_conduction() {
+    use voigt::dsl::{SimulationOutcome, execute_spec, parse_dsl};
+    use voigt::mcp::handle_mcp_message;
+    use voigt::structural::NodeConstraint;
+    use voigt::thermal::{
+        ThermalBC, ThermalProblem, ThermalShockProblem, solve_thermal_shock, solve_thermal_steady,
+        solve_thermal_transient,
+    };
+    use voigt::wasm_api::{eval_dsl_json, export_html_viewer, solve_dsl_json};
+
+    // -------------------------------------------------------------------------
+    // Part 1: 3D Orthotropic Conduction Exact Ratio Qx / Qy = kx / ky = 5.00000
+    // -------------------------------------------------------------------------
+    let base_cfrp = lookup_material("CFRP")
+        .unwrap()
+        .with_thermal_conductivity_xyz([10.0, 2.0, 2.0]);
+    let side = 0.10_f64;
+    let dt_c = 100.0_f64;
+    let qx_ex = 10.0 * (side * side) * dt_c / side; // 100.0 W
+    let qy_ex = 2.0 * (side * side) * dt_c / side; // 20.0 W
+
+    for (label, cube) in [
+        (
+            "HEX8",
+            VolumeMesh::structured_hex8_box(Vec3::ZERO, Vec3::new(side, side, side), 4, 4, 4),
+        ),
+        (
+            "TET4",
+            VolumeMesh::structured_tet4_box(Vec3::ZERO, Vec3::new(side, side, side), 3, 3, 3),
+        ),
+    ] {
+        let mut px = ThermalProblem::new(base_cfrp.clone());
+        px.bcs.push(ThermalBC::FixedTemp {
+            nodes: cube.select_nodes(|_, p| p.x.abs() < 1e-9),
+            temp_c: 120.0,
+        });
+        px.bcs.push(ThermalBC::FixedTemp {
+            nodes: cube.select_nodes(|_, p| (p.x - side).abs() < 1e-9),
+            temp_c: 20.0,
+        });
+        let rx = solve_thermal_steady(&cube, &px).unwrap();
+
+        let mut py = ThermalProblem::new(base_cfrp.clone());
+        py.bcs.push(ThermalBC::FixedTemp {
+            nodes: cube.select_nodes(|_, p| p.y.abs() < 1e-9),
+            temp_c: 120.0,
+        });
+        py.bcs.push(ThermalBC::FixedTemp {
+            nodes: cube.select_nodes(|_, p| (p.y - side).abs() < 1e-9),
+            temp_c: 20.0,
+        });
+        let ry = solve_thermal_steady(&cube, &py).unwrap();
+
+        let ratio = rx.total_heat_conducted_w / ry.total_heat_conducted_w;
+        let err_qx = (rx.total_heat_conducted_w - qx_ex).abs() / qx_ex;
+        let err_qy = (ry.total_heat_conducted_w - qy_ex).abs() / qy_ex;
+        let err_ratio = (ratio - 5.0).abs() / 5.0;
+        println!(
+            "[Orthotropic Conduction {label}] Qx={:.4} W (ex {qx_ex:.1}, err={:.5}%) | Qy={:.4} W (ex {qy_ex:.1}, err={:.5}%) | Qx/Qy={ratio:.6} (err={:.5}%)",
+            rx.total_heat_conducted_w,
+            err_qx * 100.0,
+            ry.total_heat_conducted_w,
+            err_qy * 100.0,
+            err_ratio * 100.0
+        );
+        assert!(err_qx < 1e-5, "{label} Qx err {:.5}% >= 0.001%", err_qx * 100.0);
+        assert!(err_qy < 1e-5, "{label} Qy err {:.5}% >= 0.001%", err_qy * 100.0);
+        assert!(err_ratio < 1e-5, "{label} Qx/Qy err {:.5}% >= 0.001%", err_ratio * 100.0);
+    }
+
+    // -------------------------------------------------------------------------
+    // Part 2a: 1D Transient Quench Fourier Series + Biaxial Surface Shock Limit
+    // -------------------------------------------------------------------------
+    let steel = lookup_material("Steel_304").unwrap();
+    let l_slab = 0.020_f64; // 20 mm thick slab along X
+    let w_slab = 0.020_f64;
+    let t0_c = 220.0_f64;
+    let ts_c = 20.0_f64;
+    let alpha_th = steel.thermal_conductivity / (steel.density * steel.specific_heat);
+
+    let slab = VolumeMesh::structured_hex8_box(
+        Vec3::ZERO,
+        Vec3::new(l_slab, w_slab, w_slab),
+        32,
+        2,
+        2,
+    );
+    let x_faces_nodes = slab.select_nodes(|_, p| p.x.abs() < 1e-9 || (p.x - l_slab).abs() < 1e-9);
+
+    // Verify transient temperature field against exact 1D Fourier series at t = 5.0 s
+    let t_eval = 5.0_f64;
+    let mut th_prob = ThermalProblem::new(steel.clone());
+    th_prob.bcs.push(ThermalBC::FixedTemp {
+        nodes: x_faces_nodes.clone(),
+        temp_c: ts_c,
+    });
+    let tr_res = solve_thermal_transient(&slab, &th_prob, t0_c, 0.1, 50, 0.5).unwrap();
+    let mid_nodes = slab.select_nodes(|_, p| (p.x - 0.5 * l_slab).abs() < 1e-6);
+    let t_mid_fem: f64 = mid_nodes
+        .iter()
+        .map(|&n| tr_res.final_result.temperatures_c[n])
+        .sum::<f64>()
+        / mid_nodes.len() as f64;
+    let mut fourier_sum = 0.0_f64;
+    for n in 0..80 {
+        let m = (2 * n + 1) as f64;
+        let k_n = m * std::f64::consts::PI / l_slab;
+        let sign = if n % 2 == 0 { 1.0 } else { -1.0 };
+        fourier_sum += (sign / m) * (-alpha_th * k_n * k_n * t_eval).exp();
+    }
+    let t_mid_exact = ts_c + (4.0 * (t0_c - ts_c) / std::f64::consts::PI) * fourier_sum;
+    let err_temp = (t_mid_fem - t_mid_exact).abs() / (t0_c - ts_c);
+    println!(
+        "[Transient Quench 1D Fourier] T_mid(5s)={t_mid_fem:.3} C (exact {t_mid_exact:.3} C, err={:.3}%)",
+        err_temp * 100.0
+    );
+    assert!(
+        err_temp < 0.01,
+        "Transient quench Fourier error {:.3}% >= 1.0%",
+        err_temp * 100.0
+    );
+
+    // Biaxial constrained slab thermal shock: u_y = 0 on y=0,W and u_z = 0 on z=0,W; free along X (pinned at x=L/2)
+    let mut prob_biax = ThermalShockProblem::new(steel.clone(), t0_c, t0_c, 20.0, 20);
+    prob_biax.thermal.bcs.push(ThermalBC::FixedTemp {
+        nodes: x_faces_nodes.clone(),
+        temp_c: ts_c,
+    });
+    for n in slab.select_nodes(|_, p| p.y.abs() < 1e-9 || (p.y - w_slab).abs() < 1e-9) {
+        prob_biax.structural.constraints.push(NodeConstraint::roller_y(n));
+    }
+    for n in slab.select_nodes(|_, p| p.z.abs() < 1e-9 || (p.z - w_slab).abs() < 1e-9) {
+        prob_biax.structural.constraints.push(NodeConstraint::roller_z(n));
+    }
+    for n in mid_nodes {
+        prob_biax.structural.constraints.push(NodeConstraint::roller_x(n));
+    }
+    let res_biax = solve_thermal_shock(&slab, &prob_biax).unwrap();
+    let sigma_shock_exact = steel.youngs_modulus * steel.thermal_expansion * (t0_c - ts_c)
+        / (1.0 - steel.poissons_ratio);
+    let err_shock = (res_biax.peak_von_mises_pa - sigma_shock_exact).abs() / sigma_shock_exact;
+    println!(
+        "[Biaxial Quench Shock Limit] peak_VM={:.2} MPa (exact E*a*dT/(1-nu) = {:.2} MPa, err={:.3}%) @ t={:.2}s | grad={:.2} C/mm",
+        res_biax.peak_von_mises_pa * 1e-6,
+        sigma_shock_exact * 1e-6,
+        err_shock * 100.0,
+        res_biax.critical_time_s,
+        res_biax.max_temp_gradient_c_per_mm
+    );
+    assert!(
+        err_shock < 0.02,
+        "Biaxial thermal shock surface limit error {:.3}% >= 2.0%",
+        err_shock * 100.0
+    );
+
+    // -------------------------------------------------------------------------
+    // Part 2b: Free-Expanding Unconstrained Block — Self-Restraint Shock Amplification
+    // -------------------------------------------------------------------------
+    // Completely unconstrained block (auto 3-2-1 isostatic pins):
+    // Early transient quench gradient generates huge self-equilibrated shock stress,
+    // whereas late-time uniform cooling decays toward ZERO steady-state stress!
+    let block = VolumeMesh::structured_hex8_box(
+        Vec3::ZERO,
+        Vec3::new(0.024, 0.024, 0.024),
+        8,
+        4,
+        4,
+    );
+    let quench_nodes = block.select_nodes(|_, p| p.x.abs() < 1e-9 || (p.x - 0.024).abs() < 1e-9);
+    let mut prob_free = ThermalShockProblem::new(steel.clone(), t0_c, t0_c, 60.0, 20);
+    prob_free.thermal.bcs.push(ThermalBC::FixedTemp {
+        nodes: quench_nodes,
+        temp_c: ts_c,
+    });
+    let res_free = solve_thermal_shock(&block, &prob_free).unwrap();
+    println!(
+        "[Free-Expanding Thermal Shock] peak_VM={:.2} MPa @ t={:.2}s | final_VM={:.2} MPa @ t=60s | amp={:.2}x | grad={:.2} C/mm",
+        res_free.peak_von_mises_pa * 1e-6,
+        res_free.critical_time_s,
+        res_free.final_von_mises_pa * 1e-6,
+        res_free.shock_amplification,
+        res_free.max_temp_gradient_c_per_mm
+    );
+    assert!(
+        res_free.peak_von_mises_pa > 80.0e6,
+        "Free-expanding transient quench must develop > 80 MPa self-restraint shock stress, got {:.2} MPa",
+        res_free.peak_von_mises_pa * 1e-6
+    );
+    assert!(
+        res_free.peak_von_mises_pa > 5.0 * res_free.final_von_mises_pa,
+        "Transient thermal shock peak ({:.2} MPa) must strictly exceed final relaxed stress ({:.2} MPa)",
+        res_free.peak_von_mises_pa * 1e-6,
+        res_free.final_von_mises_pa * 1e-6
+    );
+    assert!(res_free.critical_time_s < res_free.duration_s);
+    assert!(res_free.shock_amplification > 5.0);
+
+    // -------------------------------------------------------------------------
+    // Part 3: End-to-End `.vgt` DSL (`solve: thermal_shock(...)`, `kx`/`ky`/`kz`) + WASM + HTML5 + MCP
+    // -------------------------------------------------------------------------
+    let dsl_ts = r#"model "igbt_ceramic_thermal_shock" {
+  geometry: box(24mm, 24mm, 24mm)
+  mesh: hex8(size=4mm)
+  material: Steel_304
+  convection(face="left", h=8000, ambient=20C)
+  convection(face="right", h=8000, ambient=20C)
+  solve: thermal_shock(duration=40s, steps=16, initial_temp=240C, ref_temp=240C, kx=16.2, ky=12.0, kz=12.0)
+}"#;
+    let exec = execute_spec(parse_dsl(dsl_ts).unwrap(), None).unwrap();
+    match &exec.outcome {
+        SimulationOutcome::ThermalShock(ts) => {
+            assert_eq!(ts.time_history.len(), 16);
+            assert!(ts.biot_number > 1.0 && ts.biot_number < 100.0);
+            assert!(ts.peak_von_mises_pa > ts.final_von_mises_pa);
+            assert!(ts.max_temp_gradient_c_per_mm > 1.0);
+        }
+        _ => panic!("Expected SimulationOutcome::ThermalShock"),
+    }
+
+    let s_json = solve_dsl_json(dsl_ts);
+    assert!(s_json.contains("\"ok\":true") && s_json.contains("\"transient_thermal_shock\""));
+    assert!(
+        s_json.contains("\"thermal_shock\"")
+            && s_json.contains("\"shock_amplification\"")
+            && s_json.contains("\"biot_number\"")
+            && s_json.contains("\"max_temp_gradient_c_per_mm\"")
+    );
+
+    let e_json = eval_dsl_json(dsl_ts);
+    assert!(e_json.contains("\"ok\":true") && e_json.contains("\"thermal_shock\""));
+    assert!(e_json.contains("THERMAL_SHOCK_RISK"));
+
+    let html = export_html_viewer(dsl_ts).unwrap();
+    assert!(html.contains("Transient Thermal Shock") && html.contains("Thermal Shock Stress History"));
+    assert!(!html.contains("https://") && !html.contains("http://"));
+
+    let escaped = dsl_ts
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n");
+    let req = format!(
+        r#"{{"jsonrpc":"2.0","id":220,"method":"tools/call","params":{{"name":"voigt_eval","arguments":{{"dsl":"{escaped}"}}}}}}"#
+    );
+    let resp = handle_mcp_message(&req).unwrap().to_json_string();
+    assert!(!resp.contains("\"isError\":true"));
+    assert!(resp.contains("thermal_shock") && resp.contains("THERMAL_SHOCK_RISK"));
+}

@@ -582,3 +582,21 @@
     - **严格退化恒等验证**：$C_{01} = 0$ 时与 `ConstitutiveModel::NeoHookean` 位移差 **`0.000e0 m`**、应力差 **`0.000e0`**（位级一致）；
     - 同步验证 `.vgt` DSL `solve: hyperelastic(model=mooney_rivlin, ...)` + JSON + 零 CDN HTML5 + `wasm_api` + MCP `voigt_eval` 全链路贯通。
   - 全量验收：`#![forbid(unsafe_code)]`、`PRODUCTION_UNWRAP_EXPECT_COUNT=0`、唯一依赖 `flate2`、`cargo clippy --all-targets -- -D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings` 零警告、`wasm32-unknown-unknown` 零警告、`cargo test` **80/80 全绿**（33 unit + **41 项黄金解析基准** + 6 chaos）、`release-lite` **1,092 KB**（`1,118,016 bytes` / `1.066 MiB`，严格 `<= 1,100 KB` 目标与 `<= 1.15 MiB` 红线）、`release` **1.57 MiB**（`1,643,344 bytes`）。
+
+
+## v3.6.22 — 3D 瞬态热冲击热-结构耦合求解器（`solve: thermal_shock(...)`）+ 3D 正交各向异性热传导（`kx, ky, kz`，第 42 项黄金解析基准）
+- **真 3D 正交各向异性导热张量（`src/material.rs`, `src/element.rs`, `src/thermal.rs`）**：
+  - 为 `Material` 新增 `thermal_conductivity_xyz: Option<[f64; 3]>`、`with_thermal_conductivity_xyz([kx, ky, kz])` 与 `thermal_conductivity_tensor()`（完整支持 $\mathbf{K} = \mathbf{R}\,\mathrm{diag}(k_x, k_y, k_z)\,\mathbf{R}^T$ 任意 3D 纤维方向旋转；内置单向 `CFRP` `[7.0, 0.7, 0.7]` 与编织 `CFRP_Woven` `[6.5, 6.5, 0.8]` 真实各向异性导热特性）。
+  - 在 `src/element.rs` 新增 `element_thermal_matrices_aniso`（统一覆盖 `TET4`/`TET10`/`HEX8` 稳态与瞬态求解，`element_thermal_matrices` 零重复复用）与 `compute_max_scalar_gradient`（提取全模型精确空间温度梯度 $\|\nabla T\|_{\max}$）；在 `ThermalResult` 补充 `total_heat_conducted_w`（基于 $\mathbf{K}\mathbf{T}$ 精确统计 Dirichlet 导热通量）。
+- **3D 瞬态热冲击热-结构耦合引擎（`solve_thermal_shock` / `solve: thermal_shock(...)`）**：
+  - 复用 `solve_thermal_transient_inner`（L-稳定 Backward Euler 默认 $\theta=1.0$，兼容 Crank-Nicolson）与**单次预分解弹性刚度矩阵 `PreparedLinearSolver`**（经 `solve_static_loadcases` 零代码重复复用）在各瞬态时刻高效回代热载荷，自动为无硬约束自由膨胀试件施加 3-2-1 静定刚体消除（保持均匀温变零附加应力）。
+  - 完整追踪峰值冲击应力 $\sigma_{\text{shock,max}}$ 与临界时刻 $t_{\text{crit}}$、冲击放大倍数 `shock_amplification`、毕渥数 $Bi = h L_c / k$、最大空间温度梯度（`°C/mm`）、最小热冲击安全系数与全时程曲线 `time_history`。
+  - `.vgt` DSL 新增 `thermal_conductivity: [kx, ky, kz]` / `k_xyz` 与 `solve: thermal_shock(duration=..., steps=..., initial_temp=..., ref_temp=..., kx=..., ky=..., kz=...)`，全链路接入 JSON（`thermal_shock`）、CLI、VTU（峰值时刻温度与热应力场）、QHD PNG、零 CDN HTML5 查看器（含冲击应力时程 SVG）、MCP 与 `wasm_api`，超限时自动触发 `THERMAL_SHOCK_RISK` 改型建议。
+- **第 42 项黄金解析基准与 81/81 全红线验收**：
+  - 新增 `golden_transient_thermal_shock_and_orthotropic_conduction`：
+    - **3D 正交各向异性导热基准**（$k_x=10, k_y=2\,\text{W/(m·K)}$，`HEX8` 与 `TET4`）：$Q_x=100.0000\,\text{W}$、$Q_y=20.0000\,\text{W}$、$Q_x/Q_y=5.000000$，三项误差全部 **`0.00000%`**；
+    - **一维急冷傅里叶级数瞬态温度基准**（`Steel_304` 20 mm 板，$220^\circ\text{C} \to 20^\circ\text{C}$）：$T_{\text{mid}}(5\,\text{s})=173.413^\circ\text{C}$ vs 解析解 `173.560 °C`，误差 **`0.073%`**（`< 1.0%`）；
+    - **双轴约束板急冷热冲击表层极限基准**：峰值 Von Mises `931.82 MPa` vs 解析极限 $\frac{E\alpha\Delta T}{1-\nu} = 940.54\,\text{MPa}$，误差 **`0.927%`**（`< 2.0%`）；
+    - **自由膨胀无约束块瞬态自约束冲击放大验证**：早期急冷瞬态峰值应力 **`418.98 MPa`**（`t=3.00 s`，梯度 `35.30 °C/mm`）严格远高于 60 s 均匀冷却终态 `13.74 MPa`（冲击放大 **`30.49x`**）；
+    - 同步验证 `.vgt` DSL `solve: thermal_shock(...)` + `THERMAL_SHOCK_RISK` + JSON + 零 CDN HTML5 + `wasm_api` + MCP `voigt_eval` 全链路贯通。
+  - 全量验收：`#![forbid(unsafe_code)]`、`PRODUCTION_UNWRAP_EXPECT_COUNT=0`、唯一依赖 `flate2`、`cargo clippy --all-targets -- -D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings` 零警告、`wasm32-unknown-unknown` 零警告、`cargo test` **81/81 全绿**（33 unit + **42 项黄金解析基准** + 6 chaos）、`release-lite` **1,092 KB**（`1,118,064 bytes` / `1.066 MiB`，较 `v3.6.21` 仅增 **`+48 bytes`**，远低于 `1,120 KB` 目标与 `1.15 MiB` 红线）、`release` **1.58 MiB**（`1,659,872 bytes`）。

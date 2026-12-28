@@ -310,6 +310,19 @@ fn run_cli() -> Result<()> {
                         st.max_displacement * 1e3
                     );
                 }
+                SimulationOutcome::ThermalShock(ts) => {
+                    println!(
+                        "  [Thermal Shock] peak_VM={:.2} MPa @ t={:.2}s (final {:.2} MPa, amp {:.2}x) | FoS={:.2}x | grad={:.2} C/mm | Bi={:.2} ({:.1} ms)",
+                        ts.peak_von_mises_pa * 1e-6,
+                        ts.critical_time_s,
+                        ts.final_von_mises_pa * 1e-6,
+                        ts.shock_amplification,
+                        ts.min_safety_factor,
+                        ts.max_temp_gradient_c_per_mm,
+                        ts.biot_number,
+                        ts.total_time_ms
+                    );
+                }
                 SimulationOutcome::ElectroThermal(et) => {
                     println!(
                         "  [Joule Heating] dV={:.4} V | I={:.2} A | R={:.3e} Ohm | P={:.2} W | J_max={:.2} A/mm^2 | T={:.1}..{:.1} C",
