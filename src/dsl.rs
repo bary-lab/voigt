@@ -18,8 +18,9 @@ use crate::math::Vec3;
 use crate::mesh::{BBox, ElementKind, VolumeMesh};
 use crate::mesher::{MesherConfig, mesh_parametric_part, mesh_trimesh, mesh_trimesh_clipped};
 use crate::modal::{
-    ModalProblem, ModalResult, PointMass, PrestressedModalProblem, PrestressedModalResult,
-    solve_modal, solve_prestressed_modal,
+    AcousticProblem, AcousticResult, ModalProblem, ModalResult, PointMass, PrestressedModalProblem,
+    PrestressedModalResult, acoustic_medium_speed, solve_acoustic_modes, solve_modal,
+    solve_prestressed_modal,
 };
 use crate::nonlinear::{
     ConstitutiveModel, NonlinearStaticConfig, NonlinearStaticProblem, NonlinearStaticResult,
@@ -92,6 +93,11 @@ pub enum SolveSpec {
     PrestressedModal {
         num_modes: usize,
         excitation_hz: Option<f64>,
+    },
+    Acoustic {
+        num_modes: usize,
+        speed_of_sound_m_s: f64,
+        medium: String,
     },
     Harmonic {
         freq_min_hz: f64,
@@ -234,6 +240,9 @@ pub enum DslStatement {
         anchor: String,
         mass_kg: f64,
     },
+    PressureRelease {
+        anchor: String,
+    },
 }
 
 /// Box-bounded multi-material region specification (`region(box=[x0,y0,z0, x1,y1,z1], material=...)`).
@@ -287,6 +296,7 @@ pub enum SimulationOutcome {
     ElectroThermal(Box<ElectroThermalResult>),
     Modal(ModalResult),
     PrestressedModal(Box<PrestressedModalResult>),
+    Acoustic(Box<AcousticResult>),
     Harmonic(Box<HarmonicResult>),
     TransientDynamic(Box<TransientDynamicResult>),
     RandomVibration(Box<RandomVibResult>),
@@ -731,6 +741,14 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
                 "hyperelastic" | "neo_hookean" => {
                     solve = parse_hyperelastic_spec(&args, line_no + 1)?;
                     explicit_solve = true;
+                }
+                "acoustic" | "helmholtz" | "cavity_modes" => {
+                    solve = parse_acoustic_spec(&args, line_no + 1)?;
+                    explicit_solve = true;
+                }
+                "pressure_release" | "open_port" | "open_end" => {
+                    let anchor = get_anchor(&args, line_no + 1)?;
+                    statements.push(DslStatement::PressureRelease { anchor });
                 }
                 "joule_heating" | "electro_thermal" | "joule" => {
                     let ref_t = opt_arg_f64(&args, &["ref_temp", "t_ref"], line_no + 1)?
@@ -1470,6 +1488,7 @@ fn run_solve_on_mesh(
     let mut struct_loads = Vec::new();
     let mut thermal_bcs = Vec::new();
     let mut electrical_bcs = Vec::new();
+    let mut pressure_release_nodes = Vec::new();
     let mut point_masses = Vec::new();
 
     for stmt in &spec.statements {
@@ -1663,6 +1682,10 @@ fn run_solve_on_mesh(
                 for node in nodes {
                     point_masses.push(PointMass { node, mass_kg: per });
                 }
+            }
+            DslStatement::PressureRelease { anchor } => {
+                let nodes = resolve_anchor_nodes(mesh, holes, anchor)?;
+                pressure_release_nodes.extend(nodes);
             }
         }
     }
@@ -1881,6 +1904,16 @@ fn run_solve_on_mesh(
                 compression_supports,
             };
             SimulationOutcome::PrestressedModal(Box::new(solve_prestressed_modal(mesh, &prob)?))
+        }
+        SolveSpec::Acoustic {
+            num_modes,
+            speed_of_sound_m_s,
+            medium,
+        } => {
+            let mut prob = AcousticProblem::new(*num_modes, *speed_of_sound_m_s);
+            prob.medium_name = medium.clone();
+            prob.pressure_release_nodes = pressure_release_nodes;
+            SimulationOutcome::Acoustic(Box::new(solve_acoustic_modes(mesh, &prob)?))
         }
         SolveSpec::Harmonic {
             freq_min_hz,
@@ -2513,6 +2546,9 @@ fn parse_solve_expr(val: &str, line_no: usize) -> Result<SolveSpec> {
                 })
             }
             "spectrum" | "response_spectrum" | "srs" => parse_spectrum_spec(&map, line_no),
+            "acoustic" | "helmholtz" | "cavity" | "cavity_modes" => {
+                parse_acoustic_spec(&map, line_no)
+            }
             "topopt" | "simp" => {
                 let vf = opt_arg_f64(&map, &["volume", "volume_fraction"], line_no)?
                     .unwrap_or(0.55);
@@ -2563,6 +2599,11 @@ fn parse_solve_expr(val: &str, line_no: usize) -> Result<SolveSpec> {
                 num_modes: 4,
                 excitation_hz: None,
             }),
+            "acoustic" | "helmholtz" | "cavity" | "cavity_modes" => Ok(SolveSpec::Acoustic {
+                num_modes: 6,
+                speed_of_sound_m_s: 343.0,
+                medium: "air".into(),
+            }),
             "prestressed_modal" | "stress_stiffened_modal" | "prestress_modal" => {
                 Ok(SolveSpec::PrestressedModal {
                     num_modes: 4,
@@ -2607,6 +2648,41 @@ fn parse_hyperelastic_spec(
             mu_override,
             lambda_override,
         },
+    })
+}
+
+fn parse_acoustic_spec(
+    map: &std::collections::BTreeMap<String, String>,
+    line_no: usize,
+) -> Result<SolveSpec> {
+    let modes = opt_arg_f64(map, &["modes", "n"], line_no)?.unwrap_or(6.0) as usize;
+    let (mut c_sound, mut medium) = (343.0_f64, "air".to_string());
+    if let Some(m_raw) = map.get("medium").or_else(|| map.get("fluid")) {
+        let m_clean = unquote(m_raw).unwrap_or_else(|| m_raw.clone());
+        if let Some((c_preset, name)) = acoustic_medium_speed(&m_clean) {
+            c_sound = c_preset;
+            medium = name.to_string();
+        } else {
+            return Err(parse_err_line(
+                line_no,
+                "unknown acoustic medium (expected air, water, seawater, helium, co2, hydrogen)",
+            ));
+        }
+    }
+    if let Some(c_ov) = opt_arg_f64(map, &["c", "speed", "speed_of_sound"], line_no)? {
+        c_sound = c_ov;
+        if map.get("medium").is_none() && map.get("fluid").is_none() {
+            medium = if (c_ov - 343.0).abs() < 1e-3 {
+                "air".into()
+            } else {
+                "custom".into()
+            };
+        }
+    }
+    Ok(SolveSpec::Acoustic {
+        num_modes: modes.max(1),
+        speed_of_sound_m_s: c_sound,
+        medium,
     })
 }
 
@@ -2968,6 +3044,7 @@ pub fn inspect_dsl(dsl_text: &str, _base_dir: Option<&Path>) -> Result<DslDiagno
         SolveSpec::JouleHeating { .. } => "joule_heating",
         SolveSpec::Modal { .. } => "modal",
         SolveSpec::PrestressedModal { .. } => "prestressed_modal",
+        SolveSpec::Acoustic { .. } => "acoustic",
         SolveSpec::Harmonic { .. } => "harmonic",
         SolveSpec::TransientDynamic { .. } => "transient_dynamic",
         SolveSpec::RandomVibration { .. } => "random_vibration",
@@ -3025,6 +3102,9 @@ pub fn inspect_dsl(dsl_text: &str, _base_dir: Option<&Path>) -> Result<DslDiagno
         }
         DslStatement::FixedVoltage { anchor, volts } => {
             bcs.push(format!("voltage({anchor}={volts:.4}V)"));
+        }
+        DslStatement::PressureRelease { anchor } => {
+            bcs.push(format!("pressure_release({anchor}=0Pa)"));
         }
         DslStatement::CurrentIn { anchor, amps } => {
             loads.push(format!("current({anchor}={amps:.2}A)"));
@@ -3523,8 +3603,8 @@ pub fn parse_value_with_unit(raw: &str, line_no: usize) -> Result<f64> {
     let unit = s[num_end..].trim();
     let mult = match unit {
         "" | "m" | "s" | "N" | "Pa" | "W" | "C" | "degC" | "K" | "kg" | "Hz" | "W/m2" | "W/m2K"
-        | "deg" | "%" | "kg/m3" | "m/s2" | "rpm" | "rad/s" | "N/m3" | "Pa/m" | "V" | "A"
-        | "S/m" | "Ohm" => 1.0,
+        | "deg" | "%" | "kg/m3" | "m/s" | "m/s2" | "rpm" | "rad/s" | "N/m3" | "Pa/m" | "V"
+        | "A" | "S/m" | "Ohm" => 1.0,
         "um" | "uV" | "uA" => 1e-6,
         "mm" | "ms" | "mN" | "g" | "mV" | "mA" => 1e-3,
         "cm" => 1e-2,

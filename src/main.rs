@@ -503,6 +503,22 @@ fn run_cli() -> Result<()> {
                         )?;
                     }
                 }
+                SimulationOutcome::Acoustic(ac) => {
+                    println!(
+                        "  [Acoustic Helmholtz] medium={} (c={:.1} m/s) | vol={:.4} m^3 | closed={} ({:.1} ms)",
+                        ac.medium, ac.speed_of_sound_m_s, ac.cavity_volume_m3, ac.is_closed_cavity, ac.solve_time_ms
+                    );
+                    for m in &ac.modes {
+                        println!(
+                            "    Mode {}: {:.2} Hz | lambda={:.3} m | axis={} | nodal_plane={:.1}%",
+                            m.mode_index,
+                            m.frequency_hz,
+                            m.wavelength_m,
+                            m.dominant_axis,
+                            m.nodal_plane_fraction * 100.0
+                        );
+                    }
+                }
                 SimulationOutcome::Harmonic(hm) => {
                     println!(
                         "  [Harmonic FRF] peak={:.2} Hz | peak_amp={:.4} mm | static={:.4} mm | Q={:.1}x (zeta={:.3}, {} pts, {:.1} ms)",

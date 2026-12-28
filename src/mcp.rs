@@ -625,6 +625,42 @@ fn tool_render(args: &JsonValue) -> Result<JsonValue> {
                 ex,
             )?;
         }
+        SimulationOutcome::Acoustic(ac) => {
+            let p_field = ac
+                .modes
+                .first()
+                .map(|m| m.pressures.clone())
+                .unwrap_or_else(|| vec![0.0; exec.mesh.num_nodes()]);
+            let th_dummy = crate::thermal::ThermalResult {
+                temperatures_c: p_field,
+                min_temp_c: -1.0,
+                max_temp_c: 1.0,
+                avg_temp_c: 0.0,
+                max_temp_node: 0,
+                max_temp_pos: Vec3::ZERO,
+                total_heat_in_w: 0.0,
+                total_heat_convected_w: 0.0,
+                total_heat_radiated_w: 0.0,
+                assembly_time_ms: ac.assembly_time_ms,
+                solve_time_ms: ac.solve_time_ms,
+                iterations: ac.subspace_iters,
+                relative_residual: 0.0,
+            };
+            let mut dummy = crate::structural::StaticProblem::new(exec.material.clone());
+            dummy.fix_nodes(&exec.mesh.select_nodes(|_, p| {
+                (p.y - exec.mesh.bbox().min.y).abs() < 1e-4
+            }));
+            let st = crate::structural::solve_static(&exec.mesh, &dummy)?;
+            render_thermal_coupled_png(
+                path,
+                &format!("{} (ACOUSTIC MODE 1)", exec.spec.name.to_uppercase()),
+                &exec.mesh,
+                &exec.material,
+                &th_dummy,
+                &st,
+                view,
+            )?;
+        }
         SimulationOutcome::Harmonic(hm) => {
             // Render harmonic peak amplitude envelope using static report template
             let dummy = crate::structural::StaticResult {

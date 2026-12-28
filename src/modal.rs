@@ -1,7 +1,9 @@
 use crate::parallel::Timer;
 
 use crate::amg::AmgPreconditioner;
-use crate::element::{element_geometric_stiffness, element_structural_mass};
+use crate::element::{
+    element_geometric_stiffness, element_structural_mass, element_thermal_matrices,
+};
 use crate::error::{Result, VoigtError};
 use crate::material::Material;
 use crate::math::{Vec3, dense_symmetric_eigen};
@@ -534,6 +536,97 @@ pub fn solve_prestressed_modal(
     })
 }
 
+/// Shared Bathe inverse subspace iteration for any SPD generalized eigenproblem `K * phi = lam * M * phi`.
+fn solve_spd_bathe_subspace(
+    k_ff: &CsrMatrix,
+    m_ff: &CsrMatrix,
+    req_modes: usize,
+    tol: f64,
+    max_iters: usize,
+) -> Result<(Vec<f64>, Vec<Vec<f64>>, usize)> {
+    let n_free = k_ff.nrows;
+    let p = (req_modes + 6).max(2 * req_modes).min(n_free);
+
+    let k_op = LinearOperator::build(k_ff)?;
+    let m_diag = m_ff.diagonal();
+    let mut q = init_subspace_vectors(n_free, p, &m_diag);
+    let mut prev_evals = vec![0.0; req_modes];
+    let mut evals = vec![0.0; p];
+    let mut iters_done = 0usize;
+
+    for iter in 1..=max_iters {
+        iters_done = iter;
+        let mut y_cols = Vec::with_capacity(p);
+        let mut x_cols = Vec::with_capacity(p);
+        let mut mx_cols = Vec::with_capacity(p);
+        for q_col in &q {
+            let mut y = m_ff.mul_vec(q_col);
+            let mut x = k_op.solve(&y)?;
+            let mut mx = m_ff.mul_vec(&x);
+            let m_norm_sq: f64 = x.iter().zip(mx.iter()).map(|(&a, &b)| a * b).sum();
+            let scale = if m_norm_sq > 1e-300 {
+                1.0 / m_norm_sq.sqrt()
+            } else {
+                let l2 = x.iter().map(|a| a * a).sum::<f64>().sqrt().max(1e-300);
+                1.0 / l2
+            };
+            for i in 0..n_free {
+                x[i] *= scale;
+                y[i] *= scale;
+                mx[i] *= scale;
+            }
+            y_cols.push(y);
+            x_cols.push(x);
+            mx_cols.push(mx);
+        }
+
+        let mut k_sub = vec![0.0; p * p];
+        let mut m_sub = vec![0.0; p * p];
+        for i in 0..p {
+            for j in i..p {
+                let mut kij = 0.0;
+                let mut mij = 0.0;
+                for row in 0..n_free {
+                    kij += x_cols[i][row] * y_cols[j][row];
+                    mij += x_cols[i][row] * mx_cols[j][row];
+                }
+                k_sub[i * p + j] = kij;
+                k_sub[j * p + i] = kij;
+                m_sub[i * p + j] = mij;
+                m_sub[j * p + i] = mij;
+            }
+        }
+
+        let (new_evals, z) = solve_reduced_spd_eigen(p, &k_sub, &m_sub)?;
+        evals = new_evals;
+
+        let mut next_q = vec![vec![0.0; n_free]; p];
+        for col in 0..p {
+            for k in 0..p {
+                let z_kc = z[k * p + col];
+                for row in 0..n_free {
+                    next_q[col][row] += x_cols[k][row] * z_kc;
+                }
+            }
+        }
+        q = next_q;
+
+        if iter >= 2 {
+            let mut max_rel = 0.0_f64;
+            for i in 0..req_modes {
+                let denom = evals[i].abs().max(1e-12);
+                max_rel = max_rel.max((evals[i] - prev_evals[i]).abs() / denom);
+            }
+            if max_rel < tol {
+                break;
+            }
+        }
+        prev_evals.copy_from_slice(&evals[..req_modes]);
+    }
+
+    Ok((evals, q, iters_done))
+}
+
 fn solve_modal_with_matrices(
     mesh: &VolumeMesh,
     problem: &ModalProblem,
@@ -585,90 +678,8 @@ fn solve_modal_with_matrices(
 
     let t1 = Timer::now();
     let req_modes = problem.num_modes.min(n_free);
-    let p = (req_modes + 6).max(2 * req_modes).min(n_free);
-
-    let k_op = LinearOperator::build(&k_ff)?;
-    let m_diag = m_ff.diagonal();
-    let mut q = init_subspace_vectors(n_free, p, &m_diag);
-    let mut prev_evals = vec![0.0; req_modes];
-    let mut evals = vec![0.0; p];
-    let mut iters_done = 0usize;
-
-    for iter in 1..=problem.max_iters {
-        iters_done = iter;
-        // 1. Y_j = M_ff * q_j, solve K_ff * x_j = Y_j, and M-normalize each column so diag(M_sub) == 1.0!
-        //    (Prevents 1/omega^4 floating-point underflow on stiff aerospace/CFRP structures!)
-        let mut y_cols = Vec::with_capacity(p);
-        let mut x_cols = Vec::with_capacity(p);
-        let mut mx_cols = Vec::with_capacity(p);
-        for q_col in &q {
-            let mut y = m_ff.mul_vec(q_col);
-            let mut x = k_op.solve(&y)?;
-            let mut mx = m_ff.mul_vec(&x);
-            let m_norm_sq: f64 = x.iter().zip(mx.iter()).map(|(&a, &b)| a * b).sum();
-            let scale = if m_norm_sq > 1e-300 {
-                1.0 / m_norm_sq.sqrt()
-            } else {
-                let l2 = x.iter().map(|a| a * a).sum::<f64>().sqrt().max(1e-300);
-                1.0 / l2
-            };
-            for i in 0..n_free {
-                x[i] *= scale;
-                y[i] *= scale;
-                mx[i] *= scale;
-            }
-            y_cols.push(y);
-            x_cols.push(x);
-            mx_cols.push(mx);
-        }
-
-        // 2. Project K_sub = X^T * K * X = X^T * Y and M_sub = X^T * M * X (diag(M_sub) == 1.0)
-        let mut k_sub = vec![0.0; p * p];
-        let mut m_sub = vec![0.0; p * p];
-        for i in 0..p {
-            for j in i..p {
-                let mut kij = 0.0;
-                let mut mij = 0.0;
-                for row in 0..n_free {
-                    kij += x_cols[i][row] * y_cols[j][row];
-                    mij += x_cols[i][row] * mx_cols[j][row];
-                }
-                k_sub[i * p + j] = kij;
-                k_sub[j * p + i] = kij;
-                m_sub[i * p + j] = mij;
-                m_sub[j * p + i] = mij;
-            }
-        }
-
-        // 3. Solve reduced p x p eigenproblem
-        let (new_evals, z) = solve_reduced_spd_eigen(p, &k_sub, &m_sub)?;
-        evals = new_evals;
-
-        // 4. Update Q = X * Z
-        let mut next_q = vec![vec![0.0; n_free]; p];
-        for col in 0..p {
-            for k in 0..p {
-                let z_kc = z[k * p + col];
-                for row in 0..n_free {
-                    next_q[col][row] += x_cols[k][row] * z_kc;
-                }
-            }
-        }
-        q = next_q;
-
-        // 5. Check convergence on lowest `req_modes` eigenvalues
-        if iter >= 2 {
-            let mut max_rel = 0.0_f64;
-            for i in 0..req_modes {
-                let denom = evals[i].abs().max(1e-12);
-                max_rel = max_rel.max((evals[i] - prev_evals[i]).abs() / denom);
-            }
-            if max_rel < problem.tol {
-                break;
-            }
-        }
-        prev_evals.copy_from_slice(&evals[..req_modes]);
-    }
+    let (evals, q, iters_done) =
+        solve_spd_bathe_subspace(&k_ff, &m_ff, req_modes, problem.tol, problem.max_iters)?;
     let solve_time_ms = t1.elapsed_ms();
 
     // Build rigid-body unit translation vectors (r_x, r_y, r_z) in full DOF space so consistent
@@ -970,5 +981,296 @@ pub fn solve_buckling(
     Ok(BucklingResult {
         modes,
         solve_time_ms: t0.elapsed_ms(),
+    })
+}
+
+/// Standard speed of sound `c` [m/s] presets for common acoustic fluid media at 20 deg C.
+pub fn acoustic_medium_speed(medium: &str) -> Option<(f64, &'static str)> {
+    match medium.trim().to_ascii_lowercase().as_str() {
+        "air" => Some((343.0, "air")),
+        "water" | "freshwater" => Some((1480.0, "water")),
+        "seawater" => Some((1531.0, "seawater")),
+        "helium" | "he" => Some((972.0, "helium")),
+        "co2" => Some((267.0, "co2")),
+        "hydrogen" | "h2" => Some((1286.0, "hydrogen")),
+        _ => None,
+    }
+}
+
+/// Specification for a 3D Acoustic Helmholtz Cavity Eigenmode analysis:
+/// `K_a * p_k = lambda_k * M_a * p_k`, `f_k = c * sqrt(lambda_k) / (2 * pi)`.
+/// Rigid walls satisfy natural Neumann BC `dp/dn = 0` automatically; open ports use Dirichlet `p = 0`.
+#[derive(Debug, Clone)]
+pub struct AcousticProblem {
+    /// Speed of sound `c` [m/s] (default: `343.0` for air at 20 C).
+    pub speed_of_sound_m_s: f64,
+    pub medium_name: String,
+    /// Number of non-zero acoustic cavity eigenmodes to extract.
+    pub num_modes: usize,
+    /// Optional Dirichlet pressure-release nodes (`p = 0` open port / duct exit).
+    pub pressure_release_nodes: Vec<usize>,
+    pub tol: f64,
+    pub max_iters: usize,
+}
+
+impl AcousticProblem {
+    pub fn new(num_modes: usize, speed_of_sound_m_s: f64) -> Self {
+        Self {
+            speed_of_sound_m_s,
+            medium_name: if (speed_of_sound_m_s - 343.0).abs() < 1e-3 {
+                "air".into()
+            } else {
+                "custom".into()
+            },
+            num_modes: num_modes.max(1),
+            pressure_release_nodes: Vec::new(),
+            tol: 1e-7,
+            max_iters: 50,
+        }
+    }
+}
+
+/// Single 3D acoustic Helmholtz cavity eigenmode.
+#[derive(Debug, Clone)]
+pub struct AcousticMode {
+    pub mode_index: usize,
+    pub frequency_hz: f64,
+    pub wavelength_m: f64,
+    pub wavenumber_rad_m: f64,
+    /// Normalized nodal acoustic pressure mode shape (`max |p| = 1.0`).
+    pub pressures: Vec<f64>,
+    /// Fraction of mesh nodes lying near pressure nodal planes (`|p| < 0.05`).
+    pub nodal_plane_fraction: f64,
+    pub dominant_axis: String,
+}
+
+/// Complete results of a 3D Acoustic Helmholtz Cavity Modal analysis.
+#[derive(Debug, Clone)]
+pub struct AcousticResult {
+    pub modes: Vec<AcousticMode>,
+    pub speed_of_sound_m_s: f64,
+    pub medium: String,
+    pub cavity_volume_m3: f64,
+    pub is_closed_cavity: bool,
+    pub pressure_release_node_count: usize,
+    pub assembly_time_ms: f64,
+    pub solve_time_ms: f64,
+    pub subspace_iters: usize,
+}
+
+/// Solve 3D Acoustic Helmholtz Cavity Eigenmodes (`TET4`, `TET10`, `HEX8`) using
+/// shift-invert Bathe subspace iteration (automatically skipping the rigid constant-pressure
+/// mode `f_0 = 0 Hz` for closed rigid-wall cavities).
+pub fn solve_acoustic_modes(
+    mesh: &VolumeMesh,
+    problem: &AcousticProblem,
+) -> Result<AcousticResult> {
+    let n_nodes = mesh.num_nodes();
+    let n_elem = mesh.num_elements();
+    if n_nodes == 0 || n_elem == 0 {
+        return Err(VoigtError::Mesh(
+            "Cannot run acoustic modal analysis on empty mesh".into(),
+        ));
+    }
+    if !(problem.speed_of_sound_m_s.is_finite() && problem.speed_of_sound_m_s > 0.0) {
+        return Err(VoigtError::InvalidInput(format!(
+            "Acoustic speed_of_sound must be positive finite, got {}",
+            problem.speed_of_sound_m_s
+        )));
+    }
+
+    let t0 = Timer::now();
+    // Assemble exact 3D scalar acoustic stiffness K_a = int grad(N)^T grad(N) dV
+    // and consistent acoustic mass M_a = int N^T N dV reusing `element_thermal_matrices(k=1, rho_cp=1)`.
+    type AcChunk = Result<(Vec<(usize, usize, f64)>, Vec<(usize, usize, f64)>, f64)>;
+    let chunks: Vec<AcChunk> = parallel_range_map(n_elem, 128, |lo, hi| {
+        let mut kt = Vec::with_capacity((hi - lo) * 64);
+        let mut mt = Vec::with_capacity((hi - lo) * 64);
+        let mut vol_sum = 0.0;
+        for ei in lo..hi {
+            let elem = &mesh.elements[ei];
+            let (ke, me, vol) = element_thermal_matrices(elem, &mesh.nodes, 1.0, 1.0)?;
+            vol_sum += vol;
+            let en = elem.nodes();
+            let m = en.len();
+            for (a, &na) in en.iter().enumerate() {
+                for (b, &nb) in en.iter().enumerate() {
+                    let kv = ke[a * m + b];
+                    if kv != 0.0 {
+                        kt.push((na, nb, kv));
+                    }
+                    let mv = me[a * m + b];
+                    if mv != 0.0 {
+                        mt.push((na, nb, mv));
+                    }
+                }
+            }
+        }
+        Ok((kt, mt, vol_sum))
+    });
+
+    let mut k_builder = TripletBuilder::with_capacity(n_nodes, n_nodes, n_elem * 64);
+    let mut m_builder = TripletBuilder::with_capacity(n_nodes, n_nodes, n_elem * 64);
+    let mut cavity_volume = 0.0;
+    for ch in chunks {
+        let (kt, mt, vs) = ch?;
+        k_builder.extend_from(kt);
+        m_builder.extend_from(mt);
+        cavity_volume += vs;
+    }
+    let k_full = k_builder.build_csr();
+    let m_full = m_builder.build_csr();
+    let assembly_time_ms = t0.elapsed_ms();
+
+    let mut is_fixed = vec![false; n_nodes];
+    let mut fixed_count = 0usize;
+    for &ni in &problem.pressure_release_nodes {
+        if ni >= n_nodes {
+            return Err(VoigtError::InvalidInput(format!(
+                "Acoustic pressure_release node {ni} out of range (num_nodes={n_nodes})"
+            )));
+        }
+        if !is_fixed[ni] {
+            is_fixed[ni] = true;
+            fixed_count += 1;
+        }
+    }
+    let is_closed = fixed_count == 0;
+
+    let mut free_to_node = Vec::with_capacity(n_nodes - fixed_count);
+    let mut node_to_free = vec![None; n_nodes];
+    for (ni, &fix) in is_fixed.iter().enumerate() {
+        if !fix {
+            node_to_free[ni] = Some(free_to_node.len());
+            free_to_node.push(ni);
+        }
+    }
+    let n_free = free_to_node.len();
+    if n_free < 2 {
+        return Err(VoigtError::InvalidInput(
+            "Insufficient free acoustic nodes to extract cavity eigenmodes".into(),
+        ));
+    }
+
+    let k_ff = extract_free_submatrix(&k_full, &node_to_free, n_free);
+    let m_ff = extract_free_submatrix(&m_full, &node_to_free, n_free);
+
+    // For closed rigid-wall cavities (no Dirichlet p=0 nodes), shift K_sigma = K_a + sigma * M_a
+    // to make the operator strictly SPD and skip the constant-pressure zero mode (f_0 = 0 Hz)!
+    let bb = mesh.bbox();
+    let l_diag = (bb.max - bb.min).norm().max(1e-6);
+    let k_scale = (std::f64::consts::PI / l_diag).powi(2);
+    let (k_op_mat, shift, req_raw) = if is_closed {
+        let sigma = 0.05 * k_scale;
+        (
+            k_ff.add_scaled(1.0, &m_ff, sigma),
+            sigma,
+            (problem.num_modes + 1).min(n_free),
+        )
+    } else {
+        (k_ff, 0.0, problem.num_modes.min(n_free))
+    };
+
+    let t1 = Timer::now();
+    let (raw_evals, raw_q, subspace_iters) =
+        solve_spd_bathe_subspace(&k_op_mat, &m_ff, req_raw, problem.tol, problem.max_iters)?;
+    let solve_time_ms = t1.elapsed_ms();
+
+    let zero_cut = 1e-4 * k_scale;
+    let c_sound = problem.speed_of_sound_m_s;
+    let mut modes = Vec::with_capacity(problem.num_modes);
+
+    for (idx, &mu) in raw_evals.iter().enumerate() {
+        if modes.len() >= problem.num_modes {
+            break;
+        }
+        let lam = (mu - shift).max(0.0);
+        if is_closed && lam <= zero_cut {
+            continue;
+        }
+        let wavenumber = lam.sqrt();
+        let freq_hz = c_sound * wavenumber / std::f64::consts::TAU;
+        let wavelength_m = if freq_hz > 1e-9 {
+            c_sound / freq_hz
+        } else {
+            f64::INFINITY
+        };
+
+        let mut p_full = vec![0.0; n_nodes];
+        let mut max_abs = 0.0_f64;
+        for (&val, &ni) in raw_q[idx].iter().zip(free_to_node.iter()) {
+            p_full[ni] = val;
+            max_abs = max_abs.max(val.abs());
+        }
+        if max_abs > 1e-30 {
+            let inv = 1.0 / max_abs;
+            for v in &mut p_full {
+                *v *= inv;
+            }
+        }
+        let nodal_plane_cnt = p_full.iter().filter(|&&v| v.abs() < 0.05).count();
+        let nodal_plane_fraction = nodal_plane_cnt as f64 / n_nodes.max(1) as f64;
+
+        // Classify dominant acoustic standing-wave axis via nodal pressure gradient variance along X/Y/Z
+        let mut gx_e = 0.0;
+        let mut gy_e = 0.0;
+        let mut gz_e = 0.0;
+        for elem in &mesh.elements {
+            let en = elem.nodes();
+            let mut p_min = f64::INFINITY;
+            let mut p_max = f64::NEG_INFINITY;
+            for &ni in en {
+                p_min = p_min.min(p_full[ni]);
+                p_max = p_max.max(p_full[ni]);
+            }
+            let dp = p_max - p_min;
+            if dp <= 1e-12 {
+                continue;
+            }
+            // Weighted finite difference between first and remaining corner nodes
+            let p0 = mesh.nodes[en[0]];
+            let v0 = p_full[en[0]];
+            for &nj in en.iter().skip(1).take(4) {
+                let d = mesh.nodes[nj] - p0;
+                let dv = p_full[nj] - v0;
+                let d2 = d.norm_sq().max(1e-18);
+                let g = dv / d2;
+                gx_e += (g * d.x).powi(2);
+                gy_e += (g * d.y).powi(2);
+                gz_e += (g * d.z).powi(2);
+            }
+        }
+        let g_tot = (gx_e + gy_e + gz_e).max(1e-30);
+        let dominant_axis = if gx_e / g_tot > 0.70 {
+            "X".into()
+        } else if gy_e / g_tot > 0.70 {
+            "Y".into()
+        } else if gz_e / g_tot > 0.70 {
+            "Z".into()
+        } else {
+            "3D/Coupled".into()
+        };
+
+        modes.push(AcousticMode {
+            mode_index: modes.len() + 1,
+            frequency_hz: freq_hz,
+            wavelength_m,
+            wavenumber_rad_m: wavenumber,
+            pressures: p_full,
+            nodal_plane_fraction,
+            dominant_axis,
+        });
+    }
+
+    Ok(AcousticResult {
+        modes,
+        speed_of_sound_m_s: c_sound,
+        medium: problem.medium_name.clone(),
+        cavity_volume_m3: cavity_volume,
+        is_closed_cavity: is_closed,
+        pressure_release_node_count: fixed_count,
+        assembly_time_ms,
+        solve_time_ms,
+        subspace_iters,
     })
 }

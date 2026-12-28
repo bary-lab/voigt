@@ -12,7 +12,7 @@ use crate::json::{JsonValue, j_bool, j_num, j_r4, j_r6, j_str, j_val};
 use crate::material::{LaminateAudit, Material};
 use crate::math::Vec3;
 use crate::mesh::{Element, VolumeMesh};
-use crate::modal::{ModalResult, PrestressedModalResult};
+use crate::modal::{AcousticResult, ModalResult, PrestressedModalResult};
 use crate::nonlinear::NonlinearStaticResult;
 use crate::plastic::{CreepResult, PlasticResult};
 use crate::random_vib::{RandomVibResult, ResponseSpectrumResult};
@@ -343,6 +343,18 @@ pub fn vtu_fields_from_modal(modal: &ModalResult) -> VtuFields {
         f.point_vectors.push((
             format!("Mode{}_{:.1}Hz_Vec", m.mode_index, m.frequency_hz),
             m.displacements.clone(),
+        ));
+    }
+    f
+}
+
+/// Build VTU field bundle from a 3D Acoustic Helmholtz cavity eigenmode solve.
+pub fn vtu_fields_from_acoustic(ac: &AcousticResult) -> VtuFields {
+    let mut f = VtuFields::default();
+    for m in &ac.modes {
+        f.point_scalars.push((
+            format!("AcousticPressure_Mode{}", m.mode_index),
+            m.pressures.clone(),
         ));
     }
     f
@@ -1756,6 +1768,36 @@ pub fn format_html_for_executed(exec: &ExecutedSimulation) -> String {
             };
             format_html_viewer(&exec.mesh, &mag, Some(&m1.displacements), &meta)
         }
+        SimulationOutcome::Acoustic(ac) => {
+            let m1 = ac.modes.first();
+            let p_field = m1
+                .map(|m| m.pressures.clone())
+                .unwrap_or_else(|| vec![0.0; exec.mesh.num_nodes()]);
+            let f1 = m1.map(|m| m.frequency_hz).unwrap_or(0.0);
+            let wl = m1.map(|m| m.wavelength_m).unwrap_or(0.0);
+            let meta = HtmlViewerMeta {
+                title,
+                analysis: format!("Acoustic Helmholtz Mode 1 ({f1:.2} Hz)"),
+                material: format!("{} (c={:.1} m/s)", ac.medium, ac.speed_of_sound_m_s),
+                field_name: "Acoustic Pressure".into(),
+                unit: "norm".into(),
+                min_val: -1.0,
+                max_val: 1.0,
+                fos: None,
+                zz_error_pct: None,
+                max_disp_mm: 0.0,
+                hotspot_mm: [0.0; 3],
+                default_deform_scale: 0.0,
+                solver: if ac.is_closed_cavity {
+                    "Shift-Invert Helmholtz Subspace (Closed Cavity)".into()
+                } else {
+                    "Helmholtz Subspace (Open Port)".into()
+                },
+                extra_kpi: Some(("Wavelength / Modes".into(), format!("{wl:.3} m | {}", ac.modes.len()))),
+                extra_svg: None,
+            };
+            format_html_viewer(&exec.mesh, &p_field, None, &meta)
+        }
         SimulationOutcome::PrestressedModal(pm) => {
             let m1 = &pm.prestressed_modal.modes[0];
             let mag: Vec<f64> = m1.displacements.iter().map(|d| d.norm()).collect();
@@ -2222,6 +2264,55 @@ pub fn thermal_result_to_json(
     JsonValue::Object(m)
 }
 
+/// Compact structured JSON summary for 3D Acoustic Helmholtz cavity eigenmodes.
+pub fn acoustic_summary_json(ac: &AcousticResult) -> JsonValue {
+    let mut m = BTreeMap::new();
+    j_str(&mut m, "medium", &ac.medium);
+    j_r4(&mut m, "speed_of_sound_m_s", ac.speed_of_sound_m_s);
+    j_r6(&mut m, "cavity_volume_m3", ac.cavity_volume_m3);
+    j_bool(&mut m, "is_closed_cavity", ac.is_closed_cavity);
+    j_num(
+        &mut m,
+        "pressure_release_nodes",
+        ac.pressure_release_node_count as f64,
+    );
+    let modes_arr: Vec<JsonValue> = ac
+        .modes
+        .iter()
+        .map(|md| {
+            let mut mm = BTreeMap::new();
+            j_num(&mut mm, "mode", md.mode_index as f64);
+            j_r4(&mut mm, "freq_hz", md.frequency_hz);
+            j_r4(&mut mm, "wavelength_m", md.wavelength_m);
+            j_r4(&mut mm, "wavenumber_rad_m", md.wavenumber_rad_m);
+            j_r4(&mut mm, "nodal_plane_fraction", md.nodal_plane_fraction);
+            j_str(&mut mm, "dominant_axis", &md.dominant_axis);
+            JsonValue::Object(mm)
+        })
+        .collect();
+    j_val(&mut m, "modes", JsonValue::Array(modes_arr));
+    JsonValue::Object(m)
+}
+
+/// Full JSON report for a 3D Acoustic Helmholtz cavity modal solve.
+pub fn acoustic_result_to_json(
+    model_name: &str,
+    mesh: &VolumeMesh,
+    ac: &AcousticResult,
+) -> JsonValue {
+    let mut m = BTreeMap::new();
+    j_str(&mut m, "schema", "voigt.report.v1");
+    j_str(&mut m, "analysis", "acoustic_helmholtz");
+    j_str(&mut m, "model", model_name);
+    j_num(&mut m, "nodes", mesh.num_nodes() as f64);
+    j_num(&mut m, "elements", mesh.num_elements() as f64);
+    j_val(&mut m, "acoustic", acoustic_summary_json(ac));
+    j_r4(&mut m, "assembly_time_ms", ac.assembly_time_ms);
+    j_r4(&mut m, "solve_time_ms", ac.solve_time_ms);
+    j_num(&mut m, "subspace_iters", ac.subspace_iters as f64);
+    JsonValue::Object(m)
+}
+
 pub fn modal_result_to_json(
     model_name: &str,
     mesh: &VolumeMesh,
@@ -2327,6 +2418,9 @@ pub fn write_vtu_for_executed(path: &Path, exec: &ExecutedSimulation) -> Result<
         SimulationOutcome::PrestressedModal(pm) => {
             write_vtu(path, &exec.mesh, &vtu_fields_from_modal(&pm.prestressed_modal))
         }
+        SimulationOutcome::Acoustic(ac) => {
+            write_vtu(path, &exec.mesh, &vtu_fields_from_acoustic(ac))
+        }
         SimulationOutcome::Harmonic(hm) => {
             write_vtu(path, &exec.mesh, &vtu_fields_from_harmonic(hm))
         }
@@ -2382,6 +2476,7 @@ pub fn executed_simulation_to_json(exec: &ExecutedSimulation) -> JsonValue {
         SimulationOutcome::PrestressedModal(pm) => {
             prestressed_modal_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, pm)
         }
+        SimulationOutcome::Acoustic(ac) => acoustic_result_to_json(&exec.spec.name, &exec.mesh, ac),
         SimulationOutcome::Harmonic(hm) => {
             harmonic_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, hm)
         }

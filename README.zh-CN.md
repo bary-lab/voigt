@@ -1,8 +1,8 @@
-# Voigt `v3.6.14`
+# Voigt `v3.6.15`
 
 [English](./README.md) | **简体中文** | [竞品分析](./COMPETITOR_ANALYSIS.md) | [性能基准报告](./BENCHMARK_REPORT.md) | [本地迭代日志](./ITERATION_LOG.md)
 
-**仅 `1,108 KB`（`1.08 MiB`）的 `#![forbid(unsafe_code)]` 纯 Rust 零生产 `unwrap`、支持 `wasm32-unknown-unknown`（内置零文件 I/O `wasm_api`）、单依赖（`flate2`）AI 原生无头 3D 有限元（FEA）多物理场与非线性仿真引擎——完整支持 ISO 10303-21 STEP AP242 曲面 CAD 原生导入（平面/圆柱/圆锥/球面/圆环面）、真多材料装配体（双金属热膨胀失配应力）、经典层合板理论（CLT）ABD 复合材料铺层均质化与逐层 Tsai-Wu 首层失效（FPF）审计、各向同性与真 3D 正交各向异性复合材料静力学、共享刚度矩阵多工况包络分析、非零强制位移边界条件（`disp()`）、3D FEA 切割边界子模型分析（`submodel()`）、螺栓孔承压与双面剪切撕裂余量审计（`bolt_joints`）、ASME VIII 3D 应力线性化（SCL）、线弹性断裂力学（LEFM $K_I / K_{Ic}$ 与自适应 RK4 Paris 疲劳裂纹扩展损伤容限审计）、Total Lagrangian 几何非线性大变形与 3D 可压缩 Neo-Hookean 超弹性橡胶/弹性体有限变形求解器（`solve: hyperelastic`）、非线性 J2 弹塑性、高温 3D Arrhenius-Norton 幂律蠕变与应力松弛及 Larson-Miller 持久断裂寿命审计（`creep()`）、三场耦合 3D 电-热-结构焦耳热多物理场（`voltage()`/`current()`/`solve: joule_heating`）、仅受压单边接触、Winkler 弹性地基/表面弹簧支座、ZZ 闭环自适应网格加密（AMR）、轴承孔余弦载荷/螺栓预紧/高速离心体积力/静水压力载荷、按边界锚点 6 自由度支反力与力矩审计、预应力/应力刚化模态分析与三轴有效模态质量 90% 充分性审计、抗震/航天冲击响应谱分析（SRSS 与 Der Kiureghian CQC）、隐式 Newmark-$\beta$ 瞬态结构动力学、航天级随机振动 PSD（NASA GEVS / MIL-STD-810 + Miles 方程 + Steinberg 三频段疲劳）、模态叠加谐响应（Harmonic FRF）、高周疲劳寿命（Basquin S-N + Goodman/Soderberg）、稳态/瞬态热传导与非线性 Stefan-Boltzmann 热辐射（Newton-Raphson）、热力耦合、模态/屈曲、3D SIMP 拓扑优化、毫秒级 `.vgt` 模型预检（`voigt inspect <file.vgt>`）、语义设计版本对比（`voigt diff`）与零 CDN 交互式 HTML5 3D 云图查看器。**
+**仅 `1,124 KB`（`1.10 MiB`）的 `#![forbid(unsafe_code)]` 纯 Rust 零生产 `unwrap`、支持 `wasm32-unknown-unknown`（内置零文件 I/O `wasm_api`）、单依赖（`flate2`）AI 原生无头 3D 有限元（FEA）多物理场与非线性仿真引擎——完整支持 ISO 10303-21 STEP AP242 曲面 CAD 原生导入（平面/圆柱/圆锥/球面/圆环面）、真多材料装配体（双金属热膨胀失配应力）、经典层合板理论（CLT）ABD 复合材料铺层均质化与逐层 Tsai-Wu 首层失效（FPF）审计、各向同性与真 3D 正交各向异性复合材料静力学、共享刚度矩阵多工况包络分析、非零强制位移边界条件（`disp()`）、3D FEA 切割边界子模型分析（`submodel()`）、螺栓孔承压与双面剪切撕裂余量审计（`bolt_joints`）、ASME VIII 3D 应力线性化（SCL）、线弹性断裂力学（LEFM $K_I / K_{Ic}$ 与自适应 RK4 Paris 疲劳裂纹扩展损伤容限审计）、Total Lagrangian 几何非线性大变形与 3D 可压缩 Neo-Hookean 超弹性橡胶/弹性体有限变形求解器（`solve: hyperelastic`）、非线性 J2 弹塑性、高温 3D Arrhenius-Norton 幂律蠕变与应力松弛及 Larson-Miller 持久断裂寿命审计（`creep()`）、三场耦合 3D 电-热-结构焦耳热多物理场（`voltage()`/`current()`/`solve: joule_heating`）、3D 声学亥姆霍兹腔体共振模态（`pressure_release()`/`solve: acoustic`）、仅受压单边接触、Winkler 弹性地基/表面弹簧支座、ZZ 闭环自适应网格加密（AMR）、轴承孔余弦载荷/螺栓预紧/高速离心体积力/静水压力载荷、按边界锚点 6 自由度支反力与力矩审计、预应力/应力刚化模态分析与三轴有效模态质量 90% 充分性审计、抗震/航天冲击响应谱分析（SRSS 与 Der Kiureghian CQC）、隐式 Newmark-$\beta$ 瞬态结构动力学、航天级随机振动 PSD（NASA GEVS / MIL-STD-810 + Miles 方程 + Steinberg 三频段疲劳）、模态叠加谐响应（Harmonic FRF）、高周疲劳寿命（Basquin S-N + Goodman/Soderberg）、稳态/瞬态热传导与非线性 Stefan-Boltzmann 热辐射（Newton-Raphson）、热力耦合、模态/屈曲、3D SIMP 拓扑优化、毫秒级 `.vgt` 模型预检（`voigt inspect <file.vgt>`）、语义设计版本对比（`voigt diff`）与零 CDN 交互式 HTML5 3D 云图查看器。**
 
 > 专为 3D 打印功能件、航空 5 轴 CNC 机械零件、精密散热器、无人机与机器人结构验证而生，以单个 `< 1 MB` 二进制替代动辄 20–50 GB 的 Ansys / COMSOL 与脆弱的 Fortran/LAPACK 工具链，一站式打通 **STL / OBJ / `bary.scene.v1` / 参数化 CSG → 2D 流形光顺共形 3D 体网格 → 真稀疏矩阵多线程 AMG-PCG 求解 → 影视级 2.5K QHD（2400×1440，2×2 SSAA + SSAO）工程云图 + ParaView `.vtu` + AI 定量工程审计** 全链路。
 
@@ -10,7 +10,7 @@
 
 ## 核心特性
 
-- **极致轻量化单二进制（`release-lite` 1,108 KB / `release` 1.69 MiB）+ 浏览器 WASM32 零 I/O 内存 API（`src/wasm_api.rs`）**：编译期强制 **`#![forbid(unsafe_code)]`**，生产代码 **0 `.unwrap()/.expect()`**，唯一外部依赖 `flate2`，**零 Fortran、零 C++、零 BLAS/LAPACK/MKL/PETSc/JVM 系统依赖**，全平台毫秒级启动；并暴露纯内存零文件 I/O 公共接口（`inspect_dsl_json` / `solve_dsl_json` / `eval_dsl_json` / `diff_dsl_json` / `export_html_viewer` / `list_materials_json`），原生与 **`wasm32-unknown-unknown`** 双目标 0 警告编译通过。
+- **极致轻量化单二进制（`release-lite` 1,124 KB / `release` 1.71 MiB）+ 浏览器 WASM32 零 I/O 内存 API（`src/wasm_api.rs`）**：编译期强制 **`#![forbid(unsafe_code)]`**，生产代码 **0 `.unwrap()/.expect()`**，唯一外部依赖 `flate2`，**零 Fortran、零 C++、零 BLAS/LAPACK/MKL/PETSc/JVM 系统依赖**，全平台毫秒级启动；并暴露纯内存零文件 I/O 公共接口（`inspect_dsl_json` / `solve_dsl_json` / `eval_dsl_json` / `diff_dsl_json` / `export_html_viewer` / `list_materials_json`），原生与 **`wasm32-unknown-unknown`** 双目标 0 警告编译通过。
 - **原生 ISO 10303-21 STEP AP242 曲面 CAD 解析导入（`geometry: step("part.stp")`）与真多材料装配体（`region(box=[...], material=...)`）**：纯 Rust 零新增依赖解析 **平面（`PLANE`）、圆柱（`CYLINDRICAL_SURFACE`）、圆锥（`CONICAL_SURFACE`）、球面（`SPHERICAL_SURFACE`）与圆环面（`TOROIDAL_SURFACE`）** 五类解析 B-Rep 实体，覆盖 95% 以上工业 CNC STEP 模型，水密缝合并自动检出螺栓孔锚点；同时支持按单元分配多材料属性，全求解器通用。
 - **严谨有限元数学与物理内核**：
   - 支持 **HEX8 C3D8I**（Wilson-Taylor-Beresford 非协调模态单元级静态凝聚，彻底消除弯曲剪切锁死并通过 3D 斑块测试）、**HEX8 $\bar{B}$**（选择性缩减体积积分消除不可压缩塑性体积锁死）、**TET4** 与二阶 **TET10**（`C3D10`，4 点精确刚度积分 / 11 点一致质量 / HRZ 正定集中质量）。
@@ -22,7 +22,7 @@
   - **非线性 J2 弹塑性（`solve: plastic(...)`）与高温 3D Arrhenius-Norton 幂律蠕变/应力松弛及 Larson-Miller 持久寿命审计（`creep(duration_h=1000, temp=650, steps=20, max_strain_pct=1.0)`）**：增量加载步 + 径向回归塑性 + 一致切线模量 $C^{\text{ep}}$，叠加自适应子步隐式中点（Crank-Nicolson）3D Norton 偏应力蠕变积分（$\dot{\varepsilon}_c = A\sigma_{\text{vm}}^n e^{-Q/(RT)}$）与等效蠕变载荷 $\mathbf{F}_c = \int \mathbf{B}^T\mathbf{D}\boldsymbol{\varepsilon}_c\,dV$，兼容非零 `disp()` 应力松弛与温度场热-蠕变耦合，内置 Larson-Miller 持久断裂寿命校核与 `CREEP_STRAIN_EXCEEDED` / `CREEP_RUPTURE_RISK` 审计。
   - **仅受压单边接触支座（`support(..., mode="compression_only")`）与 Winkler 弹性地基/表面弹簧（`foundation(face="...", k=1e8, kt=2e7)`）**：主动集 Signorini 罚函数迭代接触（受压承载、受拉脱开），叠加精确表面高斯积分一致弹簧刚度 $\mathbf{K}_f=\int_\Gamma k_n(\mathbf{n}\otimes\mathbf{n})+k_t(\mathbf{I}-\mathbf{n}\otimes\mathbf{n})\,d\Gamma$，真实模拟橡胶隔振垫、密封垫片与土基支承，全求解器通用且可无刚性固支自然消除刚体模态。
   - **稳态/瞬态热传导 + 非线性 Stefan-Boltzmann 热辐射（`radiation(...)`）+ 热-力耦合 + 三场耦合 3D 电-热-结构焦耳热（`voltage()` / `current()` / `solve: joule_heating`）**：固定温度、总功率/热通量、对流 Robin 与非线性热辐射边界，叠加 3D 稳态电传导（$-\nabla\cdot(\sigma_e\nabla V)=0$）精确计算直流电阻 $R$、电流 $I$、电流密度 $\mathbf{J}$ 与空间焦耳体热源 $q=\sigma_e\|\nabla V\|^2$，无缝串联热传导与热膨胀结构应力求解并自动触发 `JOULE_OVERHEAT` 审计。
-  - **固有频率模态（三轴 90% 有效模态质量充分性审计）、预应力模态（`prestressed_modal`）、抗震/冲击响应谱（`spectrum(method=cqc|srss)`）、隐式 Newmark-$\beta$ 瞬态动力学、航天随机振动 PSD、谐响应 FRF 与线性屈曲**：$M$-范数归一化 Bathe 逆子空间迭代（含全质量矩阵 $\Gamma_{k,d}$ 与 NASA-STD-7002 / ASCE 7 90% 有效模态质量检查）、**基座激励响应谱（SRSS 与 Der Kiureghian 1981 CQC $\rho_{ij}$ 模态组合、旋转不变 Von Mises 谱应力与基底剪力）**、预应力模态、瞬态动力学、随机振动 PSD、谐响应与欧拉线性屈曲。
+  - **固有频率模态（三轴 90% 有效模态质量充分性审计）、预应力模态（`prestressed_modal`）、3D 声学亥姆霍兹腔体共振模态（`solve: acoustic`、`pressure_release()`）、抗震/冲击响应谱（`spectrum(method=cqc|srss)`）、隐式 Newmark-$\beta$ 瞬态动力学、航天随机振动 PSD、谐响应 FRF 与线性屈曲**：$M$-范数归一化 Bathe 逆子空间迭代（含全质量矩阵 $\Gamma_{k,d}$ 与 90% 有效模态质量检查）、**3D 声学亥姆霍兹特征值求解（封闭刚壁移频跳过 $f_0=0$ 常压模态、开口泄压 $p=0$ 边界、`air`/`water`/`helium` 介质预设）**、响应谱 SRSS/CQC、预应力模态、瞬态动力学、随机振动 PSD、谐响应与欧拉线性屈曲。
   - **高周疲劳寿命（`fatigue(cycles=1e6, R=-1)`）与线弹性断裂力学 LEFM / Paris 疲劳裂纹扩展损伤容限审计（`fracture(type=through|edge|surface, a0=0.5, width=..., r_ratio=0.1)`）**：内置 14 种材料耐久极限 $S_e$、Basquin S-N、**Modified Goodman / Soderberg**，以及经手册验证的 $K_{Ic}$、$\Delta K_{\text{th}}$ 与 Paris 常数 $(C, m)$，精确计算中心穿透（Feddersen）、单边（Tada-Paris-Irwin）与半椭圆表面裂纹（Newman-Raju）的 $K_I$、脆断安全系数 $SF_K$、临界裂纹长度 $a_c$、门槛止裂判定与自适应 RK4 Paris 扩展寿命 $N_{\text{prop}}$ 及无损检测周期 $N_{\text{prop}}/2$。
   - **3D SIMP 拓扑优化**：Bourdin 密度过滤 + Wang-Lazarov-Sigmund Heaviside $\beta$-延拓 0/1 投影 + OC 二分体积约束 + 传力路径连通性保障提取 + 镂空实体真物理复算与 `.stl` 导出。
 - **内置纯 Rust 2.5K QHD 影视级 3D 渲染、零 CDN 单文件 HTML5 3D 交互查看器（`--out-html`）与 ParaView 导出**：**2×2 超采样抗锯齿（SSAA）**、折痕感知平滑顶点 Phong 着色、Fresnel 边缘光、多线程 **16-Tap Vogel-Disk 屏幕空间环境光遮蔽（SSAO）**、像素级科学色标（**Turbo / Viridis / Bright-Floor Inferno / Jet**），并支持一键导出离线交互式单文件 HTML5 3D 浏览器（鼠标拖拽旋转/滚轮缩放/色标切换/变形放大滑块/网格线框/热点定位与 FoS/ZZ HUD），同时支持标准 `.vtu` / `.json` / `.stl` 导出。
@@ -48,7 +48,7 @@
 
 ## 黄金解析解精度与大规模压测结果
 
-全部解析解与非线性基准固化于 `tests/analytical_benchmarks.rs`，混沌边界测试固化于 `tests/chaos_hardening.rs`（**73/73 全绿**）：
+全部解析解与非线性基准固化于 `tests/analytical_benchmarks.rs`，混沌边界测试固化于 `tests/chaos_hardening.rs`（**74/74 全绿**）：
 
 | 规模档位（HEX8 C3D8I 悬臂梁） | 单元数 | 自由度（DOFs） | 并行组装 | AMG-PCG 求解 | 迭代步 | OS 峰值内存 | Timoshenko 误差 |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -56,14 +56,14 @@
 | **50k DOF** | 14,400 | 49,920 | **139.0 ms** | **2.69 s** | 155 | 386 MB | **1.009%** |
 | **200k DOF** | 62,500 | 204,828 | **472.4 ms** | **11.63 s** | 191 | 1,587 MB | **0.925%** |
 
-详细对比与全部 34 项 NAFEMS/解析解/非线性/Neo-Hookean 超弹性大应变/三场电-热-结构焦耳热/高温 Norton 蠕变与应力松弛/瞬态结构 DAF 与能量守恒/LEFM 断裂力学/响应谱 CQC/CLT 层合板/子模型/螺栓审计/强制位移/热辐射/多材料/随机振动/谐响应/疲劳/STEP 曲面误差数据请参阅 [BENCHMARK_REPORT.md](./BENCHMARK_REPORT.md)。
+详细对比与全部 35 项 NAFEMS/解析解/非线性/3D 声学亥姆霍兹腔体模态/Neo-Hookean 超弹性大应变/三场电-热-结构焦耳热/高温 Norton 蠕变与应力松弛/瞬态结构 DAF 与能量守恒/LEFM 断裂力学/响应谱 CQC/CLT 层合板/子模型/螺栓审计/强制位移/热辐射/多材料/随机振动/谐响应/疲劳/STEP 曲面误差数据请参阅 [BENCHMARK_REPORT.md](./BENCHMARK_REPORT.md)。
 
 ---
 
 ## 快速上手
 
 ```bash
-# 编译单二进制（release-lite 仅 1,108 KB，release 仅 1.69 MiB）或 WASM32 库
+# 编译单二进制（release-lite 仅 1,124 KB，release 仅 1.71 MiB）或 WASM32 库
 cargo build --profile release-lite
 cargo build --release
 cargo check --lib --target wasm32-unknown-unknown

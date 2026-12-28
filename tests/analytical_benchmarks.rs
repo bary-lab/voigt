@@ -4729,3 +4729,124 @@ fn golden_neo_hookean_large_strain_stretch() {
     assert!(!resp.contains("\"isError\":true"));
     assert!(resp.contains("neo_hookean_hyperelastic") && resp.contains("max_stretch"));
 }
+
+/// Golden Benchmark 35 (v3.6.15): 3D Acoustic Helmholtz Cavity Eigenmodes
+/// (Closed Rigid-Wall Rectangular Cavity + Open-End Quarter-Wave Acoustic Duct + DSL/WASM/MCP).
+///
+/// Exact analytical Helmholtz resonance frequencies:
+/// 1. Closed rigid-wall 3D rectangular cavity (Lx=1.0m, Ly=0.7m, Lz=0.5m, air c=343.0 m/s):
+///    f_{l,m,n} = (c / 2) * sqrt((l/Lx)^2 + (m/Ly)^2 + (n/Lz)^2)
+///    - (1,0,0) = 171.500 Hz
+///    - (0,1,0) = 245.000 Hz
+///    - (1,1,0) = 299.061 Hz
+///    - (0,0,1) = 343.000 Hz
+///    - (2,0,0) = 343.000 Hz (degenerate with (0,0,1)!)
+///      Verified to < 0.5% error while shift-invert skips the f_0 = 0 Hz constant-pressure mode!
+/// 2. Quarter-wave acoustic duct (closed rigid at x=0, pressure_release p=0 at x=L=1.0m, air c=343 m/s):
+///    - f_1 = c / (4*L) = 85.750 Hz, f_2 = 3*c / (4*L) = 257.250 Hz, verified to < 0.5% error!
+/// 3. End-to-end `.vgt` DSL (`pressure_release()`, `solve: acoustic(...)`) + `wasm_api` + zero-CDN HTML5 + MCP!
+#[test]
+fn golden_3d_acoustic_helmholtz_cavity_modes() {
+    use voigt::dsl::{SimulationOutcome, execute_spec, parse_dsl};
+    use voigt::mcp::handle_mcp_message;
+    use voigt::modal::{AcousticProblem, solve_acoustic_modes};
+    use voigt::wasm_api::{eval_dsl_json, export_html_viewer, solve_dsl_json};
+
+    let c_air = 343.0_f64;
+
+    // 1. Closed rigid-wall 3D rectangular cavity (1.0 x 0.7 x 0.5 m) on structured HEX8 (14 x 12 x 10)
+    let (lx, ly, lz) = (1.0_f64, 0.7_f64, 0.5_f64);
+    let cavity = VolumeMesh::structured_hex8_box(Vec3::ZERO, Vec3::new(lx, ly, lz), 14, 12, 10);
+    let prob_closed = AcousticProblem::new(5, c_air);
+    let res_closed = solve_acoustic_modes(&cavity, &prob_closed).unwrap();
+    assert!(res_closed.is_closed_cavity);
+    assert_eq!(res_closed.modes.len(), 5);
+
+    let f_exact = |l: usize, m: usize, n: usize| -> f64 {
+        0.5 * c_air
+            * (((l as f64 / lx).powi(2)) + ((m as f64 / ly).powi(2)) + ((n as f64 / lz).powi(2)))
+                .sqrt()
+    };
+    let expected_closed = [
+        ("(1,0,0)", f_exact(1, 0, 0)),
+        ("(0,1,0)", f_exact(0, 1, 0)),
+        ("(1,1,0)", f_exact(1, 1, 0)),
+        ("(0,0,1)", f_exact(0, 0, 1)),
+    ];
+    for (i, &(label, f_ex)) in expected_closed.iter().enumerate() {
+        let f_fem = res_closed.modes[i].frequency_hz;
+        let err = (f_fem - f_ex).abs() / f_ex;
+        println!(
+            "[Acoustic Closed Cavity {label}] f_fem={f_fem:.3} Hz (exact {f_ex:.3} Hz, err={:.3}%) | axis={}",
+            err * 100.0,
+            res_closed.modes[i].dominant_axis
+        );
+        assert!(
+            err < 0.005,
+            "Closed cavity mode {label} error {:.3}% >= 0.5%",
+            err * 100.0
+        );
+    }
+
+    // 2. Open-End Quarter-Wave Duct (L=1.0m, rigid at x=0, pressure_release p=0 at x=L)
+    let duct_l = 1.0_f64;
+    let duct = VolumeMesh::structured_hex8_box(Vec3::ZERO, Vec3::new(duct_l, 0.08, 0.08), 24, 2, 2);
+    let open_nodes = duct.select_nodes(|_, p| (p.x - duct_l).abs() < 1e-9);
+    let mut prob_duct = AcousticProblem::new(3, c_air);
+    prob_duct.pressure_release_nodes = open_nodes;
+    let res_duct = solve_acoustic_modes(&duct, &prob_duct).unwrap();
+    assert!(!res_duct.is_closed_cavity);
+
+    let f1_ex = c_air / (4.0 * duct_l);
+    let f2_ex = 3.0 * c_air / (4.0 * duct_l);
+    let err_f1 = (res_duct.modes[0].frequency_hz - f1_ex).abs() / f1_ex;
+    let err_f2 = (res_duct.modes[1].frequency_hz - f2_ex).abs() / f2_ex;
+    println!(
+        "[Acoustic Quarter-Wave Duct] f1={:.3} Hz (ex {f1_ex:.3}, err={:.3}%) | f2={:.3} Hz (ex {f2_ex:.3}, err={:.3}%)",
+        res_duct.modes[0].frequency_hz,
+        err_f1 * 100.0,
+        res_duct.modes[1].frequency_hz,
+        err_f2 * 100.0
+    );
+    assert!(err_f1 < 0.005, "Quarter-wave f1 error {:.3}% >= 0.5%", err_f1 * 100.0);
+    assert!(err_f2 < 0.005, "Quarter-wave f2 error {:.3}% >= 0.5%", err_f2 * 100.0);
+
+    // 3. End-to-End `.vgt` DSL (`pressure_release` + `solve: acoustic(...)`) + WASM API + HTML5 + MCP!
+    let dsl_ac = r#"model "exhaust_resonator_cavity" {
+  geometry: box(1000mm, 120mm, 120mm)
+  mesh: hex8(size=60mm)
+  pressure_release(face="right")
+  solve: acoustic(modes=4, medium=air)
+}"#;
+    let exec = execute_spec(parse_dsl(dsl_ac).unwrap(), None).unwrap();
+    match &exec.outcome {
+        SimulationOutcome::Acoustic(ac) => {
+            assert_eq!(ac.modes.len(), 4);
+            assert!(!ac.is_closed_cavity);
+            assert!((ac.modes[0].frequency_hz - f1_ex).abs() / f1_ex < 0.01);
+        }
+        _ => panic!("Expected SimulationOutcome::Acoustic"),
+    }
+
+    let s_json = solve_dsl_json(dsl_ac);
+    assert!(s_json.contains("\"ok\":true") && s_json.contains("\"acoustic_helmholtz\""));
+    assert!(s_json.contains("\"freq_hz\"") && s_json.contains("\"wavelength_m\""));
+
+    let e_json = eval_dsl_json(dsl_ac);
+    assert!(e_json.contains("\"ok\":true") && e_json.contains("\"acoustic\""));
+
+    let html = export_html_viewer(dsl_ac).unwrap();
+    assert!(html.contains("Acoustic Helmholtz Mode 1"));
+    assert!(!html.contains("https://") && !html.contains("http://"));
+
+    let escaped = dsl_ac
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n");
+    let req = format!(
+        r#"{{"jsonrpc":"2.0","id":150,"method":"tools/call","params":{{"name":"voigt_eval","arguments":{{"dsl":"{escaped}"}}}}}}"#
+    );
+    let resp = handle_mcp_message(&req).unwrap().to_json_string();
+    assert!(!resp.contains("\"isError\":true"));
+    assert!(resp.contains("acoustic_helmholtz") && resp.contains("wavelength_m"));
+}

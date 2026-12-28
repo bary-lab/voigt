@@ -3,8 +3,9 @@ use std::collections::BTreeMap;
 use crate::dsl::{AdaptiveStep, DslStatement, ExecutedSimulation, SimulationOutcome, SolveSpec};
 use crate::dynamics::TransientDynamicResult;
 use crate::export::{
-    creep_summary_json, electro_thermal_summary_json, fracture_result_to_json,
-    hyperelastic_summary_json, laminate_audit_to_json, response_spectrum_summary_json,
+    acoustic_summary_json, creep_summary_json, electro_thermal_summary_json,
+    fracture_result_to_json, hyperelastic_summary_json, laminate_audit_to_json,
+    response_spectrum_summary_json,
 };
 use crate::geometry::NamedHole;
 use crate::harmonic::{FatigueResult, FractureResult, HarmonicResult, evaluate_fatigue};
@@ -12,7 +13,7 @@ use crate::json::{JsonValue, j_bool, j_num, j_r2, j_r4, j_str, j_val};
 use crate::material::{LaminateAudit, Material, builtin_materials};
 use crate::math::Vec3;
 use crate::mesh::VolumeMesh;
-use crate::modal::{ModalResult, PrestressedModalResult};
+use crate::modal::{AcousticResult, ModalResult, PrestressedModalResult};
 use crate::nonlinear::NonlinearStaticResult;
 use crate::plastic::{CreepResult, PlasticResult};
 use crate::random_vib::{RandomVibResult, ResponseSpectrumResult};
@@ -115,6 +116,7 @@ pub struct EngineeringAudit {
     pub creep_audit: Option<Box<CreepResult>>,
     pub electro_thermal: Option<Box<ElectroThermalResult>>,
     pub hyperelastic: Option<Box<NonlinearStaticResult>>,
+    pub acoustic: Option<Box<AcousticResult>>,
     pub modal_mass_ratios_xyz: Option<[f64; 3]>,
     pub response_spectrum: Option<Box<ResponseSpectrumResult>>,
     pub hotspots: Vec<HotspotInfo>,
@@ -287,6 +289,9 @@ impl EngineeringAudit {
         if let Some(ref hy) = self.hyperelastic {
             j_val(&mut m, "hyperelastic", hyperelastic_summary_json(hy));
         }
+        if let Some(ref ac) = self.acoustic {
+            j_val(&mut m, "acoustic", acoustic_summary_json(ac));
+        }
         if let Some(mr) = self.modal_mass_ratios_xyz {
             j_val(&mut m, "cumulative_modal_mass_ratios_xyz", JsonValue::Array(mr.iter().map(|&v| JsonValue::Number(r4(v))).collect()));
         }
@@ -432,6 +437,7 @@ pub fn audit_executed_simulation(exec: &ExecutedSimulation) -> EngineeringAudit 
             };
             audit_prestressed_modal(&exec.spec.name, &exec.material, pm, ex)
         }
+        SimulationOutcome::Acoustic(ac) => audit_acoustic(&exec.spec.name, ac),
         SimulationOutcome::Harmonic(hm) => audit_harmonic(&exec.spec.name, hm),
         SimulationOutcome::TransientDynamic(td) => {
             let target = match exec.spec.solve {
@@ -980,6 +986,7 @@ pub fn audit_static(
         creep_audit: None,
         electro_thermal: None,
         hyperelastic: None,
+        acoustic: None,
         modal_mass_ratios_xyz: None,
         response_spectrum: None,
         hotspots,
@@ -1321,10 +1328,58 @@ pub fn audit_thermal(
         creep_audit: None,
         electro_thermal: None,
         hyperelastic: None,
+        acoustic: None,
         modal_mass_ratios_xyz: None,
         response_spectrum: None,
         hotspots,
         recommendations: recs,
+        material_alternatives: Vec::new(),
+    }
+}
+
+/// Deterministic Engineering Audit for 3D Acoustic Helmholtz Cavity Eigenmodes.
+pub fn audit_acoustic(model_name: &str, ac: &AcousticResult) -> EngineeringAudit {
+    let f1 = ac.modes.first().map(|m| m.frequency_hz);
+    EngineeringAudit {
+        model_name: model_name.to_string(),
+        analysis: "acoustic_helmholtz".into(),
+        verdict: AuditVerdict::Pass,
+        score_0_100: 95,
+        target_safety_factor: 1.0,
+        min_safety_factor: None,
+        yield_ratio: None,
+        max_von_mises_mpa: None,
+        max_displacement_mm: None,
+        stress_concentration_est: None,
+        zz_error_pct: None,
+        max_tsai_wu_index: None,
+        max_eq_plastic_strain: None,
+        plastic_zone_pct: None,
+        max_green_strain: None,
+        harmonic_peak_freq_hz: None,
+        harmonic_peak_q: None,
+        dynamic_amplification_factor: None,
+        fatigue: None,
+        adaptive_history: Vec::new(),
+        max_temp_c: None,
+        thermal_margin_c: None,
+        first_natural_freq_hz: f1,
+        reactions: Vec::new(),
+        equilibrium_force_residual_n: None,
+        equilibrium_moment_residual_nm: None,
+        governing_loadcase: None,
+        stress_linearization: Vec::new(),
+        bolt_joints: Vec::new(),
+        laminate_audit: None,
+        fracture_audit: None,
+        creep_audit: None,
+        electro_thermal: None,
+        hyperelastic: None,
+        acoustic: Some(Box::new(ac.clone())),
+        modal_mass_ratios_xyz: None,
+        response_spectrum: None,
+        hotspots: Vec::new(),
+        recommendations: Vec::new(),
         material_alternatives: Vec::new(),
     }
 }
@@ -1459,6 +1514,7 @@ pub fn audit_modal(
         creep_audit: None,
         electro_thermal: None,
         hyperelastic: None,
+        acoustic: None,
         modal_mass_ratios_xyz: Some(modal.cumulative_mass_ratios),
         response_spectrum: None,
         hotspots: Vec::new(),
@@ -1535,6 +1591,7 @@ pub fn audit_harmonic(model_name: &str, hm: &HarmonicResult) -> EngineeringAudit
         creep_audit: None,
         electro_thermal: None,
         hyperelastic: None,
+        acoustic: None,
         modal_mass_ratios_xyz: None,
         response_spectrum: None,
         hotspots: Vec::new(),
@@ -1619,6 +1676,7 @@ pub fn audit_transient_dynamic(
         creep_audit: None,
         electro_thermal: None,
         hyperelastic: None,
+        acoustic: None,
         modal_mass_ratios_xyz: None,
         response_spectrum: None,
         hotspots: vec![HotspotInfo {
@@ -1720,6 +1778,7 @@ pub fn audit_random_vibration(
         creep_audit: None,
         electro_thermal: None,
         hyperelastic: None,
+        acoustic: None,
         modal_mass_ratios_xyz: None,
         response_spectrum: None,
         hotspots: vec![HotspotInfo {
@@ -1891,6 +1950,7 @@ pub fn audit_response_spectrum(
         creep_audit: None,
         electro_thermal: None,
         hyperelastic: None,
+        acoustic: None,
         modal_mass_ratios_xyz: Some(rs.modal_result.cumulative_mass_ratios),
         response_spectrum: Some(Box::new(rs.clone())),
         hotspots: vec![HotspotInfo {
@@ -2204,6 +2264,7 @@ fn outcome_mass_kg(exec: &ExecutedSimulation) -> f64 {
             }),
         SimulationOutcome::Modal(md) => md.total_mass_kg,
         SimulationOutcome::PrestressedModal(pm) => pm.prestressed_modal.total_mass_kg,
+        SimulationOutcome::Acoustic(ac) => ac.cavity_volume_m3 * 1.204,
         SimulationOutcome::Harmonic(hm) => hm.total_mass_kg,
         SimulationOutcome::TransientDynamic(td) => td.total_mass_kg,
         SimulationOutcome::RandomVibration(rv) => rv.total_mass_kg,

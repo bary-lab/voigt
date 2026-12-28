@@ -464,3 +464,20 @@
     - **-30% 大应变压缩（$\lambda_1=0.70$）**：$J=0.959627$、$\sigma_{11}=-1.0098\,\text{MPa}$，误差全部 **`0.00000%`**；
     - 同步验证 `.vgt` DSL `solve: hyperelastic` + `wasm_api` + 零 CDN HTML5 + MCP `voigt_eval` 全闭环。
   - 全量验收：`#![forbid(unsafe_code)]`、`PRODUCTION_UNWRAP_EXPECT_COUNT=0`、唯一依赖 `flate2`、`cargo clippy --all-targets -- -D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings` 零警告、`wasm32-unknown-unknown` 零警告、`cargo test` **73/73 全绿**、`release-lite` **1,108 KB**（`1,134,848 bytes` / `1.08 MiB`，严格 `<= 1.12 MiB` 且 `<= 1.15 MB`）、`release` **1.69 MiB**（`1,775,264 bytes`）。
+
+
+## v3.6.15 — 3D 声学亥姆霍兹腔体共振模态求解器（`pressure_release()` / `solve: acoustic`，第 35 项黄金解析基准里程碑）
+- **3D 亥姆霍兹声学特征值求解器（`src/modal.rs`）**：
+  - 提炼共享 `solve_spd_bathe_subspace` 逆子空间迭代核，并复用 `element_thermal_matrices(k=1, rho_cp=1)` 装配 3D 标量声学刚度矩阵 $\mathbf{K}_a = \int \mathbf{B}^T\mathbf{B}\,dV$ 与一致声学质量矩阵 $\mathbf{M}_a = \int \mathbf{N}^T\mathbf{N}\,dV$（支持 `TET4`/`TET10`/`HEX8`）。
+  - 实现 `solve_acoustic_modes`：
+    - 封闭刚壁腔体（自然 Neumann $\partial p / \partial n = 0$）自动采用位移移频 Shift-Invert（$\mathbf{K}_\sigma = \mathbf{K}_a + \sigma \mathbf{M}_a$）跳过 $f_0 = 0\,\text{Hz}$ 常压刚体模态并精确提取前 $N$ 阶非零声学驻波共振模态；
+    - 开口泄压边界 `pressure_release(face)`（Dirichlet $p = 0$）支持管路、倒相孔与开口谐振腔分析；
+    - 内置声学介质预设（`air=343`, `water=1480`, `seawater=1531`, `helium=972`, `co2=267`, `hydrogen=1286` m/s）与任意自定义声速 `c=...`，输出共振频率 `freq_hz`、波长 `wavelength_m`、波数 `wavenumber_rad_m`、归一化声压振型、主导轴与压力节面占比。
+- **全栈贯通（`src/dsl.rs`, `src/export.rs`, `src/audit.rs`, `src/main.rs`, `src/mcp.rs`, `src/wasm_api.rs`）**：
+  - 在 `.vgt` DSL 新增 `pressure_release(face=...)` 与 `solve: acoustic(modes=6, c=343.0, medium=air|water)`，全链路接入 JSON（`acoustic` 报告）、VTU（`AcousticPressure_Mode1` 等）、零 CDN HTML5 查看器、CLI、MCP 与 `wasm_api`。
+- **第 35 项黄金解析基准与全红线验收**：
+  - 新增 `golden_3d_acoustic_helmholtz_cavity_modes`：
+    - 封闭刚壁 3D 矩形声腔（`1.0 × 0.7 × 0.5 m`，空气 $c=343.0\,\text{m/s}$）：`(1,0,0)=171.860 Hz`（精确 `171.500`, 误差 **0.210%**, `X`）、`(0,1,0)=245.700 Hz`（精确 `245.000`, 误差 **0.286%**, `Y`）、`(1,1,0)=299.841 Hz`（精确 `299.061`, 误差 **0.261%**, `3D/Coupled`）、`(0,0,1)=344.412 Hz`（精确 `343.000`, 误差 **0.412%**, `Z`）；
+    - 一端开口四分之一波长声管（`L=1.0 m`, `pressure_release(x_max)`）：$f_1 = 85.765\,\text{Hz}$（精确 `85.750`, 误差 **0.018%**）、$f_2 = 257.663\,\text{Hz}$（精确 `257.250`, 误差 **0.161%**）；
+    - 同步验证 `.vgt` DSL `pressure_release` + `solve: acoustic` + `wasm_api` + 零 CDN HTML5 + MCP `voigt_eval` 全链路贯通。
+  - 全量验收：`#![forbid(unsafe_code)]`、`PRODUCTION_UNWRAP_EXPECT_COUNT=0`、唯一依赖 `flate2`、`cargo clippy --all-targets -- -D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings` 零警告、`wasm32-unknown-unknown` 零警告、`cargo test` **74/74 全绿**（**35 项黄金解析基准**）、`release-lite` **1,124 KB**（`1,151,440 bytes` / `1.10 MiB`，严格 `<= 1.15 MiB`）、`release` **1.71 MiB**（`1,791,808 bytes`）。
