@@ -25,6 +25,31 @@ pub enum ConstitutiveModel {
         mu_override: Option<f64>,
         lambda_override: Option<f64>,
     },
+    /// Compressible 2-parameter Mooney-Rivlin hyperelasticity:
+    /// `W(F) = C10*(I1 - 3 - 2*ln J) + C01*(I2 - 3 - 4*ln J) + (lambda_eff/2)*(ln J)^2`
+    /// with initial shear modulus `mu_0 = 2*(C10 + C01)` (exact Neo-Hookean limit when `C01 = 0`).
+    MooneyRivlin {
+        c10_override: Option<f64>,
+        c01_override: Option<f64>,
+        lambda_override: Option<f64>,
+    },
+}
+
+impl ConstitutiveModel {
+    pub fn is_hyperelastic(self) -> bool {
+        matches!(
+            self,
+            ConstitutiveModel::NeoHookean { .. } | ConstitutiveModel::MooneyRivlin { .. }
+        )
+    }
+
+    pub fn model_name(self) -> &'static str {
+        match self {
+            ConstitutiveModel::SaintVenantKirchhoff => "svk",
+            ConstitutiveModel::NeoHookean { .. } => "neo_hookean",
+            ConstitutiveModel::MooneyRivlin { .. } => "mooney_rivlin",
+        }
+    }
 }
 
 /// Configuration for 3D Total Lagrangian Geometrically Nonlinear Large-Deformation Static Solver.
@@ -106,8 +131,14 @@ pub struct NonlinearStepRecord {
 pub struct NonlinearStaticResult {
     /// Final converged true Cauchy stress / finite displacement summary.
     pub static_result: StaticResult,
-    /// True if solved with compressible Neo-Hookean hyperelastic constitutive law.
+    /// True if solved with compressible hyperelastic constitutive law (Neo-Hookean or Mooney-Rivlin).
     pub is_hyperelastic: bool,
+    /// Constitutive model identifier: `"svk"`, `"neo_hookean"`, or `"mooney_rivlin"`.
+    pub hyperelastic_model: &'static str,
+    /// Effective hyperelastic constant C10 [Pa] (present for Neo-Hookean & Mooney-Rivlin).
+    pub c10_pa: Option<f64>,
+    /// Effective hyperelastic constant C01 [Pa] (0.0 for Neo-Hookean; >= 0 for Mooney-Rivlin).
+    pub c01_pa: Option<f64>,
     /// Maximum norm of Green-Lagrange strain across all Gauss points.
     pub max_green_strain: f64,
     /// Maximum principal stretch ratio lambda_max across all Gauss points.
@@ -254,14 +285,17 @@ struct TlGaussEval {
 #[derive(Debug, Clone)]
 enum TlMatEntry {
     Svk(Box<[[f64; 6]; 6]>),
-    NeoHookean { lambda: f64, mu: f64 },
+    /// Unified compressible 2-parameter Mooney-Rivlin (reduces identically to Neo-Hookean when `c01 == 0`).
+    Hyperelastic { c10: f64, c01: f64, lambda: f64 },
 }
 
 /// Evaluate Total Lagrangian constitutive response at a single Gauss point:
 /// - SVK: `S = C : E`, constant material tangent `C`
-/// - Compressible Neo-Hookean: `W = (mu/2)*(I1 - 3 - 2*ln J) + (lambda/2)*(ln J)^2`,
-///   `S = mu*(I - C^-1) + lambda*(ln J)*C^-1`,
-///   `C_IJKL = lambda*C^-1_IJ*C^-1_KL + (mu - lambda*ln J)*(C^-1_IK*C^-1_JL + C^-1_IL*C^-1_JK)`.
+/// - Compressible 2-parameter Mooney-Rivlin (exact Neo-Hookean when `c01 = 0, c10 = mu/2`):
+///   `W = C10*(I1 - 3 - 2*ln J) + C01*(I2 - 3 - 4*ln J) + (lambda/2)*(ln J)^2`,
+///   `S = 2*C10*I + 2*C01*(I1*I - C) + (lambda*ln J - 2*C10 - 4*C01)*C^-1`,
+///   `C_IJKL = lambda*C^-1_IJ*C^-1_KL + (2*C10 + 4*C01 - lambda*ln J)*(C^-1_IK*C^-1_JL + C^-1_IL*C^-1_JK)`
+///   `+ 4*C01*(delta_IJ*delta_KL - 0.5*(delta_IK*delta_JL + delta_IL*delta_JK))`.
 #[inline]
 fn eval_tl_gauss_point(
     grads0: &[[f64; 3]],
@@ -292,12 +326,12 @@ fn eval_tl_gauss_point(
     let c00 = f[0][0] * f[0][0] + f[1][0] * f[1][0] + f[2][0] * f[2][0];
     let c11 = f[0][1] * f[0][1] + f[1][1] * f[1][1] + f[2][1] * f[2][1];
     let c22 = f[0][2] * f[0][2] + f[1][2] * f[1][2] + f[2][2] * f[2][2];
-    let c01 = f[0][0] * f[0][1] + f[1][0] * f[1][1] + f[2][0] * f[2][1];
+    let c01_c = f[0][0] * f[0][1] + f[1][0] * f[1][1] + f[2][0] * f[2][1];
     let c12 = f[0][1] * f[0][2] + f[1][1] * f[1][2] + f[2][1] * f[2][2];
     let c20 = f[0][2] * f[0][0] + f[1][2] * f[1][0] + f[2][2] * f[2][0];
-    let e_voigt = [0.5 * (c00 - 1.0), 0.5 * (c11 - 1.0), 0.5 * (c22 - 1.0), c01, c12, c20];
+    let e_voigt = [0.5 * (c00 - 1.0), 0.5 * (c11 - 1.0), 0.5 * (c22 - 1.0), c01_c, c12, c20];
 
-    let [c_ev1, _, c_ev3] = StressTensor::from_voigt([c00, c11, c22, c01, c12, c20]).principal_stresses();
+    let [c_ev1, _, c_ev3] = StressTensor::from_voigt([c00, c11, c22, c01_c, c12, c20]).principal_stresses();
     let lam_max = c_ev1.max(1e-12).sqrt();
     let lam_min = c_ev3.max(1e-12).sqrt();
     let max_log_strain = lam_max.ln().abs().max(lam_min.ln().abs());
@@ -315,36 +349,47 @@ fn eval_tl_gauss_point(
             }
             (s, d)
         }
-        &TlMatEntry::NeoHookean { lambda, mu } => {
+        &TlMatEntry::Hyperelastic { c10, c01, lambda } => {
             if det_f <= 1e-12 {
                 ([0.0; 6], [[0.0; 6]; 6])
             } else {
-                let c_mat = Mat3([[c00, c01, c20], [c01, c11, c12], [c20, c12, c22]]);
+                let c_mat = Mat3([[c00, c01_c, c20], [c01_c, c11, c12], [c20, c12, c22]]);
                 let ci = c_mat
                     .inverse()
                     .map(|(inv, _)| inv.0)
                     .unwrap_or([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
+                let i1 = c00 + c11 + c22;
                 let ln_j = det_f.ln();
-                let coeff = lambda * ln_j - mu;
+                let a_iso = 2.0 * c10 + 2.0 * c01 * i1;
+                let b_c = -2.0 * c01;
+                let coeff = lambda * ln_j - 2.0 * c10 - 4.0 * c01;
                 let s = [
-                    mu + coeff * ci[0][0],
-                    mu + coeff * ci[1][1],
-                    mu + coeff * ci[2][2],
-                    coeff * ci[0][1],
-                    coeff * ci[1][2],
-                    coeff * ci[2][0],
+                    a_iso + b_c * c00 + coeff * ci[0][0],
+                    a_iso + b_c * c11 + coeff * ci[1][1],
+                    a_iso + b_c * c22 + coeff * ci[2][2],
+                    b_c * c01_c + coeff * ci[0][1],
+                    b_c * c12 + coeff * ci[1][2],
+                    b_c * c20 + coeff * ci[2][0],
                 ];
                 // Exact consistent algorithmic material tangent C_IJKL in Voigt order [00,11,22,01,12,20]
                 const PAIRS: [(usize, usize); 6] = [(0, 0), (1, 1), (2, 2), (0, 1), (1, 2), (2, 0)];
-                let mu_eff = mu - lambda * ln_j;
+                let mu_eff = 2.0 * c10 + 4.0 * c01 - lambda * ln_j;
                 let mut ct = [[0.0; 6]; 6];
                 for p in 0..6 {
                     let (i, j) = PAIRS[p];
                     let ci_ij = ci[i][j];
+                    let dij = if i == j { 1.0 } else { 0.0 };
                     for q in p..6 {
                         let (k, l) = PAIRS[q];
+                        let dkl = if k == l { 1.0 } else { 0.0 };
+                        let dik = if i == k { 1.0 } else { 0.0 };
+                        let djl = if j == l { 1.0 } else { 0.0 };
+                        let dil = if i == l { 1.0 } else { 0.0 };
+                        let djk = if j == k { 1.0 } else { 0.0 };
+                        let mr_term = 4.0 * c01 * (dij * dkl - 0.5 * (dik * djl + dil * djk));
                         let val = lambda * ci_ij * ci[k][l]
-                            + mu_eff * (ci[i][k] * ci[j][l] + ci[i][l] * ci[j][k]);
+                            + mu_eff * (ci[i][k] * ci[j][l] + ci[i][l] * ci[j][k])
+                            + mr_term;
                         ct[p][q] = val;
                         ct[q][p] = val;
                     }
@@ -649,28 +694,61 @@ pub fn solve_nonlinear_static(
     let (kin, total_gp, total_volume) = precompute_tl_kinematics(mesh)?;
     let (node_nbrs, row_ptr, col_idx) = build_nodal_csr_pattern(mesh);
     let (f_ext, _nodal_dt) = assemble_structural_rhs(mesh, &problem.material, &problem.loads, None)?;
-    let is_hyperelastic = matches!(problem.config.constitutive, ConstitutiveModel::NeoHookean { .. });
-    let make_entry = |m: &Material| -> TlMatEntry {
+    let is_hyperelastic = problem.config.constitutive.is_hyperelastic();
+    let hyperelastic_model = problem.config.constitutive.model_name();
+    let make_entry = |m: &Material| -> Result<TlMatEntry> {
         match problem.config.constitutive {
             ConstitutiveModel::SaintVenantKirchhoff => {
-                TlMatEntry::Svk(Box::new(m.elasticity_matrix_voigt()))
+                Ok(TlMatEntry::Svk(Box::new(m.elasticity_matrix_voigt())))
             }
             ConstitutiveModel::NeoHookean {
                 mu_override,
                 lambda_override,
             } => {
                 let (lam_def, mu_def) = m.lame_constants();
-                TlMatEntry::NeoHookean {
-                    lambda: lambda_override.unwrap_or(lam_def),
-                    mu: mu_override.unwrap_or(mu_def),
+                let mu = mu_override.unwrap_or(mu_def);
+                let lambda = lambda_override.unwrap_or(lam_def);
+                if mu <= 0.0 || lambda <= 0.0 {
+                    return Err(VoigtError::inv("Neo-Hookean requires mu > 0 and lambda > 0"));
                 }
+                Ok(TlMatEntry::Hyperelastic {
+                    c10: 0.5 * mu,
+                    c01: 0.0,
+                    lambda,
+                })
+            }
+            ConstitutiveModel::MooneyRivlin {
+                c10_override,
+                c01_override,
+                lambda_override,
+            } => {
+                let (lam_def, mu_def) = m.lame_constants();
+                let c10 = c10_override.unwrap_or(0.4 * mu_def);
+                let c01 = c01_override.unwrap_or(0.1 * mu_def);
+                if c10 < 0.0 || c01 < 0.0 || (c10 + c01) <= 0.0 {
+                    return Err(VoigtError::inv(
+                        "Mooney-Rivlin requires c10 >= 0, c01 >= 0, and c10 + c01 > 0",
+                    ));
+                }
+                let lambda = lambda_override.unwrap_or_else(|| (lam_def - 4.0 * c01).max(0.1 * lam_def));
+                if lambda <= 0.0 {
+                    return Err(VoigtError::inv("Mooney-Rivlin requires lambda > 0"));
+                }
+                Ok(TlMatEntry::Hyperelastic { c10, c01, lambda })
             }
         }
     };
     let d_table: Vec<TlMatEntry> = if mesh.is_multi_material() {
-        mesh.materials.iter().map(make_entry).collect()
+        mesh.materials
+            .iter()
+            .map(make_entry)
+            .collect::<Result<Vec<_>>>()?
     } else {
-        vec![make_entry(&problem.material)]
+        vec![make_entry(&problem.material)?]
+    };
+    let (c10_pa, c01_pa) = match d_table[0] {
+        TlMatEntry::Hyperelastic { c10, c01, .. } => (Some(c10), Some(c01)),
+        TlMatEntry::Svk(_) => (None, None),
     };
 
     let mut fixed_map = vec![None::<f64>; n_dof];
@@ -1174,6 +1252,9 @@ pub fn solve_nonlinear_static(
     Ok(NonlinearStaticResult {
         static_result,
         is_hyperelastic,
+        hyperelastic_model,
+        c10_pa,
+        c01_pa,
         max_green_strain: final_max_e,
         max_principal_stretch: final_max_stretch,
         max_log_strain: final_max_log,
@@ -1244,27 +1325,33 @@ mod tests {
             }
         }
 
-        // 3. Compressible Neo-Hookean exact material + geometric tangent K_T vs central finite differences!
+        // 3. Compressible Neo-Hookean & 2-parameter Mooney-Rivlin exact consistent tangent K_T vs central finite differences!
         let sil = lookup_material("Silicone_60A").unwrap();
         let (lam, mu) = sil.lame_constants();
-        let nh = [TlMatEntry::NeoHookean { lambda: lam, mu }];
-        let asm_nh = assemble_tl_system(&mesh, &kin, &nbrs, &row_ptr, &col_idx, &u_def, &nh, total_gp);
-        let k_scale_nh = asm_nh.kt.diagonal().into_iter().fold(0.0_f64, f64::max).max(1.0);
-        for col in 0..u_def.len() {
-            let mut up = u_def.clone();
-            let mut um = u_def.clone();
-            up[col] += h_fd;
-            um[col] -= h_fd;
-            let ap = assemble_tl_system(&mesh, &kin, &nbrs, &row_ptr, &col_idx, &up, &nh, total_gp);
-            let am = assemble_tl_system(&mesh, &kin, &nbrs, &row_ptr, &col_idx, &um, &nh, total_gp);
-            for row in 0..u_def.len() {
-                let fd = (ap.f_int[row] - am.f_int[row]) / (2.0 * h_fd);
-                let an = asm_nh.kt.get(row, col);
-                let err = (an - fd).abs() / k_scale_nh;
-                assert!(
-                    err < 1e-6,
-                    "Neo-Hookean tangent K_T[{row},{col}] mismatch: an={an:.6e}, fd={fd:.6e}"
-                );
+        let cases: [(&str, TlMatEntry); 2] = [
+            ("Neo-Hookean", TlMatEntry::Hyperelastic { c10: 0.5 * mu, c01: 0.0, lambda: lam }),
+            ("Mooney-Rivlin", TlMatEntry::Hyperelastic { c10: 0.35 * mu, c01: 0.15 * mu, lambda: lam }),
+        ];
+        for (label, entry) in cases {
+            let tbl = [entry];
+            let asm_h = assemble_tl_system(&mesh, &kin, &nbrs, &row_ptr, &col_idx, &u_def, &tbl, total_gp);
+            let k_scale_h = asm_h.kt.diagonal().into_iter().fold(0.0_f64, f64::max).max(1.0);
+            for col in 0..u_def.len() {
+                let mut up = u_def.clone();
+                let mut um = u_def.clone();
+                up[col] += h_fd;
+                um[col] -= h_fd;
+                let ap = assemble_tl_system(&mesh, &kin, &nbrs, &row_ptr, &col_idx, &up, &tbl, total_gp);
+                let am = assemble_tl_system(&mesh, &kin, &nbrs, &row_ptr, &col_idx, &um, &tbl, total_gp);
+                for row in 0..u_def.len() {
+                    let fd = (ap.f_int[row] - am.f_int[row]) / (2.0 * h_fd);
+                    let an = asm_h.kt.get(row, col);
+                    let err = (an - fd).abs() / k_scale_h;
+                    assert!(
+                        err < 1e-6,
+                        "{label} tangent K_T[{row},{col}] mismatch: an={an:.6e}, fd={fd:.6e}"
+                    );
+                }
             }
         }
     }

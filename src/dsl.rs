@@ -843,8 +843,12 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
                     solve = parse_creep_spec(&args, line_no + 1)?;
                     explicit_solve = true;
                 }
-                "hyperelastic" | "neo_hookean" => {
-                    solve = parse_hyperelastic_spec(&args, line_no + 1)?;
+                "hyperelastic" | "neo_hookean" | "mooney_rivlin" => {
+                    solve = parse_hyperelastic_spec(
+                        &args,
+                        fn_name.eq_ignore_ascii_case("mooney_rivlin"),
+                        line_no + 1,
+                    )?;
                     explicit_solve = true;
                 }
                 "acoustic" | "helmholtz" | "cavity_modes" => {
@@ -3118,8 +3122,8 @@ fn parse_solve_expr(val: &str, params: &[DslParam], line_no: usize) -> Result<So
                     constitutive: ConstitutiveModel::SaintVenantKirchhoff,
                 })
             }
-            "hyperelastic" | "neo_hookean" | "neohookean" | "elastomer" | "rubber" => {
-                parse_hyperelastic_spec(&map, line_no)
+            "hyperelastic" | "neo_hookean" | "neohookean" | "mooney_rivlin" | "elastomer" | "rubber" => {
+                parse_hyperelastic_spec(&map, fname.eq_ignore_ascii_case("mooney_rivlin"), line_no)
             }
             "plastic" | "elastoplastic" | "elasto_plastic" | "j2" => {
                 let steps = opt_arg_f64(&map, "steps", line_no)?
@@ -3300,27 +3304,54 @@ fn parse_random_vib_spec(
 
 fn parse_hyperelastic_spec(
     map: &std::collections::BTreeMap<String, String>,
+    force_mr: bool,
     line_no: usize,
 ) -> Result<SolveSpec> {
     let steps = opt_arg_f64(map, "steps", line_no)?
         .unwrap_or(10.0) as usize;
     let fos = opt_arg_f64(map, "safety_factor|fos", line_no)?
         .unwrap_or(2.0);
-    let mu_override = opt_arg_f64(map, "mu|g|shear_modulus", line_no)?;
-    let mut lambda_override = opt_arg_f64(map, "lambda|lam", line_no)?;
-    if lambda_override.is_none() {
-        if let (Some(k_str), Some(mu)) = (map.get("kappa").or_else(|| map.get("bulk_modulus")), mu_override) {
-            let kappa = parse_value_with_unit(k_str, line_no)?;
-            lambda_override = Some((kappa - (2.0 / 3.0) * mu).max(1e3));
+    let c10_override = opt_arg_f64(map, "c10", line_no)?;
+    let c01_override = opt_arg_f64(map, "c01", line_no)?;
+    let model_str = map
+        .get("model")
+        .or_else(|| map.get("law"))
+        .map(|s| unquote(s).unwrap_or_else(|| s.clone()).to_ascii_lowercase());
+    let is_mr = force_mr
+        || matches!(model_str.as_deref(), Some("mooney_rivlin" | "mooney-rivlin" | "mr"))
+        || c10_override.is_some()
+        || c01_override.is_some();
+    let mut lambda_override = opt_arg_f64(map, "lambda|lam|lambda_eff", line_no)?;
+    let constitutive = if is_mr {
+        if lambda_override.is_none() {
+            if let Some(kappa) = opt_arg_f64(map, "kappa|bulk_modulus", line_no)? {
+                let c10_est = c10_override.unwrap_or(0.0);
+                let c01_est = c01_override.unwrap_or(0.0);
+                let mu0 = 2.0 * (c10_est + c01_est);
+                lambda_override = Some((kappa - (2.0 / 3.0) * mu0 - 4.0 * c01_est).max(1e3));
+            }
         }
-    }
+        ConstitutiveModel::MooneyRivlin {
+            c10_override,
+            c01_override,
+            lambda_override,
+        }
+    } else {
+        let mu_override = opt_arg_f64(map, "mu|g|shear_modulus", line_no)?;
+        if lambda_override.is_none() {
+            if let (Some(kappa), Some(mu)) = (opt_arg_f64(map, "kappa|bulk_modulus", line_no)?, mu_override) {
+                lambda_override = Some((kappa - (2.0 / 3.0) * mu).max(1e3));
+            }
+        }
+        ConstitutiveModel::NeoHookean {
+            mu_override,
+            lambda_override,
+        }
+    };
     Ok(SolveSpec::NonlinearStatic {
         steps: steps.max(1),
         target_fos: fos,
-        constitutive: ConstitutiveModel::NeoHookean {
-            mu_override,
-            lambda_override,
-        },
+        constitutive,
     })
 }
 
@@ -3815,7 +3846,9 @@ pub fn inspect_dsl(dsl_text: &str, _base_dir: Option<&Path>) -> Result<DslDiagno
         SolveSpec::Static { .. } if !spec.loadcases.is_empty() => "static_loadcase_envelope",
         SolveSpec::Static { .. } => "static",
         SolveSpec::NonlinearStatic { constitutive, .. } => match constitutive {
-            ConstitutiveModel::NeoHookean { .. } => "hyperelastic",
+            ConstitutiveModel::NeoHookean { .. } | ConstitutiveModel::MooneyRivlin { .. } => {
+                "hyperelastic"
+            }
             ConstitutiveModel::SaintVenantKirchhoff => "nonlinear_static",
         },
         SolveSpec::Plastic { .. } => "plastic",

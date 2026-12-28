@@ -567,3 +567,18 @@
     - 宽带双峰谱基准（$\gamma = 0.6061 < 0.70$）：Dirlik 损伤 `0.1366 <` 保守窄带 Rayleigh `0.3306`（寿命 `21.96 h > 9.07 h`），且与直接 Simpson 数值积分 Dirlik PDF 误差 **`0.00000%`**；
     - 3D 实体 `.vgt` `psd(..., duration_h=3.0)` 端到端完整验证 `PSD_FATIGUE_RISK`、JSON、零 CDN HTML5、`wasm_api` 与 MCP `voigt_eval` 全链路贯通。
   - 全量验收：`#![forbid(unsafe_code)]`、`PRODUCTION_UNWRAP_EXPECT_COUNT=0`、唯一依赖 `flate2`、`cargo clippy --all-targets -- -D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings` 零警告、`wasm32-unknown-unknown` 零警告、`cargo test` **79/79 全绿**（**40 项黄金解析基准里程碑**）、`release-lite` **1,076 KB**（`1,101,504 bytes` / `1.050 MiB`，较 `v3.6.19` 净降 `-65.0 KB`，大幅优于 `<= 1,090 KB` 目标并预留 `104 KB` 余量）、`release` **1.55 MiB**（`1,626,816 bytes`，净降 `-145.1 KB`）。
+
+
+## v3.6.21 — 3D 两参数 Mooney-Rivlin 超弹性大应变有限变形本构与精确切线刚度矩阵（突破 80/80 全绿测试 & 第 41 项黄金解析基准里程碑）
+- **全拉格朗日可压缩两参数 Mooney-Rivlin 超弹性本构与一致算法切线（`src/nonlinear.rs`, `src/dsl.rs`, `src/export.rs`, `src/audit.rs`, `src/main.rs`）**：
+  - 新增 `ConstitutiveModel::MooneyRivlin { c10_override, c01_override, lambda_override }`，统一内部高斯点求值 `TlMatEntry::Hyperelastic { c10, c01, lambda }`（当 $C_{01} = 0, C_{10} = \mu/2$ 时代数恒等退化为 Neo-Hookean，零代码冗余）：
+    $$W(\mathbf{F}) = C_{10}(I_1 - 3 - 2\ln J) + C_{01}(I_2 - 3 - 4\ln J) + \frac{\lambda_{\text{eff}}}{2}(\ln J)^2, \qquad \mu_0 = 2(C_{10} + C_{01})$$
+  - 精确实现第二 Piola-Kirchhoff 应力 $\mathbf{S} = 2 C_{10}\mathbf{I} + 2 C_{01}(I_1\mathbf{I}-\mathbf{C}) + (\lambda_{\text{eff}}\ln J - 2 C_{10} - 4 C_{01})\mathbf{C}^{-1}$ 与精确一致算法材料切线张量 $\mathbb{C}_{IJKL} = 2\partial S_{IJ}/\partial C_{KL}$（含 $4 C_{01}(\delta_{IJ}\delta_{KL} - \frac{1}{2}(\delta_{IK}\delta_{JL}+\delta_{IL}\delta_{JK}))$ 项），并通过 3D `HEX8` 全 576 项单元切线矩阵中心差分验证（`< 1e-6`）。
+  - `.vgt` DSL 支持 `solve: hyperelastic(model=mooney_rivlin, c10=..., c01=..., lambda=...)`（亦支持 `kappa=...` 或 `solve: mooney_rivlin(...)`，保留原有 `solve: hyperelastic` 默认 Neo-Hookean 100% 向后兼容），完整贯通 JSON（`hyperelastic.model`, `c10_mpa`, `c01_mpa`, `max_stretch`, `min_jacobian`, `max_cauchy_vm_mpa`）、CLI、VTU、零 CDN HTML5 查看器、MCP 与 `wasm_api`。
+- **第 41 项黄金解析基准与 80/80 全红线验收**：
+  - 新增 `golden_mooney_rivlin_uniaxial_and_equibiaxial`：
+    - **单轴 +50% 大拉伸（$\lambda_1 = 1.50$，单加载步）**：仅 **`6` 步** Newton-Raphson 二次收敛（`nr_tol=1e-10`），$\lambda_2 = 0.825661$、$J = 1.022573$、Cauchy $\sigma_{11} = 1.3872\,\text{MPa}$ 与 1st PK $P_{11} = 0.9457\,\text{MPa}$ 相对精确解析解误差全部 **`0.00000%`**；
+    - **等双轴 +40% 膜胀大应变（$\lambda_1 = \lambda_2 = 1.40$，自由变薄 $\lambda_3$，单加载步）**：`8` 步二次收敛（`nr_tol=1e-10`），$\lambda_3 = 0.549084$、$J = 1.076204$、等双轴 Cauchy $\sigma_{11} = \sigma_{22} = 1.9849\,\text{MPa}$ 误差全部 **`0.00000%`**；在相同初始剪切模量 $\mu_0 = 1.00\,\text{MPa}$ 下，Mooney-Rivlin ($C_{01} > 0$) 等双轴刚度较 Neo-Hookean ($C_{01} = 0$) 显著提高 **`1.2755x`**（`+27.55%`）；
+    - **严格退化恒等验证**：$C_{01} = 0$ 时与 `ConstitutiveModel::NeoHookean` 位移差 **`0.000e0 m`**、应力差 **`0.000e0`**（位级一致）；
+    - 同步验证 `.vgt` DSL `solve: hyperelastic(model=mooney_rivlin, ...)` + JSON + 零 CDN HTML5 + `wasm_api` + MCP `voigt_eval` 全链路贯通。
+  - 全量验收：`#![forbid(unsafe_code)]`、`PRODUCTION_UNWRAP_EXPECT_COUNT=0`、唯一依赖 `flate2`、`cargo clippy --all-targets -- -D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings` 零警告、`wasm32-unknown-unknown` 零警告、`cargo test` **80/80 全绿**（33 unit + **41 项黄金解析基准** + 6 chaos）、`release-lite` **1,092 KB**（`1,118,016 bytes` / `1.066 MiB`，严格 `<= 1,100 KB` 目标与 `<= 1.15 MiB` 红线）、`release` **1.57 MiB**（`1,643,344 bytes`）。

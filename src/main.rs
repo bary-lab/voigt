@@ -236,8 +236,13 @@ fn run_cli() -> Result<()> {
                 SimulationOutcome::NonlinearStatic(nl) => {
                     let r = &nl.static_result;
                     if nl.is_hyperelastic {
+                        let lbl = if nl.hyperelastic_model == "mooney_rivlin" {
+                            "Mooney-Rivlin Hyperelastic"
+                        } else {
+                            "Neo-Hookean Hyperelastic"
+                        };
                         println!(
-                            "  [Neo-Hookean Hyperelastic] Cauchy_VM={:.3} MPa | max_stretch={:.4}x | J_min={:.4} | max_disp={:.3} mm | steps={} nr={} ({:.1} ms)",
+                            "  [{lbl}] Cauchy_VM={:.3} MPa | max_stretch={:.4}x | J_min={:.4} | max_disp={:.3} mm | steps={} nr={} ({:.1} ms)",
                             r.max_von_mises * 1e-6,
                             nl.max_principal_stretch,
                             nl.min_det_f,

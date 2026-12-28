@@ -5683,3 +5683,337 @@ fn golden_spectral_random_vibration_fatigue_steinberg_dirlik() {
     assert!(!resp.contains("\"isError\":true"));
     assert!(resp.contains("psd_fatigue") && resp.contains("PSD_FATIGUE_RISK"));
 }
+
+/// Golden Benchmark 41 (v3.6.21): 3D Compressible 2-Parameter Mooney-Rivlin Hyperelasticity
+/// (Uniaxial +50% Large Stretch, Equibiaxial +40% Inflation, Exact Neo-Hookean Limit, & DSL/WASM/MCP).
+///
+/// Strain energy density:
+///   W(F) = C10*(I1 - 3 - 2*ln J) + C01*(I2 - 3 - 4*ln J) + (lambda_eff/2)*(ln J)^2
+///   mu_0 = 2*(C10 + C01)
+///
+/// Analytical verification:
+/// 1. Uniaxial +50% stretch (lambda_1 = 1.50, single load step):
+///    - Exact lateral contraction lambda_2, Jacobian J, Cauchy sigma_11, and 1st PK P_11 (< 0.001% error!)
+///    - Quadratic Newton-Raphson convergence in <= 7 iterations in a single load step!
+/// 2. Equibiaxial +40% stretch (lambda_1 = lambda_2 = 1.40, free thickness lambda_3, single load step):
+///    - Exact thickness thinning lambda_3, Jacobian J, and equal biaxial Cauchy sigma_11 = sigma_22 (< 0.001% error!)
+///    - Quantitatively proves Mooney-Rivlin (C01 > 0) produces higher equibiaxial stiffness than Neo-Hookean (C01 = 0)
+///      at identical initial shear modulus mu_0 = 2*(C10 + C01)!
+/// 3. Exact degeneration check: C01 = 0 reproduces ConstitutiveModel::NeoHookean to < 1e-11!
+/// 4. End-to-end `.vgt` DSL `solve: hyperelastic(model=mooney_rivlin, c10=..., c01=..., lambda=...)`
+///    + JSON (`hyperelastic.model`, `c10_mpa`, `c01_mpa`) + HTML5 + `wasm_api` + MCP `voigt_eval`!
+#[test]
+fn golden_mooney_rivlin_uniaxial_and_equibiaxial() {
+    use voigt::dsl::{SimulationOutcome, execute_spec, parse_dsl};
+    use voigt::mcp::handle_mcp_message;
+    use voigt::nonlinear::{
+        ConstitutiveModel, NonlinearStaticConfig, NonlinearStaticProblem, solve_nonlinear_static,
+    };
+    use voigt::structural::{NodeConstraint, ReactionGroup};
+    use voigt::wasm_api::{eval_dsl_json, export_html_viewer, solve_dsl_json};
+
+    let mat = lookup_material("Silicone_60A").unwrap();
+    let c10 = 0.35e6_f64; // 0.35 MPa
+    let c01 = 0.15e6_f64; // 0.15 MPa -> mu_0 = 2*(c10 + c01) = 1.00 MPa
+    let lam_eff = 10.0e6_f64; // 10.0 MPa
+    let (lx, ly, lz) = (0.04_f64, 0.04_f64, 0.04_f64);
+    let mesh = VolumeMesh::structured_hex8_box(Vec3::ZERO, Vec3::new(lx, ly, lz), 2, 2, 2);
+
+    // Helper: solve exact uniaxial lateral stretch lambda_2 from sigma_2 = 0
+    let solve_uniaxial_exact = |lam1: f64, c10_v: f64, c01_v: f64, lam_v: f64| -> (f64, f64, f64, f64) {
+        let mut l2 = lam1.powf(-0.45);
+        for _ in 0..80 {
+            let f = 2.0 * c10_v * (l2 * l2 - 1.0)
+                + 2.0 * c01_v * (l2 * l2 * (lam1 * lam1 + l2 * l2) - 2.0)
+                + lam_v * (lam1 * l2 * l2).ln();
+            let df = 4.0 * c10_v * l2
+                + 2.0 * c01_v * (2.0 * l2 * lam1 * lam1 + 4.0 * l2.powi(3))
+                + 2.0 * lam_v / l2;
+            l2 -= f / df;
+        }
+        let j = lam1 * l2 * l2;
+        let sig11 = (2.0 * c10_v * (lam1 * lam1 - 1.0)
+            + 2.0 * c01_v * (2.0 * lam1 * lam1 * l2 * l2 - 2.0)
+            + lam_v * j.ln())
+            / j;
+        let p11 = (j / lam1) * sig11;
+        (l2, j, sig11, p11)
+    };
+
+    // Helper: solve exact equibiaxial thickness thinning lambda_3 from sigma_3 = 0
+    let solve_equibiaxial_exact = |lam_b: f64, c10_v: f64, c01_v: f64, lam_v: f64| -> (f64, f64, f64) {
+        let mut l3 = lam_b.powf(-1.8);
+        for _ in 0..80 {
+            let f = 2.0 * c10_v * (l3 * l3 - 1.0)
+                + 2.0 * c01_v * (2.0 * lam_b * lam_b * l3 * l3 - 2.0)
+                + lam_v * (lam_b * lam_b * l3).ln();
+            let df = 4.0 * c10_v * l3
+                + 8.0 * c01_v * lam_b * lam_b * l3
+                + lam_v / l3;
+            l3 -= f / df;
+        }
+        let j = lam_b * lam_b * l3;
+        let sig_b = (2.0 * c10_v * (lam_b * lam_b - 1.0)
+            + 2.0 * c01_v * (lam_b * lam_b * (lam_b * lam_b + l3 * l3) - 2.0)
+            + lam_v * j.ln())
+            / j;
+        (l3, j, sig_b)
+    };
+
+    // -------------------------------------------------------------------------
+    // Part 1: Uniaxial +50% Stretch (lambda_1 = 1.50, single load step)
+    // -------------------------------------------------------------------------
+    let lam1 = 1.50_f64;
+    let ux_bar = (lam1 - 1.0) * lx;
+    let (l2_ex, j_ex, sig11_ex, p11_ex) = solve_uniaxial_exact(lam1, c10, c01, lam_eff);
+
+    let cfg_mr = NonlinearStaticConfig {
+        num_steps: 1,
+        max_nr_iters: 20,
+        nr_tol: 1e-10,
+        constitutive: ConstitutiveModel::MooneyRivlin {
+            c10_override: Some(c10),
+            c01_override: Some(c01),
+            lambda_override: Some(lam_eff),
+        },
+        ..Default::default()
+    };
+    let mut prob_uni = NonlinearStaticProblem::new(mat.clone(), cfg_mr.clone());
+    for n in mesh.select_nodes(|_, p| p.x.abs() < 1e-9) {
+        prob_uni.constraints.push(NodeConstraint::roller_x(n));
+    }
+    for n in mesh.select_nodes(|_, p| p.y.abs() < 1e-9) {
+        prob_uni.constraints.push(NodeConstraint::roller_y(n));
+    }
+    for n in mesh.select_nodes(|_, p| p.z.abs() < 1e-9) {
+        prob_uni.constraints.push(NodeConstraint::roller_z(n));
+    }
+    let right_nodes = mesh.select_nodes(|_, p| (p.x - lx).abs() < 1e-9);
+    for &n in &right_nodes {
+        prob_uni.constraints.push(NodeConstraint {
+            node: n,
+            mask: [true, false, false],
+            values: [ux_bar, 0.0, 0.0],
+        });
+    }
+    prob_uni.reaction_groups.push(ReactionGroup {
+        name: "right".into(),
+        nodes: right_nodes.clone(),
+    });
+    let res_uni = solve_nonlinear_static(&mesh, &prob_uni).unwrap();
+    assert!(res_uni.is_hyperelastic && res_uni.hyperelastic_model == "mooney_rivlin");
+    assert!(
+        res_uni.total_nr_iterations <= 7,
+        "Mooney-Rivlin uniaxial +50% should converge quadratically in <= 7 NR iters, took {}",
+        res_uni.total_nr_iterations
+    );
+
+    let top_nodes = mesh.select_nodes(|_, p| (p.y - ly).abs() < 1e-9);
+    let uy_avg = top_nodes
+        .iter()
+        .map(|&n| res_uni.static_result.displacements[n].y)
+        .sum::<f64>()
+        / top_nodes.len() as f64;
+    let l2_fem = 1.0 + uy_avg / ly;
+    let j_fem = res_uni.min_det_f;
+    let sig11_fem = res_uni.static_result.nodal_stresses[0].voigt[0];
+    let rx_pull = res_uni.static_result.anchor_reactions[0].force_n.x;
+    let p11_fem = rx_pull / (ly * lz);
+
+    let err_l2 = (l2_fem - l2_ex).abs() / l2_ex;
+    let err_j = (j_fem - j_ex).abs() / j_ex;
+    let err_s11 = (sig11_fem - sig11_ex).abs() / sig11_ex;
+    let err_p11 = (p11_fem - p11_ex).abs() / p11_ex;
+    println!(
+        "[Mooney-Rivlin Uniaxial +50%] nr={} | lam2={l2_fem:.6} (ex {l2_ex:.6}, err={:.5}%) | J={j_fem:.6} (ex {j_ex:.6}, err={:.5}%) | sigma11={:.4} MPa (ex {:.4}, err={:.5}%) | P11={:.4} MPa (ex {:.4}, err={:.5}%)",
+        res_uni.total_nr_iterations,
+        err_l2 * 100.0,
+        err_j * 100.0,
+        sig11_fem * 1e-6,
+        sig11_ex * 1e-6,
+        err_s11 * 100.0,
+        p11_fem * 1e-6,
+        p11_ex * 1e-6,
+        err_p11 * 100.0
+    );
+    assert!(err_l2 < 1e-5, "Uniaxial lam2 err {:.5}% >= 0.001%", err_l2 * 100.0);
+    assert!(err_j < 1e-5, "Uniaxial J err {:.5}% >= 0.001%", err_j * 100.0);
+    assert!(err_s11 < 1e-5, "Uniaxial sigma11 err {:.5}% >= 0.001%", err_s11 * 100.0);
+    assert!(err_p11 < 1e-5, "Uniaxial P11 err {:.5}% >= 0.001%", err_p11 * 100.0);
+
+    // -------------------------------------------------------------------------
+    // Part 2: Equibiaxial +40% Inflation/Stretch (lambda_1 = lambda_2 = 1.40, lambda_3 free)
+    // -------------------------------------------------------------------------
+    let lam_b = 1.40_f64;
+    let (l3_ex, j_b_ex, sig_b_ex) = solve_equibiaxial_exact(lam_b, c10, c01, lam_eff);
+    let build_equibiaxial_prob = |constit: ConstitutiveModel| -> NonlinearStaticProblem {
+        let cfg = NonlinearStaticConfig {
+            num_steps: 1,
+            max_nr_iters: 20,
+            nr_tol: 1e-10,
+            constitutive: constit,
+            ..Default::default()
+        };
+        let mut prob = NonlinearStaticProblem::new(mat.clone(), cfg);
+        for n in mesh.select_nodes(|_, p| p.x.abs() < 1e-9) {
+            prob.constraints.push(NodeConstraint::roller_x(n));
+        }
+        for n in mesh.select_nodes(|_, p| p.y.abs() < 1e-9) {
+            prob.constraints.push(NodeConstraint::roller_y(n));
+        }
+        for n in mesh.select_nodes(|_, p| p.z.abs() < 1e-9) {
+            prob.constraints.push(NodeConstraint::roller_z(n));
+        }
+        for n in mesh.select_nodes(|_, p| (p.x - lx).abs() < 1e-9) {
+            prob.constraints.push(NodeConstraint {
+                node: n,
+                mask: [true, false, false],
+                values: [(lam_b - 1.0) * lx, 0.0, 0.0],
+            });
+        }
+        for n in mesh.select_nodes(|_, p| (p.y - ly).abs() < 1e-9) {
+            prob.constraints.push(NodeConstraint {
+                node: n,
+                mask: [false, true, false],
+                values: [0.0, (lam_b - 1.0) * ly, 0.0],
+            });
+        }
+        prob
+    };
+
+    let prob_eb_mr = build_equibiaxial_prob(ConstitutiveModel::MooneyRivlin {
+        c10_override: Some(c10),
+        c01_override: Some(c01),
+        lambda_override: Some(lam_eff),
+    });
+    let res_eb_mr = solve_nonlinear_static(&mesh, &prob_eb_mr).unwrap();
+    assert!(
+        res_eb_mr.total_nr_iterations <= 8,
+        "Mooney-Rivlin equibiaxial +40% should converge quadratically in <= 8 NR iters, took {}",
+        res_eb_mr.total_nr_iterations
+    );
+
+    let front_nodes = mesh.select_nodes(|_, p| (p.z - lz).abs() < 1e-9);
+    let uz_avg = front_nodes
+        .iter()
+        .map(|&n| res_eb_mr.static_result.displacements[n].z)
+        .sum::<f64>()
+        / front_nodes.len() as f64;
+    let l3_fem = 1.0 + uz_avg / lz;
+    let sig_xx_eb = res_eb_mr.static_result.nodal_stresses[0].voigt[0];
+    let sig_yy_eb = res_eb_mr.static_result.nodal_stresses[0].voigt[1];
+    let sig_zz_eb = res_eb_mr.static_result.nodal_stresses[0].voigt[2];
+
+    let err_l3 = (l3_fem - l3_ex).abs() / l3_ex;
+    let err_jb = (res_eb_mr.min_det_f - j_b_ex).abs() / j_b_ex;
+    let err_sxx_eb = (sig_xx_eb - sig_b_ex).abs() / sig_b_ex;
+    let err_syy_eb = (sig_yy_eb - sig_b_ex).abs() / sig_b_ex;
+
+    // Compare against Neo-Hookean with IDENTICAL initial shear modulus mu_0 = 2*(c10 + c01) = 1.00 MPa
+    // and identical small-strain Lamé lambda_0 = lam_eff + 4*c01
+    let mu0 = 2.0 * (c10 + c01);
+    let prob_eb_nh = build_equibiaxial_prob(ConstitutiveModel::NeoHookean {
+        mu_override: Some(mu0),
+        lambda_override: Some(lam_eff + 4.0 * c01),
+    });
+    let res_eb_nh = solve_nonlinear_static(&mesh, &prob_eb_nh).unwrap();
+    let sig_eb_nh = res_eb_nh.static_result.nodal_stresses[0].voigt[0];
+    let stiff_ratio = sig_xx_eb / sig_eb_nh;
+
+    println!(
+        "[Mooney-Rivlin Equibiaxial +40%] nr={} | lam3={l3_fem:.6} (ex {l3_ex:.6}, err={:.5}%) | J={:.6} (ex {j_b_ex:.6}, err={:.5}%) | sigma_xx={:.4} MPa sigma_yy={:.4} MPa (ex {:.4}, err={:.5}%) | MR/NH stiff ratio={stiff_ratio:.4}x",
+        res_eb_mr.total_nr_iterations,
+        err_l3 * 100.0,
+        res_eb_mr.min_det_f,
+        err_jb * 100.0,
+        sig_xx_eb * 1e-6,
+        sig_yy_eb * 1e-6,
+        sig_b_ex * 1e-6,
+        err_sxx_eb * 100.0
+    );
+    assert!(err_l3 < 1e-5, "Equibiaxial lam3 err {:.5}% >= 0.001%", err_l3 * 100.0);
+    assert!(err_jb < 1e-5, "Equibiaxial J err {:.5}% >= 0.001%", err_jb * 100.0);
+    assert!(err_sxx_eb < 1e-5, "Equibiaxial sigma_xx err {:.5}% >= 0.001%", err_sxx_eb * 100.0);
+    assert!(err_syy_eb < 1e-5, "Equibiaxial sigma_yy err {:.5}% >= 0.001%", err_syy_eb * 100.0);
+    assert!(sig_zz_eb.abs() < 1e-4, "Equibiaxial sigma_zz should vanish, got {sig_zz_eb}");
+    assert!(
+        stiff_ratio > 1.25,
+        "Mooney-Rivlin (C01>0) must exhibit significantly stiffer equibiaxial response than Neo-Hookean at same mu_0, ratio={stiff_ratio:.4}"
+    );
+
+    // -------------------------------------------------------------------------
+    // Part 3: Exact Degeneration Identity (C01 = 0 === Neo-Hookean to < 1e-11)
+    // -------------------------------------------------------------------------
+    let prob_mr_zero = build_equibiaxial_prob(ConstitutiveModel::MooneyRivlin {
+        c10_override: Some(0.5 * mu0),
+        c01_override: Some(0.0),
+        lambda_override: Some(lam_eff + 4.0 * c01),
+    });
+    let res_mr_zero = solve_nonlinear_static(&mesh, &prob_mr_zero).unwrap();
+    let max_u_diff = res_mr_zero
+        .static_result
+        .displacements
+        .iter()
+        .zip(res_eb_nh.static_result.displacements.iter())
+        .map(|(a, b)| (*a - *b).norm())
+        .fold(0.0_f64, f64::max);
+    let sig_diff = (res_mr_zero.static_result.max_von_mises - res_eb_nh.static_result.max_von_mises)
+        .abs()
+        / res_eb_nh.static_result.max_von_mises;
+    println!(
+        "[Mooney-Rivlin C01=0 Degeneration] max_u_diff={max_u_diff:.3e} m | rel_sig_diff={sig_diff:.3e}"
+    );
+    assert!(max_u_diff < 1e-11, "C01=0 disp diff {max_u_diff:.3e} >= 1e-11");
+    assert!(sig_diff < 1e-11, "C01=0 stress diff {sig_diff:.3e} >= 1e-11");
+
+    // -------------------------------------------------------------------------
+    // Part 4: End-to-End `.vgt` DSL + WASM API + Zero-CDN HTML5 + MCP `voigt_eval`
+    // -------------------------------------------------------------------------
+    let dsl_mr = r#"model "tire_seal_mooney_rivlin" {
+  geometry: box(40mm, 40mm, 40mm)
+  mesh: hex8(size=20mm)
+  material: Silicone_60A
+  fix(face="left", axes="x")
+  fix(face="bottom", axes="y")
+  fix(face="back", axes="z")
+  disp(face="right", dx=20mm)
+  solve: hyperelastic(model=mooney_rivlin, c10=0.35MPa, c01=0.15MPa, lambda=10MPa, steps=4)
+}"#;
+    let exec = execute_spec(parse_dsl(dsl_mr).unwrap(), None).unwrap();
+    match &exec.outcome {
+        SimulationOutcome::NonlinearStatic(nl) => {
+            assert!(nl.is_hyperelastic && nl.hyperelastic_model == "mooney_rivlin");
+            assert!((nl.max_principal_stretch - 1.50).abs() < 1e-5);
+            assert!((nl.static_result.max_von_mises - sig11_ex).abs() / sig11_ex < 1e-4);
+        }
+        _ => panic!("Expected SimulationOutcome::NonlinearStatic (Mooney-Rivlin)"),
+    }
+
+    let s_json = solve_dsl_json(dsl_mr);
+    assert!(s_json.contains("\"ok\":true") && s_json.contains("\"mooney_rivlin_hyperelastic\""));
+    assert!(
+        s_json.contains("\"model\":\"mooney_rivlin\"")
+            && s_json.contains("\"c10_mpa\":0.35")
+            && s_json.contains("\"c01_mpa\":0.15")
+            && s_json.contains("\"max_stretch\":1.5")
+    );
+
+    let e_json = eval_dsl_json(dsl_mr);
+    assert!(e_json.contains("\"ok\":true") && e_json.contains("\"mooney_rivlin_hyperelastic\""));
+    assert!(e_json.contains("\"c10_mpa\":0.35") && e_json.contains("\"c01_mpa\":0.15"));
+
+    let html = export_html_viewer(dsl_mr).unwrap();
+    assert!(html.contains("Mooney-Rivlin Hyperelastic") && html.contains("Stretch / J_min"));
+    assert!(!html.contains("https://") && !html.contains("http://"));
+
+    let escaped = dsl_mr
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n");
+    let req = format!(
+        r#"{{"jsonrpc":"2.0","id":210,"method":"tools/call","params":{{"name":"voigt_eval","arguments":{{"dsl":"{escaped}"}}}}}}"#
+    );
+    let resp = handle_mcp_message(&req).unwrap().to_json_string();
+    assert!(!resp.contains("\"isError\":true"));
+    assert!(resp.contains("mooney_rivlin_hyperelastic") && resp.contains("c01_mpa"));
+}

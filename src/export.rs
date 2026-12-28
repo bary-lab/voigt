@@ -591,9 +591,16 @@ pub fn creep_result_to_json(
     JsonValue::Object(m)
 }
 
-/// Compact structured JSON summary for compressible Neo-Hookean hyperelasticity.
+/// Compact structured JSON summary for compressible Neo-Hookean / Mooney-Rivlin hyperelasticity.
 pub fn hyperelastic_summary_json(res: &NonlinearStaticResult) -> JsonValue {
     let mut hm = BTreeMap::new();
+    j_str(&mut hm, "model", res.hyperelastic_model);
+    if let Some(c10) = res.c10_pa {
+        j_r6(&mut hm, "c10_mpa", c10 * 1e-6);
+    }
+    if let Some(c01) = res.c01_pa {
+        j_r6(&mut hm, "c01_mpa", c01 * 1e-6);
+    }
     j_r6(&mut hm, "max_stretch", res.max_principal_stretch);
     j_r6(&mut hm, "min_jacobian", res.min_det_f);
     j_r6(&mut hm, "max_log_strain", res.max_log_strain);
@@ -602,7 +609,7 @@ pub fn hyperelastic_summary_json(res: &NonlinearStaticResult) -> JsonValue {
     JsonValue::Object(hm)
 }
 
-/// Serialize a Total Lagrangian geometrically nonlinear / Neo-Hookean hyperelastic static result to JSON.
+/// Serialize a Total Lagrangian geometrically nonlinear / hyperelastic static result to JSON.
 pub fn nonlinear_static_result_to_json(
     model_name: &str,
     mesh: &VolumeMesh,
@@ -614,14 +621,15 @@ pub fn nonlinear_static_result_to_json(
         JsonValue::Object(map) => map,
         _ => BTreeMap::new(),
     };
-    j_val(&mut m, "analysis", JsonValue::String(
-            if res.is_hyperelastic {
-                "neo_hookean_hyperelastic"
-            } else {
-                "total_lagrangian_nonlinear_static"
-            }
-            .into(),
-        ));
+    j_str(
+        &mut m,
+        "analysis",
+        match res.hyperelastic_model {
+            "mooney_rivlin" => "mooney_rivlin_hyperelastic",
+            "neo_hookean" => "neo_hookean_hyperelastic",
+            _ => "total_lagrangian_nonlinear_static",
+        },
+    );
     j_r6(&mut m, "max_green_strain", res.max_green_strain);
     j_r6(&mut m, "min_det_f", res.min_det_f);
     if res.is_hyperelastic {
@@ -1527,7 +1535,12 @@ pub fn format_html_for_executed(exec: &ExecutedSimulation) -> String {
             let vm = scale_slice(&r.nodal_von_mises, 1e-6);
             let (analysis, extra_kpi) = if nl.is_hyperelastic {
                 (
-                    "Neo-Hookean Hyperelastic".into(),
+                    if nl.hyperelastic_model == "mooney_rivlin" {
+                        "Mooney-Rivlin Hyperelastic"
+                    } else {
+                        "Neo-Hookean Hyperelastic"
+                    }
+                    .into(),
                     Some(("Stretch / J_min".into(), format!("{:.3}x | {:.3}", nl.max_principal_stretch, nl.min_det_f))),
                 )
             } else {

@@ -431,10 +431,10 @@ pub fn audit_executed_simulation(exec: &ExecutedSimulation) -> EngineeringAudit 
                 &nl.static_result,
                 target,
             );
-            a.analysis = if nl.is_hyperelastic {
-                "neo_hookean_hyperelastic"
-            } else {
-                "total_lagrangian_nonlinear_static"
+            a.analysis = match nl.hyperelastic_model {
+                "mooney_rivlin" => "mooney_rivlin_hyperelastic",
+                "neo_hookean" => "neo_hookean_hyperelastic",
+                _ => "total_lagrangian_nonlinear_static",
             }
             .into();
             a.max_green_strain = Some(nl.max_green_strain);
