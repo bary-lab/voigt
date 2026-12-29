@@ -40,11 +40,12 @@ use crate::random_vib::{
 };
 use crate::step_io::import_step_file;
 use crate::structural::{
-    CompressionSupport, ElasticFoundation, LoadcaseEnvelopeResult, LoadcaseSpec, NodeConstraint,
-    PortStiffnessProblem, PortStiffnessResult, ReactionGroup, SclSpec, StaticProblem, StaticResult,
+    CompressionSupport, ContactPlane, ContactProblem, ContactResult, ElasticFoundation,
+    LoadcaseEnvelopeResult, LoadcaseSpec, NodeConstraint, PortStiffnessProblem,
+    PortStiffnessResult, ReactionGroup, SclSpec, StaticProblem, StaticResult,
     StressLinearizationResult, StructuralLoad, SubmodelResult, SubmodelSpec,
-    detect_submodel_cut_faces, linearize_stress_line, solve_port_stiffness, solve_static,
-    solve_static_loadcases, solve_submodel,
+    detect_submodel_cut_faces, linearize_stress_line, solve_contact, solve_port_stiffness,
+    solve_static, solve_static_loadcases, solve_submodel,
 };
 use crate::thermal::{
     DarcyBC, DarcyProblem, DarcyResult, DiffusionBC, DiffusionStressProblem, DiffusionStressResult,
@@ -202,6 +203,12 @@ pub enum SolveSpec {
         max_iters: usize,
     },
     ParamOptimize(ParamOptConfig),
+    Contact {
+        penalty_factor: f64,
+        max_iters: usize,
+        penetration_tol_m: f64,
+        target_fos: f64,
+    },
 }
 
 /// Named scalar parameter declared via `param <name> = <value>[<unit>]` in `.vgt` DSL.
@@ -401,6 +408,13 @@ pub enum DslStatement {
         anchor: String,
         flux: f64,
     },
+    ContactPlane {
+        name: String,
+        point: Option<Vec3>,
+        normal: Option<Vec3>,
+        gap_m: f64,
+        anchor: Option<String>,
+    },
 }
 
 /// Box-bounded multi-material region specification (`region(box=[x0,y0,z0, x1,y1,z1], material=...)`).
@@ -466,6 +480,7 @@ pub enum SimulationOutcome {
     Darcy(Box<DarcyResult>),
     Poroelastic(Box<PoroelasticResult>),
     DiffusionStress(Box<DiffusionStressResult>),
+    Contact(Box<ContactResult>),
     Harmonic(Box<HarmonicResult>),
     TransientDynamic(Box<TransientDynamicResult>),
     RandomVibration(Box<RandomVibResult>),
@@ -950,6 +965,44 @@ pub fn parse_dsl(input: &str) -> Result<SimulationSpec> {
                 "diffusion" | "fick" | "intercalation" | "diffusion_stress" => {
                     solve = parse_diffusion_spec(&args, line_no + 1)?;
                     explicit_solve = true;
+                }
+                "contact" | "unilateral_contact" | "al_contact" => {
+                    solve = parse_contact_spec(&args, line_no + 1)?;
+                    explicit_solve = true;
+                }
+                "contact_plane" | "rigid_plane" | "rigid_wall" | "stop_plane" => {
+                    let point = match args.get("point").or_else(|| args.get("origin")).or_else(|| args.get("p0")) {
+                        Some(s) => Some(parse_vec3_expr(s, line_no + 1)?),
+                        None => None,
+                    };
+                    let normal = match args.get("normal").or_else(|| args.get("n")).or_else(|| args.get("dir")) {
+                        Some(s) => Some(parse_vec3_expr(s, line_no + 1)?),
+                        None => None,
+                    };
+                    let anchor = args
+                        .get("face")
+                        .or_else(|| args.get("anchor"))
+                        .or_else(|| args.get("hole"))
+                        .map(|s| s.trim_matches('"').trim_matches('\'').to_string());
+                    if anchor.is_none() && (point.is_none() || normal.is_none()) {
+                        return Err(parse_err_line(
+                            line_no + 1,
+                            "contact_plane() requires point=[x,y,z] and normal=[nx,ny,nz], or face=\"...\"",
+                        ));
+                    }
+                    let gap_m = opt_arg_f64(&args, "gap|clearance|offset", line_no + 1)?.unwrap_or(0.0);
+                    let name = args
+                        .get("name")
+                        .map(|s| s.trim_matches('"').trim_matches('\'').to_string())
+                        .or_else(|| anchor.clone())
+                        .unwrap_or_default();
+                    statements.push(DslStatement::ContactPlane {
+                        name,
+                        point,
+                        normal,
+                        gap_m,
+                        anchor,
+                    });
                 }
                 "concentration" | "conc" => {
                     let anchor = get_anchor(&args, line_no + 1)?;
@@ -1761,6 +1814,7 @@ pub fn primary_static_result(outcome: &SimulationOutcome) -> Option<&StaticResul
         SimulationOutcome::Piezo(pz) => Some(&pz.static_result),
         SimulationOutcome::Poroelastic(pe) => Some(&pe.static_result),
         SimulationOutcome::DiffusionStress(ds) => Some(&ds.peak_static),
+        SimulationOutcome::Contact(ct) => Some(&ct.static_result),
         SimulationOutcome::PrestressedModal(pm) => Some(&pm.preload_static),
         SimulationOutcome::TopOpt(tp) => Some(&tp.optimized_static),
         SimulationOutcome::ParamOptimize(po) => Some(&po.optimized_static),
@@ -1870,6 +1924,7 @@ fn run_solve_on_mesh(
     let mut pressure_release_nodes = Vec::new();
     let mut darcy_bcs = Vec::new();
     let mut diffusion_bcs = Vec::new();
+    let mut contact_planes = Vec::new();
     let mut perm_regions: Vec<(Vec3, Vec3, f64)> = Vec::new();
     let mut point_masses = Vec::new();
 
@@ -2058,6 +2113,26 @@ fn run_solve_on_mesh(
                     face_indices: faces,
                     flux: *flux,
                 });
+            }
+            DslStatement::ContactPlane {
+                name,
+                point,
+                normal,
+                gap_m,
+                anchor,
+            } => {
+                let cand_faces = match anchor {
+                    Some(anc) => resolve_anchor_faces(mesh, holes, anc)?,
+                    None => Vec::new(),
+                };
+                let plane = match (point, normal) {
+                    (Some(p), Some(n)) => ContactPlane::new(*p, *n)
+                        .with_gap(*gap_m)
+                        .with_faces(cand_faces)
+                        .with_name(name.clone()),
+                    _ => ContactPlane::from_surface_faces(mesh, &cand_faces, *gap_m, name.clone())?,
+                };
+                contact_planes.push(plane);
             }
         }
     }
@@ -2364,6 +2439,23 @@ fn run_solve_on_mesh(
             prob.structural.foundations = foundations;
             prob.structural.loads = struct_loads;
             SimulationOutcome::DiffusionStress(Box::new(solve_diffusion_stress(mesh, &prob)?))
+        }
+        SolveSpec::Contact {
+            penalty_factor,
+            max_iters,
+            penetration_tol_m,
+            ..
+        } => {
+            let mut prob = ContactProblem::new(material.clone());
+            prob.structural.constraints = constraints;
+            prob.structural.reaction_groups = reaction_groups;
+            prob.structural.foundations = foundations;
+            prob.structural.loads = struct_loads;
+            prob.planes = contact_planes;
+            prob.penalty_factor = *penalty_factor;
+            prob.max_iters = *max_iters;
+            prob.penetration_tol_m = *penetration_tol_m;
+            SimulationOutcome::Contact(Box::new(solve_contact(mesh, &prob)?))
         }
         SolveSpec::Harmonic {
             freq_min_hz,
@@ -3524,6 +3616,7 @@ fn parse_solve_expr(val: &str, params: &[DslParam], line_no: usize) -> Result<So
             "diffusion" | "fick" | "intercalation" | "diffusion_stress" => {
                 parse_diffusion_spec(&map, line_no)
             }
+            "contact" | "unilateral_contact" | "al_contact" => parse_contact_spec(&map, line_no),
             "campbell" | "rotordynamics" | "critical_speed" => parse_campbell_spec(&map, line_no),
             "optimize" | "param_optimize" | "size_optimize" => {
                 Ok(SolveSpec::ParamOptimize(parse_optimize_spec(&map, params, line_no)?))
@@ -3872,6 +3965,20 @@ fn parse_diffusion_spec(map: &ArgMap, line_no: usize) -> Result<SolveSpec> {
         initial_conc,
         duration_s,
         num_steps: num_steps.max(4),
+        target_fos,
+    })
+}
+
+#[inline(never)]
+fn parse_contact_spec(map: &ArgMap, line_no: usize) -> Result<SolveSpec> {
+    let penalty_factor = opt_arg_f64(map, "penalty|penalty_factor|kp", line_no)?.unwrap_or(1000.0);
+    let max_iters = opt_arg_f64(map, "max_iters|iters|steps", line_no)?.unwrap_or(40.0) as usize;
+    let penetration_tol_m = opt_arg_f64(map, "tol|penetration_tol|tolerance", line_no)?.unwrap_or(1e-11);
+    let target_fos = opt_arg_f64(map, "safety_factor|fos", line_no)?.unwrap_or(2.0);
+    Ok(SolveSpec::Contact {
+        penalty_factor: penalty_factor.max(10.0),
+        max_iters: max_iters.max(1),
+        penetration_tol_m: penetration_tol_m.max(1e-14),
         target_fos,
     })
 }
@@ -4298,6 +4405,7 @@ pub fn inspect_dsl(dsl_text: &str, _base_dir: Option<&Path>) -> Result<DslDiagno
         SolveSpec::Darcy { .. } => "darcy_seepage",
         SolveSpec::Poroelastic { .. } => "poroelastic",
         SolveSpec::Diffusion { .. } => "diffusion_stress",
+        SolveSpec::Contact { .. } => "unilateral_contact",
         SolveSpec::Harmonic { .. } => "harmonic",
         SolveSpec::TransientDynamic { .. } => "transient_dynamic",
         SolveSpec::RandomVibration { .. } => "random_vibration",
@@ -4339,6 +4447,14 @@ pub fn inspect_dsl(dsl_text: &str, _base_dir: Option<&Path>) -> Result<DslDiagno
             }
             DslStatement::CompressionSupport { anchor, .. } => {
                 bcs.push(tag_anchor("compression_only", anchor))
+            }
+            DslStatement::ContactPlane { name, anchor, .. } => {
+                let lbl = if !name.is_empty() {
+                    name.as_str()
+                } else {
+                    anchor.as_deref().unwrap_or("plane")
+                };
+                bcs.push(tag_anchor("contact_plane", lbl))
             }
             DslStatement::Foundation { anchor, .. } => bcs.push(tag_anchor("foundation", anchor)),
             DslStatement::FixedTemp { anchor, temp_c } => {

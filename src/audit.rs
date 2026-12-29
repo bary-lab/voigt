@@ -5,13 +5,13 @@ use crate::dsl::{
 };
 use crate::dynamics::TransientDynamicResult;
 use crate::export::{
-    acoustic_summary_json, adaptive_history_json, campbell_summary_json, creep_summary_json,
-    darcy_summary_json, diffusion_stress_summary_json, electro_thermal_summary_json,
-    fatigue_summary_json,
-    fracture_result_to_json, hertz_result_to_json, hyperelastic_summary_json,
-    laminate_audit_to_json, material_regions_json, param_optimize_summary_json,
-    piezo_summary_json, poroelastic_summary_json, port_stiffness_summary_json,
-    psd_fatigue_summary_json, response_spectrum_summary_json, thermal_shock_summary_json,
+    acoustic_summary_json, adaptive_history_json, campbell_summary_json, contact_summary_json,
+    creep_summary_json, darcy_summary_json, diffusion_stress_summary_json,
+    electro_thermal_summary_json, fatigue_summary_json, fracture_result_to_json,
+    hertz_result_to_json, hyperelastic_summary_json, laminate_audit_to_json, material_regions_json,
+    param_optimize_summary_json, piezo_summary_json, poroelastic_summary_json,
+    port_stiffness_summary_json, psd_fatigue_summary_json, response_spectrum_summary_json,
+    thermal_shock_summary_json,
 };
 use crate::geometry::NamedHole;
 use crate::harmonic::{FatigueResult, FractureResult, HarmonicResult, HertzResult, evaluate_fatigue};
@@ -25,8 +25,8 @@ use crate::piezo::PiezoResult;
 use crate::plastic::{CreepResult, PlasticResult};
 use crate::random_vib::{PsdFatigueResult, RandomVibResult, ResponseSpectrumResult};
 use crate::structural::{
-    AnchorReaction, LoadcaseEnvelopeResult, MaterialRegionSummary, PortStiffnessResult,
-    StaticResult, StressLinearizationResult,
+    AnchorReaction, ContactResult, LoadcaseEnvelopeResult, MaterialRegionSummary,
+    PortStiffnessResult, StaticResult, StressLinearizationResult,
 };
 use crate::thermal::{
     DarcyResult, DiffusionStressResult, ElectroThermalResult, PoroelasticResult, ThermalResult,
@@ -195,6 +195,7 @@ pub struct EngineeringAudit {
     pub darcy_seepage: Option<Box<DarcyResult>>,
     pub poroelastic: Option<Box<PoroelasticResult>>,
     pub diffusion_stress: Option<Box<DiffusionStressResult>>,
+    pub contact_analysis: Option<Box<ContactResult>>,
     pub param_optimize: Option<Box<ParamOptResult>>,
     pub psd_fatigue: Option<Box<PsdFatigueResult>>,
     pub thermal_shock: Option<Box<ThermalShockResult>>,
@@ -252,6 +253,7 @@ impl EngineeringAudit {
             darcy_seepage: None,
             poroelastic: None,
             diffusion_stress: None,
+            contact_analysis: None,
             param_optimize: None,
             psd_fatigue: None,
             thermal_shock: None,
@@ -389,6 +391,9 @@ impl EngineeringAudit {
         }
         if let Some(ref ds) = self.diffusion_stress {
             j_val(&mut m, "diffusion_stress", diffusion_stress_summary_json(ds));
+        }
+        if let Some(ref ct) = self.contact_analysis {
+            j_val(&mut m, "contact_analysis", contact_summary_json(ct));
         }
         if let Some(ref po) = self.param_optimize {
             j_val(&mut m, "param_optimize", param_optimize_summary_json(po));
@@ -700,6 +705,52 @@ pub fn audit_executed_simulation(exec: &ExecutedSimulation) -> EngineeringAudit 
                 );
             }
             a.diffusion_stress = Some(ds.clone());
+            a
+        }
+        SimulationOutcome::Contact(ct) => {
+            let target = match exec.spec.solve {
+                SolveSpec::Contact { target_fos, .. } => target_fos,
+                _ => 2.0,
+            };
+            let mut a = audit_static(
+                &exec.spec.name,
+                &exec.mesh,
+                &exec.material,
+                &ct.static_result,
+                target,
+            );
+            a.analysis = "unilateral_contact".into();
+            if !ct.converged || ct.max_penetration_m > 1e-8 {
+                flag_audit_risk(
+                    &mut a,
+                    !ct.converged,
+                    20,
+                    70,
+                    "CONTACT_PENETRATION_RISK",
+                    format!(
+                        "Augmented Lagrangian contact residual penetration {:.2e} m (converged={}, iters={})",
+                        ct.max_penetration_m, ct.converged, ct.outer_iterations
+                    ),
+                    "Increase contact max_iters or penalty factor, or refine mesh around the contact interface.",
+                );
+            }
+            if ct.max_contact_pressure_pa > exec.material.yield_strength {
+                flag_audit_risk(
+                    &mut a,
+                    true,
+                    25,
+                    60,
+                    "CONTACT_STRESS_RISK",
+                    format!(
+                        "Peak contact pressure {:.1} MPa exceeds material yield {:.1} MPa (F_contact={:.1} N)",
+                        ct.max_contact_pressure_pa * 1e-6,
+                        exec.material.yield_strength * 1e-6,
+                        ct.total_contact_force_n
+                    ),
+                    "Increase bearing contact area, add chamfer/fillet lead-in, or select higher-strength alloy.",
+                );
+            }
+            a.contact_analysis = Some(ct.clone());
             a
         }
         SimulationOutcome::Harmonic(hm) => audit_harmonic(&exec.spec.name, hm),
@@ -2220,6 +2271,7 @@ fn outcome_mass_kg(exec: &ExecutedSimulation) -> f64 {
         SimulationOutcome::Darcy(dr) => dr.total_volume_m3 * 1000.0,
         SimulationOutcome::Poroelastic(pe) => pe.static_result.total_mass_kg,
         SimulationOutcome::DiffusionStress(ds) => ds.peak_static.total_mass_kg,
+        SimulationOutcome::Contact(ct) => ct.static_result.total_mass_kg,
         SimulationOutcome::Harmonic(hm) => hm.total_mass_kg,
         SimulationOutcome::TransientDynamic(td) => td.total_mass_kg,
         SimulationOutcome::RandomVibration(rv) => rv.total_mass_kg,

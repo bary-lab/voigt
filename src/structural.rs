@@ -3341,3 +3341,687 @@ pub fn solve_port_stiffness(
         solve_time_ms,
     })
 }
+
+/// Rigid frictionless unilateral obstacle plane for 3D Augmented Lagrangian contact.
+/// Feasible (non-penetrating) half-space: `(x + u - point) . normal + gap_offset >= 0`.
+/// `normal` is the unit vector pointing FROM the rigid obstacle INTO the feasible elastic domain.
+#[derive(Debug, Clone)]
+pub struct ContactPlane {
+    pub name: String,
+    pub point: Vec3,
+    pub normal: Vec3,
+    pub gap_offset: f64,
+    /// Optional subset of `mesh.surface_faces` indices to test against this plane.
+    /// When empty, all boundary surface nodes of the mesh are evaluated.
+    pub candidate_faces: Vec<usize>,
+}
+
+impl ContactPlane {
+    pub fn new(point: Vec3, normal: Vec3) -> Self {
+        Self {
+            name: String::new(),
+            point,
+            normal: normal.normalized(),
+            gap_offset: 0.0,
+            candidate_faces: Vec::new(),
+        }
+    }
+
+    pub fn with_gap(mut self, gap_offset: f64) -> Self {
+        self.gap_offset = gap_offset;
+        self
+    }
+
+    pub fn with_faces(mut self, faces: Vec<usize>) -> Self {
+        self.candidate_faces = faces;
+        self
+    }
+
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.name = name.into();
+        self
+    }
+
+    /// Construct a rigid obstacle plane offset by `gap` outside the given mesh surface faces,
+    /// with unit normal automatically pointing from the rigid obstacle back into the elastic body.
+    #[inline(never)]
+    pub fn from_surface_faces(
+        mesh: &VolumeMesh,
+        face_indices: &[usize],
+        gap: f64,
+        name: impl Into<String>,
+    ) -> Result<Self> {
+        if face_indices.is_empty() {
+            return Err(VoigtError::inv("ContactPlane face set is empty"));
+        }
+        let mut area_sum = 0.0;
+        let mut center_acc = Vec3::ZERO;
+        let mut normal_acc = Vec3::ZERO;
+        for &fi in face_indices {
+            let face = mesh
+                .surface_faces
+                .get(fi)
+                .ok_or_else(|| VoigtError::inv("ContactPlane face index out of range"))?;
+            let a = face.area.max(1e-18);
+            area_sum += a;
+            center_acc += face.centroid * a;
+            normal_acc += face.normal * a;
+        }
+        let n_out = normal_acc.normalized();
+        if n_out.norm() < 0.5 {
+            return Err(VoigtError::inv(
+                "ContactPlane surface faces have degenerate net normal",
+            ));
+        }
+        let c_f = center_acc * (1.0 / area_sum.max(1e-30));
+        // Wall sits at distance `gap` outside the face along `n_out`; feasible normal points inward `-n_out`.
+        Ok(Self {
+            name: name.into(),
+            point: c_f + n_out * gap,
+            normal: -n_out,
+            gap_offset: 0.0,
+            candidate_faces: face_indices.to_vec(),
+        })
+    }
+}
+
+/// Complete specification for a 3D frictionless unilateral Augmented Lagrangian contact analysis.
+#[derive(Debug, Clone)]
+pub struct ContactProblem {
+    pub structural: StaticProblem,
+    pub planes: Vec<ContactPlane>,
+    /// Dimensionless penalty multiplier applied to mean candidate diagonal stiffness (default: 1000.0).
+    pub penalty_factor: f64,
+    /// Maximum outer Augmented Lagrangian (Uzawa) iterations (default: 40).
+    pub max_iters: usize,
+    /// Maximum permissible residual penetration tolerance [m] (default: 1e-11).
+    pub penetration_tol_m: f64,
+}
+
+impl ContactProblem {
+    pub fn new(material: Material) -> Self {
+        Self {
+            structural: StaticProblem::new(material),
+            planes: Vec::new(),
+            penalty_factor: 1000.0,
+            max_iters: 40,
+            penetration_tol_m: 1e-11,
+        }
+    }
+}
+
+/// Per-plane contact summary breakdown.
+#[derive(Debug, Clone)]
+pub struct ContactPlaneSummary {
+    pub name: String,
+    pub active_nodes: usize,
+    pub candidate_nodes: usize,
+    pub normal_force_n: f64,
+    pub force_vec_n: Vec3,
+    pub max_pressure_pa: f64,
+    pub min_gap_m: f64,
+}
+
+/// Result of a 3D frictionless unilateral Augmented Lagrangian contact analysis.
+#[derive(Debug, Clone)]
+pub struct ContactResult {
+    pub static_result: StaticResult,
+    /// Per-node contact pressure [Pa] (0.0 for non-contact nodes).
+    pub nodal_contact_pressure_pa: Vec<f64>,
+    /// Per-node normal contact reaction magnitude `|-lambda_i|` [N].
+    pub nodal_contact_force_n: Vec<f64>,
+    /// Per-node final Lagrange multiplier `lambda_i <= 0` [N] (0.0 when detached).
+    pub nodal_lambda_n: Vec<f64>,
+    /// Per-node minimum signed gap [m] (`>= 0` when feasible; `f64::INFINITY` if not a candidate).
+    pub nodal_gap_m: Vec<f64>,
+    pub active_contact_nodes: usize,
+    pub total_candidate_nodes: usize,
+    pub total_contact_force_n: f64,
+    pub net_contact_force_vec_n: Vec3,
+    pub max_contact_pressure_pa: f64,
+    pub min_gap_m: f64,
+    pub max_penetration_m: f64,
+    pub max_complementarity_err: f64,
+    pub outer_iterations: usize,
+    pub total_linear_solves: usize,
+    pub converged: bool,
+    pub plane_summaries: Vec<ContactPlaneSummary>,
+    pub total_time_ms: f64,
+}
+
+struct AlContactCandidate {
+    plane_idx: usize,
+    node: usize,
+    normal: Vec3,
+    g0: f64,
+    area: f64,
+    penalty_k: f64,
+    lambda: f64,
+    active: bool,
+}
+
+#[inline(never)]
+fn collect_al_contact_candidates(
+    mesh: &VolumeMesh,
+    planes: &[ContactPlane],
+    fixed_map: &[Option<f64>],
+    k_orig: &CsrMatrix,
+    penalty_factor: f64,
+) -> Result<Vec<AlContactCandidate>> {
+    let n_nodes = mesh.num_nodes();
+    let diag = k_orig.diagonal();
+    let mut out = Vec::new();
+    let mut touched = vec![false; n_nodes];
+    let mut proj_area = vec![0.0_f64; n_nodes];
+    let mut raw_area = vec![0.0_f64; n_nodes];
+
+    for (pi, plane) in planes.iter().enumerate() {
+        let n_hat = plane.normal.normalized();
+        if n_hat.norm() < 0.5 || !n_hat.x.is_finite() || !n_hat.y.is_finite() || !n_hat.z.is_finite()
+        {
+            return Err(VoigtError::inv("ContactPlane normal must be finite non-zero"));
+        }
+        touched.fill(false);
+        proj_area.fill(0.0);
+        raw_area.fill(0.0);
+
+        let all_faces = plane.candidate_faces.is_empty();
+        let face_count = if all_faces {
+            mesh.surface_faces.len()
+        } else {
+            plane.candidate_faces.len()
+        };
+
+        for idx in 0..face_count {
+            let fi = if all_faces {
+                idx
+            } else {
+                match plane.candidate_faces.get(idx) {
+                    Some(&v) => v,
+                    None => continue,
+                }
+            };
+            let face = mesh
+                .surface_faces
+                .get(fi)
+                .ok_or_else(|| VoigtError::inv("ContactPlane face index out of range"))?;
+            let cos_opp = (-face.normal.dot(n_hat)).max(0.0);
+            let a_proj = face.area * cos_opp;
+            let a_raw = face.area;
+
+            let mut add_node = |ni: usize, w_div: f64| {
+                if let (Some(t), Some(pa), Some(ra)) = (
+                    touched.get_mut(ni),
+                    proj_area.get_mut(ni),
+                    raw_area.get_mut(ni),
+                ) {
+                    *t = true;
+                    *pa += a_proj / w_div;
+                    *ra += a_raw / w_div;
+                }
+            };
+
+            if let &[c0, c1, c2] = face.nodes.as_slice() {
+                if let Some(&Element::Tet10(en)) = mesh.elements.get(face.element_idx) {
+                    if let Some(n6) = crate::element::tet10_face_nodes(en, [c0, c1, c2]) {
+                        for &ni in &n6 {
+                            add_node(ni, 3.0);
+                        }
+                        continue;
+                    }
+                }
+                for &ni in &[c0, c1, c2] {
+                    add_node(ni, 3.0);
+                }
+            } else {
+                let n_fn = face.nodes.len().max(1) as f64;
+                for &ni in &face.nodes {
+                    add_node(ni, n_fn);
+                }
+            }
+        }
+
+        // Compute mean positive diagonal stiffness across candidate nodes of this plane
+        let mut d_sum = 0.0;
+        let mut d_cnt = 0usize;
+        let n_arr = n_hat.to_array();
+        for (ni, &is_t) in touched.iter().enumerate() {
+            if !is_t {
+                continue;
+            }
+            if let Some(dc) = diag.get(3 * ni..3 * ni + 3) {
+                for &dv in dc {
+                    if dv > 0.0 && dv.is_finite() {
+                        d_sum += dv;
+                        d_cnt += 1;
+                    }
+                }
+            }
+        }
+        let ref_diag = if d_cnt > 0 {
+            d_sum / d_cnt as f64
+        } else {
+            1.0e9
+        };
+        let kp = ref_diag * penalty_factor.max(10.0);
+
+        for (ni, (&is_t, (&pa, &ra))) in touched
+            .iter()
+            .zip(proj_area.iter().zip(raw_area.iter()))
+            .enumerate()
+        {
+            if !is_t {
+                continue;
+            }
+            // Skip nodes whose DOF along every non-zero component of n_hat is already Dirichlet-fixed
+            if let Some(fm) = fixed_map.get(3 * ni..3 * ni + 3) {
+                let mut all_dirichlet = true;
+                for (&nc, fval) in n_arr.iter().zip(fm.iter()) {
+                    if nc.abs() > 1e-9 && fval.is_none() {
+                        all_dirichlet = false;
+                        break;
+                    }
+                }
+                if all_dirichlet {
+                    continue;
+                }
+            }
+            let pos = match mesh.nodes.get(ni) {
+                Some(&p) => p,
+                None => continue,
+            };
+            let g0 = (pos - plane.point).dot(n_hat) + plane.gap_offset;
+            let area = if pa > 1e-18 { pa } else { ra.max(1e-18) };
+            out.push(AlContactCandidate {
+                plane_idx: pi,
+                node: ni,
+                normal: n_hat,
+                g0,
+                area,
+                penalty_k: kp,
+                lambda: 0.0,
+                active: false,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Solve a 3D frictionless unilateral Augmented Lagrangian contact problem enforcing the exact
+/// Signorini-Kuhn-Tucker complementarity conditions:
+/// `g_i = (x_i + u_i - p_0) . n + gap >= 0`, `lambda_i <= 0`, `lambda_i * g_i = 0`.
+#[inline(never)]
+pub fn solve_contact(mesh: &VolumeMesh, problem: &ContactProblem) -> Result<ContactResult> {
+    if problem.planes.is_empty() {
+        return Err(VoigtError::inv(
+            "ContactProblem requires at least one ContactPlane",
+        ));
+    }
+    let st_prob = &problem.structural;
+    mesh.validate_materials(&st_prob.material)?;
+    let n_nodes = mesh.num_nodes();
+    let n_dof = 3 * n_nodes;
+
+    let t_total = Timer::now();
+    let t_asm = Timer::now();
+    let (k_struct, total_volume) = assemble_structural_stiffness(
+        mesh,
+        &st_prob.material,
+        st_prob.incompatible_modes,
+        st_prob.element_stiffness_scale.as_deref(),
+    )?;
+    let (k_found, found_dofs, is_found_node) =
+        assemble_foundation_stiffness(mesh, &st_prob.foundations)?;
+    let k_orig = if st_prob.foundations.is_empty() {
+        k_struct.clone()
+    } else {
+        k_struct.add_scaled(1.0, &k_found, 1.0)
+    };
+    let (f_orig, nodal_dt) = assemble_structural_rhs(
+        mesh,
+        &st_prob.material,
+        &st_prob.loads,
+        st_prob.element_stiffness_scale.as_deref(),
+    )?;
+
+    // Build Dirichlet fixed DOF map
+    let mut fixed_map = vec![None::<f64>; n_dof];
+    for c in &st_prob.constraints {
+        if c.node >= n_nodes {
+            return Err(VoigtError::inv("Contact constraint node out of range"));
+        }
+        if let Some(slot) = fixed_map.get_mut(3 * c.node..3 * c.node + 3) {
+            for ((s, &m), &v) in slot.iter_mut().zip(c.mask.iter()).zip(c.values.iter()) {
+                if m {
+                    *s = Some(v);
+                }
+            }
+        }
+    }
+    let mut fixed_pairs = Vec::new();
+    let mut fixed_dofs = Vec::new();
+    for (dof, val) in fixed_map.iter().enumerate() {
+        if let Some(v) = *val {
+            fixed_pairs.push((dof, v));
+            fixed_dofs.push(dof);
+        }
+    }
+
+    let mut candidates = collect_al_contact_candidates(
+        mesh,
+        &problem.planes,
+        &fixed_map,
+        &k_orig,
+        problem.penalty_factor,
+    )?;
+    if candidates.is_empty() {
+        return Err(VoigtError::inv(
+            "ContactProblem produced zero free candidate contact nodes",
+        ));
+    }
+
+    // Check whether base problem (without contact) is already statically determinate
+    let mut base_check = fixed_dofs.clone();
+    base_check.extend_from_slice(&found_dofs);
+    crate::math::compact_sort_usize(&mut base_check);
+    base_check.dedup();
+    let base_sufficient = k_orig.check_constraint_sufficiency(3, &base_check).is_ok();
+
+    if !base_sufficient {
+        let mut full_check = base_check;
+        for c in &candidates {
+            let nv = c.normal.to_array();
+            for (ax, &nc) in nv.iter().enumerate() {
+                if nc.abs() > 0.25 {
+                    full_check.push(3 * c.node + ax);
+                }
+            }
+        }
+        crate::math::compact_sort_usize(&mut full_check);
+        full_check.dedup();
+        k_orig.check_constraint_sufficiency(3, &full_check)?;
+    }
+
+    let assembly_time_ms = t_asm.elapsed_ms();
+    let t_solve = Timer::now();
+
+    let bb = mesh.bbox();
+    let char_len = (bb.max - bb.min).norm().max(1e-3);
+    let f_norm = f_orig.iter().map(|&v| v * v).sum::<f64>().sqrt();
+    let f_ref = f_norm.max(1.0);
+    let tol = problem.penetration_tol_m.max(1e-14);
+    let gap_hyst = (1e-13 * char_len).min(0.05 * tol);
+    let force_hyst = 1e-12 * f_ref;
+    let linear_tol = st_prob.pcg_tol.min(1e-11);
+
+    // Initialize active set: if body needs contact to suppress rigid-body motion, activate nodes on
+    // minimum-gap face(s) so solve 0 is SPD; otherwise activate only initially penetrating nodes.
+    let min_g0 = candidates
+        .iter()
+        .map(|c| c.g0)
+        .fold(f64::INFINITY, f64::min);
+    for c in &mut candidates {
+        c.active = if !base_sufficient {
+            c.g0 <= min_g0 + 1e-6 * char_len
+        } else {
+            c.g0 < -gap_hyst
+        };
+    }
+
+    let mut u = st_prob
+        .initial_guess
+        .clone()
+        .filter(|g| g.len() == n_dof)
+        .unwrap_or_else(|| vec![0.0; n_dof]);
+    for &(dof, val) in &fixed_pairs {
+        if let Some(slot) = u.get_mut(dof) {
+            *slot = val;
+        }
+    }
+
+    let max_outer = problem.max_iters.max(1);
+    let mut outer_iterations = 0usize;
+    let mut total_linear_solves = 0usize;
+    let mut total_pcg_iters = 0usize;
+    let mut relative_residual = 0.0;
+    let mut solver_name = String::new();
+    let mut converged = false;
+    let mut prev_max_pen = f64::INFINITY;
+
+    for outer in 0..max_outer {
+        outer_iterations = outer + 1;
+        let mut inner_converged = false;
+
+        for _inner in 0..20 {
+            let any_active = candidates.iter().any(|c| c.active);
+            if !any_active && !base_sufficient {
+                return Err(VoigtError::SingularMatrix(
+                    "All contact nodes detached; body has unconstrained rigid-body motion".into(),
+                ));
+            }
+
+            let mut k_t = k_orig.clone();
+            let mut rhs = f_orig.clone();
+            for c in &candidates {
+                if !c.active {
+                    continue;
+                }
+                let nv = c.normal.to_array();
+                let kp = c.penalty_k;
+                let base = 3 * c.node;
+                for (a, &na) in nv.iter().enumerate() {
+                    if let Some(r_slot) = rhs.get_mut(base + a) {
+                        *r_slot -= (c.lambda + kp * c.g0) * na;
+                    }
+                    for (b, &nb) in nv.iter().enumerate() {
+                        let val = kp * na * nb;
+                        if val != 0.0 {
+                            k_t.add_in_place(base + a, base + b, val);
+                        }
+                    }
+                }
+            }
+
+            k_t.apply_dirichlet(&mut rhs, &fixed_pairs);
+            let (iters, rel, name) = solve_linear_system(
+                &k_t,
+                &rhs,
+                &mut u,
+                st_prob.solver,
+                linear_tol,
+                st_prob.pcg_max_iters,
+            )?;
+            total_linear_solves += 1;
+            total_pcg_iters += iters;
+            relative_residual = rel;
+            solver_name = format!("{name} + Augmented Lagrangian Contact");
+
+            // Active-set semi-smooth Newton update at fixed outer multiplier lambda
+            let mut changed = 0usize;
+            for c in &mut candidates {
+                let ui = crate::element::dof_vec3(&u, c.node);
+                let g = c.g0 + ui.dot(c.normal);
+                let lam_hat = c.lambda + c.penalty_k * g;
+                let next_act = if c.active {
+                    lam_hat <= force_hyst
+                } else {
+                    lam_hat < -force_hyst || g < -gap_hyst
+                };
+                if next_act != c.active {
+                    c.active = next_act;
+                    changed += 1;
+                }
+            }
+            if changed == 0 {
+                inner_converged = true;
+                break;
+            }
+        }
+
+        // Outer Uzawa / Augmented Lagrangian multiplier update: lambda^{k+1} = min(0, lambda^k + k_p * g)
+        let mut max_pen = 0.0_f64;
+        let mut max_dlam = 0.0_f64;
+        let mut total_lam = 0.0_f64;
+        for c in &mut candidates {
+            let ui = crate::element::dof_vec3(&u, c.node);
+            let g = c.g0 + ui.dot(c.normal);
+            let lam_new = (c.lambda + c.penalty_k * g).min(0.0);
+            let pen = (-g).max(0.0);
+            max_pen = max_pen.max(pen);
+            max_dlam = max_dlam.max((lam_new - c.lambda).abs());
+            total_lam += -lam_new;
+            c.lambda = lam_new;
+            c.active = lam_new < 0.0 || g < -gap_hyst;
+        }
+
+        let lam_tol = 1e-9 * total_lam.max(f_ref);
+        if inner_converged && max_pen <= tol && max_dlam <= lam_tol {
+            converged = true;
+            break;
+        }
+
+        // Gentle penalty augmentation if penetration stalls on very stiff systems
+        if outer >= 4 && max_pen > 0.25 * prev_max_pen && max_pen > tol {
+            for c in &mut candidates {
+                c.penalty_k = (c.penalty_k * 4.0).min(1e18);
+            }
+        }
+        prev_max_pen = max_pen;
+    }
+
+    let solve_time_ms = t_solve.elapsed_ms();
+
+    // Final exact contact telemetry & nodal fields
+    let mut nodal_contact_pressure_pa = vec![0.0_f64; n_nodes];
+    let mut nodal_contact_force_n = vec![0.0_f64; n_nodes];
+    let mut nodal_lambda_n = vec![0.0_f64; n_nodes];
+    let mut nodal_gap_m = vec![f64::INFINITY; n_nodes];
+    let mut is_active_node = vec![false; n_nodes];
+    let mut plane_summaries: Vec<ContactPlaneSummary> = problem
+        .planes
+        .iter()
+        .enumerate()
+        .map(|(pi, p)| ContactPlaneSummary {
+            name: if p.name.is_empty() {
+                format!("plane_{}", pi + 1)
+            } else {
+                p.name.clone()
+            },
+            active_nodes: 0,
+            candidate_nodes: 0,
+            normal_force_n: 0.0,
+            force_vec_n: Vec3::ZERO,
+            max_pressure_pa: 0.0,
+            min_gap_m: f64::INFINITY,
+        })
+        .collect();
+
+    let mut active_contact_nodes = 0usize;
+    let mut total_contact_force_n = 0.0_f64;
+    let mut net_contact_force_vec_n = Vec3::ZERO;
+    let mut max_contact_pressure_pa = 0.0_f64;
+    let mut min_gap_m = f64::INFINITY;
+    let mut max_penetration_m = 0.0_f64;
+    let mut max_complementarity_err = 0.0_f64;
+
+    for c in &candidates {
+        let ui = crate::element::dof_vec3(&u, c.node);
+        let g = c.g0 + ui.dot(c.normal);
+        let lam = if c.active {
+            (c.lambda + c.penalty_k * g).min(0.0)
+        } else {
+            0.0
+        };
+        let fn_mag = -lam; // >= 0
+        let f_vec = c.normal * fn_mag;
+        let press = fn_mag / c.area.max(1e-18);
+
+        min_gap_m = min_gap_m.min(g);
+        max_penetration_m = max_penetration_m.max((-g).max(0.0));
+        max_complementarity_err = max_complementarity_err.max((lam * g).abs());
+
+        if let Some(ng) = nodal_gap_m.get_mut(c.node) {
+            *ng = ng.min(g);
+        }
+        if let Some(ps) = plane_summaries.get_mut(c.plane_idx) {
+            ps.candidate_nodes += 1;
+            ps.min_gap_m = ps.min_gap_m.min(g);
+            if fn_mag > 0.0 {
+                ps.active_nodes += 1;
+                ps.normal_force_n += fn_mag;
+                ps.force_vec_n += f_vec;
+                ps.max_pressure_pa = ps.max_pressure_pa.max(press);
+            }
+        }
+
+        if fn_mag > 0.0 {
+            if let Some(act_slot) = is_active_node.get_mut(c.node) {
+                if !*act_slot {
+                    *act_slot = true;
+                    active_contact_nodes += 1;
+                }
+            }
+            if let Some(nf) = nodal_contact_force_n.get_mut(c.node) {
+                *nf += fn_mag;
+            }
+            if let Some(nl) = nodal_lambda_n.get_mut(c.node) {
+                *nl += lam;
+            }
+            if let Some(np) = nodal_contact_pressure_pa.get_mut(c.node) {
+                *np += press;
+                max_contact_pressure_pa = max_contact_pressure_pa.max(*np);
+            }
+            total_contact_force_n += fn_mag;
+            net_contact_force_vec_n += f_vec;
+        }
+    }
+
+    let mut extra_rx_nodes = is_active_node;
+    for (er, &is_f) in extra_rx_nodes.iter_mut().zip(is_found_node.iter()) {
+        if is_f {
+            *er = true;
+        }
+    }
+    let detached_nodes = candidates.len().saturating_sub(active_contact_nodes);
+
+    let static_result = postprocess_static_solution(
+        mesh,
+        st_prob,
+        &k_struct,
+        &f_orig,
+        nodal_dt.as_deref(),
+        &fixed_map,
+        &extra_rx_nodes,
+        active_contact_nodes,
+        detached_nodes,
+        outer_iterations,
+        u,
+        total_volume,
+        assembly_time_ms,
+        solve_time_ms,
+        total_pcg_iters,
+        relative_residual,
+        solver_name,
+    )?;
+
+    Ok(ContactResult {
+        static_result,
+        nodal_contact_pressure_pa,
+        nodal_contact_force_n,
+        nodal_lambda_n,
+        nodal_gap_m,
+        active_contact_nodes,
+        total_candidate_nodes: candidates.len(),
+        total_contact_force_n,
+        net_contact_force_vec_n,
+        max_contact_pressure_pa,
+        min_gap_m: if min_gap_m.is_finite() { min_gap_m } else { 0.0 },
+        max_penetration_m,
+        max_complementarity_err,
+        outer_iterations,
+        total_linear_solves,
+        converged,
+        plane_summaries,
+        total_time_ms: t_total.elapsed_ms(),
+    })
+}

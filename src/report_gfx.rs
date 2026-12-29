@@ -1968,6 +1968,19 @@ pub fn render_executed_png(
             cm,
             None,
         ),
+        SimulationOutcome::Contact(ct) => render_static_report_png(
+            path,
+            &format!(
+                "{name} (AL CONTACT active={} F={:.1}N)",
+                ct.active_contact_nodes, ct.total_contact_force_n
+            ),
+            &exec.mesh,
+            &exec.material,
+            &ct.static_result,
+            view,
+            cm,
+            None,
+        ),
         SimulationOutcome::Harmonic(hm) => {
             let stub = field_static_stub(
                 hm.peak_displacements.clone(),

@@ -19,8 +19,8 @@ use crate::plastic::{CreepResult, PlasticResult};
 use crate::random_vib::{PsdFatigueResult, RandomVibResult, ResponseSpectrumResult};
 use crate::report_gfx::auto_deform_scale;
 use crate::structural::{
-    LoadcaseEnvelopeResult, MaterialRegionSummary, PortStiffnessResult, StaticResult,
-    StressLinearizationResult, SubmodelResult,
+    ContactResult, LoadcaseEnvelopeResult, MaterialRegionSummary, PortStiffnessResult,
+    StaticResult, StressLinearizationResult, SubmodelResult,
 };
 use crate::thermal::{
     DarcyResult, DiffusionStressResult, ElectroThermalResult, PoroelasticResult, ThermalResult,
@@ -1911,6 +1911,42 @@ pub fn format_html_for_executed(exec: &ExecutedSimulation) -> String {
             );
             format_html_viewer(&exec.mesh, &ds.concentrations, Some(&r.displacements), &meta)
         }
+        SimulationOutcome::Contact(ct) => {
+            let r = &ct.static_result;
+            let press_mpa = scale_slice(&ct.nodal_contact_pressure_pa, 1e-6);
+            let has_press = ct.max_contact_pressure_pa > 0.0;
+            let (field_vals, field_name, field_unit, fmax) = if has_press {
+                (press_mpa, "Contact Pressure", "MPa", ct.max_contact_pressure_pa * 1e-6)
+            } else {
+                (scale_slice(&r.nodal_von_mises, 1e-6), "Von Mises Stress", "MPa", r.max_von_mises * 1e-6)
+            };
+            let meta = html_meta(
+                title,
+                format!(
+                    "3D Unilateral AL Contact ({} active nodes, F={:.1} N, p_max={:.1} MPa)",
+                    ct.active_contact_nodes,
+                    ct.total_contact_force_n,
+                    ct.max_contact_pressure_pa * 1e-6
+                ),
+                mat_id,
+                field_name,
+                field_unit,
+                0.0,
+                fmax.max(1e-6),
+                Some(r.min_safety_factor),
+                Some(r.zz_error_pct),
+                r.max_displacement,
+                r.max_von_mises_pos,
+                auto_deform_scale(&exec.mesh, r.max_displacement),
+                "3D Augmented Lagrangian Contact FEA".into(),
+                Some((
+                    "Contact Force / Pen".into(),
+                    format!("{:.1} N | {:.2e} m", ct.total_contact_force_n, ct.max_penetration_m),
+                )),
+                None,
+            );
+            format_html_viewer(&exec.mesh, &field_vals, Some(&r.displacements), &meta)
+        }
         SimulationOutcome::PrestressedModal(pm) => {
             let m1 = &pm.prestressed_modal.modes[0];
             let mag = norm_scale_slice(&m1.displacements, 1.0);
@@ -2817,6 +2853,79 @@ pub fn poroelastic_result_to_json(
     JsonValue::Object(m)
 }
 
+/// Build VTU fields for 3D Frictionless Unilateral Augmented Lagrangian Contact.
+pub fn vtu_fields_from_contact(ct: &ContactResult) -> VtuFields {
+    VtuFields {
+        point_scalars: vec![
+            (
+                "ContactPressure_MPa".into(),
+                scale_slice(&ct.nodal_contact_pressure_pa, 1e-6),
+            ),
+            (
+                "VonMises_MPa".into(),
+                scale_slice(&ct.static_result.nodal_von_mises, 1e-6),
+            ),
+        ],
+        point_vectors: vec![("Displacement_m".into(), ct.static_result.displacements.clone())],
+        cell_scalars: vec![(
+            "ElementVonMises_MPa".into(),
+            scale_slice(&ct.static_result.element_von_mises, 1e-6),
+        )],
+    }
+}
+
+/// Compact structured JSON summary for 3D Frictionless Unilateral Augmented Lagrangian Contact.
+#[inline(never)]
+pub fn contact_summary_json(ct: &ContactResult) -> JsonValue {
+    let r = &ct.static_result;
+    let mut m = BTreeMap::new();
+    j_bool(&mut m, "converged", ct.converged);
+    j_num(&mut m, "active_contact_nodes", ct.active_contact_nodes as f64);
+    j_num(&mut m, "total_candidate_nodes", ct.total_candidate_nodes as f64);
+    j_r6(&mut m, "total_contact_force_n", ct.total_contact_force_n);
+    j_vec3_r4(&mut m, "net_contact_force_vec_n", ct.net_contact_force_vec_n, 1.0);
+    j_r6(&mut m, "max_contact_pressure_mpa", ct.max_contact_pressure_pa * 1e-6);
+    j_num(&mut m, "min_gap_m", ct.min_gap_m);
+    j_num(&mut m, "max_penetration_m", ct.max_penetration_m);
+    j_num(&mut m, "max_complementarity_err", ct.max_complementarity_err);
+    j_num(&mut m, "outer_iterations", ct.outer_iterations as f64);
+    j_num(&mut m, "total_linear_solves", ct.total_linear_solves as f64);
+    j_r4(&mut m, "max_von_mises_mpa", r.max_von_mises * 1e-6);
+    j_r6(&mut m, "max_displacement_mm", r.max_displacement * 1e3);
+    j_r4(&mut m, "min_safety_factor", r.min_safety_factor);
+    let planes: Vec<JsonValue> = ct
+        .plane_summaries
+        .iter()
+        .map(|p| {
+            let mut pm = BTreeMap::new();
+            j_str(&mut pm, "name", &p.name);
+            j_num(&mut pm, "active_nodes", p.active_nodes as f64);
+            j_num(&mut pm, "candidate_nodes", p.candidate_nodes as f64);
+            j_r6(&mut pm, "normal_force_n", p.normal_force_n);
+            j_r6(&mut pm, "max_pressure_mpa", p.max_pressure_pa * 1e-6);
+            j_num(&mut pm, "min_gap_m", p.min_gap_m);
+            JsonValue::Object(pm)
+        })
+        .collect();
+    j_val(&mut m, "planes", JsonValue::Array(planes));
+    JsonValue::Object(m)
+}
+
+/// Full JSON report for 3D Frictionless Unilateral Augmented Lagrangian Contact.
+#[inline(never)]
+pub fn contact_result_to_json(
+    model_name: &str,
+    mesh: &VolumeMesh,
+    mat: &Material,
+    ct: &ContactResult,
+) -> JsonValue {
+    let mut m = report_header("unilateral_contact", model_name, Some(mat), Some(mesh));
+    j_r6(&mut m, "total_mass_kg", ct.static_result.total_mass_kg);
+    j_val(&mut m, "contact_analysis", contact_summary_json(ct));
+    j_r4(&mut m, "solve_time_ms", ct.total_time_ms);
+    JsonValue::Object(m)
+}
+
 /// Full JSON report for 3D Fickian Diffusion & Chemical Swelling Stress.
 pub fn diffusion_stress_result_to_json(
     model_name: &str,
@@ -3087,6 +3196,7 @@ pub fn write_vtu_for_executed(path: &Path, exec: &ExecutedSimulation) -> Result<
         SimulationOutcome::Darcy(dr) => (&exec.mesh, vtu_fields_from_darcy(dr)),
         SimulationOutcome::Poroelastic(pe) => (&exec.mesh, vtu_fields_from_poroelastic(pe)),
         SimulationOutcome::DiffusionStress(ds) => (&exec.mesh, vtu_fields_from_diffusion(ds)),
+        SimulationOutcome::Contact(ct) => (&exec.mesh, vtu_fields_from_contact(ct)),
         SimulationOutcome::Harmonic(hm) => (&exec.mesh, vtu_fields_from_harmonic(hm)),
         SimulationOutcome::TransientDynamic(td) => (&exec.mesh, vtu_fields_from_dynamic(td)),
         SimulationOutcome::RandomVibration(rv) => (&exec.mesh, vtu_fields_from_random_vib(rv)),
@@ -3159,6 +3269,9 @@ pub fn executed_simulation_to_json(exec: &ExecutedSimulation) -> JsonValue {
         }
         SimulationOutcome::DiffusionStress(ds) => {
             diffusion_stress_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, ds)
+        }
+        SimulationOutcome::Contact(ct) => {
+            contact_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, ct)
         }
         SimulationOutcome::Harmonic(hm) => {
             harmonic_result_to_json(&exec.spec.name, &exec.mesh, &exec.material, hm)

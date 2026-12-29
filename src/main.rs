@@ -463,6 +463,20 @@ fn run_cli() -> Result<()> {
                         ds.total_time_ms
                     );
                 }
+                SimulationOutcome::Contact(ct) => {
+                    println!(
+                        "  [Unilateral AL Contact] active={}/{} | F_contact={:.2} N | p_max={:.2} MPa | pen={:.2e} m | VM={:.2} MPa | FoS={:.2}x ({} iters, {:.1} ms)",
+                        ct.active_contact_nodes,
+                        ct.total_candidate_nodes,
+                        ct.total_contact_force_n,
+                        ct.max_contact_pressure_pa * 1e-6,
+                        ct.max_penetration_m,
+                        ct.static_result.max_von_mises * 1e-6,
+                        ct.static_result.min_safety_factor,
+                        ct.outer_iterations,
+                        ct.total_time_ms
+                    );
+                }
                 SimulationOutcome::Harmonic(hm) => {
                     println!(
                         "  [Harmonic FRF] peak={:.2} Hz | peak_amp={:.4} mm | static={:.4} mm | Q={:.1}x (zeta={:.3}, {} pts, {:.1} ms)",

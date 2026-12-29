@@ -7650,3 +7650,470 @@ fn golden_3d_fickian_diffusion_and_intercalation_stress() {
     assert!(!resp.contains("\"isError\":true"));
     assert!(resp.contains("diffusion_stress") && resp.contains("DIFFUSION_STRESS_RISK"));
 }
+
+/// Golden Benchmark 48 (v3.6.28): 3D Frictionless Unilateral Augmented Lagrangian Contact
+/// (`solve_contact`, Signorini-Kuhn-Tucker complementarity: `g >= 0`, `lambda <= 0`, `lambda * g = 0`).
+///
+/// Four independent analytical & mechanical verifications:
+/// 1. Uniaxial bar with initial gap `g_0` hitting a rigid wall (no-contact vs active-contact two-regime):
+///    - Low load (`F < (EA/L) g_0`): `active == 0`, `F_wall == 0`, displacement error `0.00000%`.
+///    - High load (`F > (EA/L) g_0`): residual penetration `< 1e-10 m`, exact wall reaction
+///      `F_wall = F - (EA/L) g_0` (`< 0.01%`), uniform contact pressure `p = F_wall / A`, and
+///      3D global equilibrium residual `< 1e-8`.
+/// 2. Cantilever beam hitting a rigid bottom stop (`HEX8` + `TET10` dual-element verification):
+///    - Demonstrates bilinear stiffening kink (no contact at low load, active contact at full load),
+///      `< 1e-10 m` penetration, and exact match (`< 0.01%`) against direct linear FEA with the
+///      active stop nodes constrained to `u_y = -g_0`.
+/// 3. Eccentric bending moment on a frictionless rigid plane (`Partial Active Set` & automatic lift-off):
+///    - Zero vertical Dirichlet clamps; compressed side enters active set (`p > 0`, `|g| < 1e-10 m`),
+///      tension side lifts off (`g > 0`, `lambda == 0`, strictly zero adhesive tension), exact 3D
+///      force & moment equilibrium `< 1e-8`.
+/// 4. Full-stack `.vgt` DSL (`contact_plane(...)` + `solve: contact(...)`) + `wasm_api` + VTU + HTML5 + MCP.
+#[test]
+fn golden_3d_unilateral_contact_signorini_al() {
+    use voigt::dsl::{SimulationOutcome, execute_spec, parse_dsl};
+    use voigt::export::vtu_fields_from_contact;
+    use voigt::math::Vec3;
+    use voigt::mcp::handle_mcp_message;
+    use voigt::mesh::VolumeMesh;
+    use voigt::structural::{
+        ContactPlane, ContactProblem, NodeConstraint, StaticProblem, StructuralLoad, solve_contact,
+        solve_static,
+    };
+    use voigt::wasm_api::{eval_dsl_json, export_html_viewer, solve_dsl_json};
+
+    let mat = lookup_material("Al6061_T6").unwrap();
+
+    // =========================================================================
+    // 1. Uniaxial Bar with Initial Gap g_0 Hitting Rigid Wall (Two Regimes)
+    // =========================================================================
+    let l = 0.20_f64;
+    let w = 0.02_f64;
+    let h = 0.02_f64;
+    let area = w * h;
+    let k_bar = mat.youngs_modulus * area / l;
+    let g0 = 2.0e-4_f64; // 0.20 mm initial gap
+    let f_crit = k_bar * g0; // 27,560 N
+
+    let bar = VolumeMesh::structured_hex8_box(Vec3::ZERO, Vec3::new(l, h, w), 8, 2, 2);
+    let left_nodes = bar.select_nodes(|_, p| p.x < 1e-9);
+    let right_faces = bar.select_faces(|f| f.normal.x > 0.9);
+    let right_nodes = bar.select_nodes(|_, p| (p.x - l).abs() < 1e-9);
+
+    // Exact statically-determinate uniaxial roller constraints (free Poisson contraction!)
+    let mut bar_constraints = Vec::new();
+    for &n in &left_nodes {
+        let p = bar.nodes[n];
+        let fix_y = p.y.abs() < 1e-9;
+        let fix_z = p.z.abs() < 1e-9;
+        bar_constraints.push(NodeConstraint::prescribed(
+            n,
+            [true, fix_y, fix_z],
+            [0.0, 0.0, 0.0],
+        ));
+    }
+
+    // Rigid wall at x = L + g0 with feasible normal (-1, 0, 0) pointing back into the bar
+    let wall = ContactPlane::new(Vec3::new(l + g0, 0.0, 0.0), Vec3::new(-1.0, 0.0, 0.0))
+        .with_name("rigid_wall");
+
+    // Regime 1A: Low load (free elongation < g0 -> NO CONTACT!)
+    let f_low = 10_000.0_f64;
+    assert!(f_low < f_crit);
+    let mut prob_low = ContactProblem::new(mat.clone());
+    prob_low.structural.constraints = bar_constraints.clone();
+    prob_low.structural.loads.push(StructuralLoad::TotalFaceForce {
+        face_indices: right_faces.clone(),
+        total_force: Vec3::new(f_low, 0.0, 0.0),
+    });
+    prob_low.planes.push(wall.clone());
+
+    let res_low = solve_contact(&bar, &prob_low).unwrap();
+    let u_free_exact = f_low / k_bar;
+    let u_tip_low = right_nodes
+        .iter()
+        .map(|&n| res_low.static_result.displacements[n].x)
+        .sum::<f64>()
+        / right_nodes.len() as f64;
+    let err_low = (u_tip_low - u_free_exact).abs() / u_free_exact;
+    let gap_low_exact = g0 - u_free_exact;
+    let err_gap_low = (res_low.min_gap_m - gap_low_exact).abs() / gap_low_exact;
+    println!(
+        "[Contact Bar Low Load] active={} | F_wall={:.6} N | u_tip={:.6} mm (exact {:.6} mm, err={:.5}%) | min_gap={:.6} mm (err={:.5}%)",
+        res_low.active_contact_nodes,
+        res_low.total_contact_force_n,
+        u_tip_low * 1e3,
+        u_free_exact * 1e3,
+        err_low * 100.0,
+        res_low.min_gap_m * 1e3,
+        err_gap_low * 100.0
+    );
+    assert!(res_low.converged);
+    assert_eq!(res_low.active_contact_nodes, 0);
+    assert_eq!(res_low.total_contact_force_n, 0.0);
+    assert_eq!(res_low.max_penetration_m, 0.0);
+    assert!(err_low < 1e-6, "Low-load free bar error {:.6}% >= 1e-4%", err_low * 100.0);
+    assert!(err_gap_low < 1e-6);
+
+    // Regime 1B: High load (free elongation > g0 -> ACTIVE CONTACT!)
+    let f_high = 50_000.0_f64;
+    assert!(f_high > f_crit);
+    let f_wall_exact = f_high - f_crit; // 22,440 N
+    let p_wall_exact = f_wall_exact / area; // 56.10 MPa
+
+    let mut prob_high = ContactProblem::new(mat.clone());
+    prob_high.structural.constraints = bar_constraints;
+    prob_high.structural.loads.push(StructuralLoad::TotalFaceForce {
+        face_indices: right_faces,
+        total_force: Vec3::new(f_high, 0.0, 0.0),
+    });
+    prob_high.planes.push(wall);
+
+    let res_high = solve_contact(&bar, &prob_high).unwrap();
+    let u_tip_high = right_nodes
+        .iter()
+        .map(|&n| res_high.static_result.displacements[n].x)
+        .sum::<f64>()
+        / right_nodes.len() as f64;
+    let err_u_high = (u_tip_high - g0).abs() / g0;
+    let err_f_wall = (res_high.total_contact_force_n - f_wall_exact).abs() / f_wall_exact;
+    let err_p_wall = (res_high.max_contact_pressure_pa - p_wall_exact).abs() / p_wall_exact;
+    let eq_err_bar = (res_high.static_result.applied_force_sum
+        + res_high.static_result.reaction_force_sum)
+        .norm()
+        / f_high;
+    println!(
+        "[Contact Bar High Load] active={}/{} | F_wall={:.4} N (exact {:.4} N, err={:.5}%) | p_max={:.4} MPa (exact {:.4} MPa, err={:.5}%) | pen={:.2e} m | eq={:.2e} | iters={}",
+        res_high.active_contact_nodes,
+        right_nodes.len(),
+        res_high.total_contact_force_n,
+        f_wall_exact,
+        err_f_wall * 100.0,
+        res_high.max_contact_pressure_pa * 1e-6,
+        p_wall_exact * 1e-6,
+        err_p_wall * 100.0,
+        res_high.max_penetration_m,
+        eq_err_bar,
+        res_high.outer_iterations
+    );
+    assert!(res_high.converged);
+    assert_eq!(res_high.active_contact_nodes, right_nodes.len());
+    assert!(res_high.max_penetration_m < 1e-10, "Penetration {:.2e} m >= 1e-10 m", res_high.max_penetration_m);
+    assert!(res_high.max_complementarity_err < 1e-8);
+    assert!(err_u_high < 1e-6, "Contact bar tip u error {:.6}%", err_u_high * 100.0);
+    assert!(err_f_wall < 1e-4, "Wall contact force error {:.5}% >= 0.01%", err_f_wall * 100.0);
+    assert!(err_p_wall < 1e-4, "Wall contact pressure error {:.5}% >= 0.01%", err_p_wall * 100.0);
+    assert!(eq_err_bar < 1e-8, "Bar static equilibrium error {:.2e} >= 1e-8", eq_err_bar);
+
+    // =========================================================================
+    // 2. Cantilever Beam Hitting Rigid Stop (HEX8 + TET10 Dual-Element)
+    // =========================================================================
+    let bl = 0.16_f64;
+    let bw = 0.02_f64;
+    let bh = 0.02_f64;
+    let f_tip = -2_000.0_f64;
+    let hex_beam = VolumeMesh::structured_hex8_box(Vec3::ZERO, Vec3::new(bl, bh, bw), 8, 2, 2);
+    let tet10_beam =
+        VolumeMesh::structured_tet10_box(Vec3::ZERO, Vec3::new(bl, bh, bw), 6, 1, 1);
+
+    for (label, bmesh) in [("HEX8", &hex_beam), ("TET10", &tet10_beam)] {
+        let root_nodes = bmesh.select_nodes(|_, p| p.x < 1e-9);
+        let tip_faces = bmesh.select_faces(|f| f.normal.x > 0.9);
+        let root_c: Vec<NodeConstraint> = root_nodes
+            .iter()
+            .map(|&n| NodeConstraint::fixed_all(n))
+            .collect();
+
+        // Free cantilever reference
+        let mut free_prob = StaticProblem::new(mat.clone());
+        free_prob.constraints = root_c.clone();
+        free_prob.loads.push(StructuralLoad::TotalFaceForce {
+            face_indices: tip_faces.clone(),
+            total_force: Vec3::new(0.0, f_tip, 0.0),
+        });
+        let free_res = solve_static(bmesh, &free_prob).unwrap();
+        let max_down_free = free_res
+            .displacements
+            .iter()
+            .map(|d| -d.y)
+            .fold(0.0_f64, f64::max);
+        let stop_gap = 0.50 * max_down_free;
+
+        let stop_plane = ContactPlane::new(Vec3::new(0.0, -stop_gap, 0.0), Vec3::new(0.0, 1.0, 0.0))
+            .with_name("rigid_stop");
+
+        // Pre-contact low load (0.4 * F_tip -> stays above stop!)
+        let mut c_pre = ContactProblem::new(mat.clone());
+        c_pre.structural.constraints = root_c.clone();
+        c_pre.structural.loads.push(StructuralLoad::TotalFaceForce {
+            face_indices: tip_faces.clone(),
+            total_force: Vec3::new(0.0, 0.40 * f_tip, 0.0),
+        });
+        c_pre.planes.push(stop_plane.clone());
+        let res_pre = solve_contact(bmesh, &c_pre).unwrap();
+        assert!(res_pre.converged);
+        assert_eq!(res_pre.active_contact_nodes, 0, "{label} should not touch stop at 0.4*F");
+        assert_eq!(res_pre.total_contact_force_n, 0.0);
+
+        // Full load -> hits stop with bilinear stiffening kink!
+        let mut c_full = ContactProblem::new(mat.clone());
+        c_full.structural.constraints = root_c.clone();
+        c_full.structural.loads.push(StructuralLoad::TotalFaceForce {
+            face_indices: tip_faces.clone(),
+            total_force: Vec3::new(0.0, f_tip, 0.0),
+        });
+        c_full.planes.push(stop_plane);
+        let res_full = solve_contact(bmesh, &c_full).unwrap();
+        assert!(res_full.converged, "{label} cantilever contact did not converge");
+        assert!(res_full.active_contact_nodes > 0, "{label} cantilever must hit stop");
+        assert!(
+            res_full.max_penetration_m < 1e-10,
+            "{label} penetration {:.2e} m >= 1e-10 m",
+            res_full.max_penetration_m
+        );
+        assert!(res_full.total_contact_force_n > 100.0);
+
+        // Exact statically-indeterminate linear FEA reference: prescribe u_y = -stop_gap on the
+        // exact active contact nodes (which lie on y = 0) and verify tip displacement & stop force!
+        let mut ref_prob = StaticProblem::new(mat.clone());
+        ref_prob.constraints = root_c;
+        let mut active_stop_nodes = Vec::new();
+        for (ni, &fn_mag) in res_full.nodal_contact_force_n.iter().enumerate() {
+            if fn_mag > 0.0 {
+                let g0_n = bmesh.nodes[ni].y + stop_gap;
+                ref_prob.constraints.push(NodeConstraint::prescribed(
+                    ni,
+                    [false, true, false],
+                    [0.0, -g0_n, 0.0],
+                ));
+                active_stop_nodes.push(ni);
+            }
+        }
+        ref_prob.loads.push(StructuralLoad::TotalFaceForce {
+            face_indices: tip_faces,
+            total_force: Vec3::new(0.0, f_tip, 0.0),
+        });
+        let ref_res = solve_static(bmesh, &ref_prob).unwrap();
+
+        // Compare max displacement & stop vertical reaction (total reaction_y minus root reaction_y)
+        let err_disp = (res_full.static_result.max_displacement - ref_res.max_displacement).abs()
+            / ref_res.max_displacement;
+        let stop_rx_ref = ref_res.reaction_force_sum.y
+            - ref_res
+                .anchor_reactions
+                .iter()
+                .map(|a| a.force_n.y)
+                .sum::<f64>();
+        // Compute exact stop reaction from K*u - f on active_stop_nodes via global balance:
+        // In ref_res, reaction_force_sum.y = R_root_y + R_stop_y = -F_tip.
+        // Instead compare displacement L2 norm across ALL nodes!
+        let mut diff_sq = 0.0;
+        let mut ref_sq = 0.0;
+        for (dc, dr) in res_full
+            .static_result
+            .displacements
+            .iter()
+            .zip(ref_res.displacements.iter())
+        {
+            diff_sq += (*dc - *dr).norm_sq();
+            ref_sq += dr.norm_sq();
+        }
+        let u_l2_err = (diff_sq / ref_sq.max(1e-30)).sqrt();
+        let eq_err_beam = (res_full.static_result.applied_force_sum
+            + res_full.static_result.reaction_force_sum)
+            .norm()
+            / f_tip.abs();
+        let _ = stop_rx_ref;
+        println!(
+            "[Contact Cantilever Stop {label}] free_tip={:.4} mm | stop_gap={:.4} mm | active={} | R_stop={:.2} N | pen={:.2e} m | u_L2_err={:.5}% | max_disp_err={:.5}% | eq={:.2e}",
+            max_down_free * 1e3,
+            stop_gap * 1e3,
+            res_full.active_contact_nodes,
+            res_full.total_contact_force_n,
+            res_full.max_penetration_m,
+            u_l2_err * 100.0,
+            err_disp * 100.0,
+            eq_err_beam
+        );
+        assert!(
+            u_l2_err < 1e-4,
+            "{label} contact vs exact linear FEA L2 error {:.5}% >= 0.01%",
+            u_l2_err * 100.0
+        );
+        assert!(
+            err_disp < 1e-4,
+            "{label} max displacement error {:.5}% >= 0.01%",
+            err_disp * 100.0
+        );
+        assert!(eq_err_beam < 1e-8);
+    }
+
+    // =========================================================================
+    // 3. Eccentric Bending Partial Contact & Automatic Lift-Off (Zero Adhesion)
+    // =========================================================================
+    // Block 0.10 x 0.04 x 0.04 m resting on frictionless rigid plane y = 0 (NO vertical Dirichlet clamps!).
+    // Loaded downward at x >= 0.07 m (eccentricity well outside middle-third kern -> left side lifts off!).
+    let bx = 0.10_f64;
+    let by = 0.04_f64;
+    let bz = 0.04_f64;
+    let block = VolumeMesh::structured_hex8_box(Vec3::ZERO, Vec3::new(bx, by, bz), 10, 4, 2);
+    let bot_faces = block.select_faces(|f| f.normal.y < -0.9);
+    let bot_nodes = block.select_nodes(|_, p| p.y < 1e-9);
+    let right_top_faces =
+        block.select_faces(|f| f.normal.y > 0.9 && f.centroid.x > 0.059);
+
+    // Only horizontal (x, z) rigid-body stabilization on two bottom right nodes; y is 100% FREE everywhere!
+    let mut blk_constraints = Vec::new();
+    let pin1 = block.select_nodes(|_, p| (p.x - bx).abs() < 1e-9 && p.y < 1e-9 && p.z < 1e-9);
+    let pin2 =
+        block.select_nodes(|_, p| (p.x - bx).abs() < 1e-9 && p.y < 1e-9 && (p.z - bz).abs() < 1e-9);
+    for &n in &pin1 {
+        blk_constraints.push(NodeConstraint::prescribed(
+            n,
+            [true, false, true],
+            [0.0, 0.0, 0.0],
+        ));
+    }
+    for &n in &pin2 {
+        blk_constraints.push(NodeConstraint::prescribed(
+            n,
+            [true, false, false],
+            [0.0, 0.0, 0.0],
+        ));
+    }
+
+    // Apply eccentric downward load (F_down = -4000 N on x in [0.06, 0.10], centroid x = 0.08 m)
+    // plus mild peel force (F_up = +300 N on x in [0.00, 0.02], centroid x = 0.01 m):
+    // Net downward force = 3700 N with resultant line of action x_res = 0.0857 m in (2*bx/3, bx)
+    // (outside middle-third kern -> left side lifts off, inside base -> statically stable!).
+    let left_top_faces =
+        block.select_faces(|f| f.normal.y > 0.9 && f.centroid.x < 0.021);
+    let f_down = -4_000.0_f64;
+    let f_up = 300.0_f64;
+    let f_net_down = (f_down + f_up).abs(); // 3,700 N
+
+    let mut blk_prob = ContactProblem::new(mat.clone());
+    blk_prob.structural.constraints = blk_constraints;
+    blk_prob.structural.loads.push(StructuralLoad::TotalFaceForce {
+        face_indices: right_top_faces,
+        total_force: Vec3::new(0.0, f_down, 0.0),
+    });
+    blk_prob.structural.loads.push(StructuralLoad::TotalFaceForce {
+        face_indices: left_top_faces,
+        total_force: Vec3::new(0.0, f_up, 0.0),
+    });
+    blk_prob.planes.push(
+        ContactPlane::new(Vec3::ZERO, Vec3::new(0.0, 1.0, 0.0))
+            .with_faces(bot_faces)
+            .with_name("rigid_floor"),
+    );
+
+    let blk_res = solve_contact(&block, &blk_prob).unwrap();
+    let detached_count = blk_res.total_candidate_nodes - blk_res.active_contact_nodes;
+    let mut max_lift_m = 0.0_f64;
+    let mut min_active_x = f64::INFINITY;
+    let mut max_detached_x = f64::NEG_INFINITY;
+    for &n in &bot_nodes {
+        let lam = blk_res.nodal_lambda_n[n];
+        let gap = blk_res.nodal_gap_m[n];
+        assert!(lam <= 0.0, "Adhesive tension detected! lambda={lam}");
+        if lam < 0.0 {
+            assert!(gap.abs() < 1e-10, "Active node gap {:.2e} m not zero", gap);
+            min_active_x = min_active_x.min(block.nodes[n].x);
+        } else {
+            assert!(gap >= -1e-10, "Detached node penetrated! gap={gap}");
+            max_lift_m = max_lift_m.max(gap);
+            max_detached_x = max_detached_x.max(block.nodes[n].x);
+        }
+    }
+    let err_net_fy = (blk_res.total_contact_force_n - f_net_down).abs() / f_net_down;
+    let eq_f_blk = (blk_res.static_result.applied_force_sum
+        + blk_res.static_result.reaction_force_sum)
+        .norm()
+        / f_net_down;
+    let m_ext_norm = blk_res.static_result.applied_moment_sum.norm().max(1.0);
+    let eq_m_blk = (blk_res.static_result.applied_moment_sum
+        + blk_res.static_result.reaction_moment_sum)
+        .norm()
+        / m_ext_norm;
+    println!(
+        "[Contact Partial Lift-Off] active={}/{} | detached={} | max_lift={:.5} mm | F_contact={:.4} N (exact {:.4} N, err={:.5}%) | pen={:.2e} m | eq_F={:.2e} | eq_M={:.2e}",
+        blk_res.active_contact_nodes,
+        blk_res.total_candidate_nodes,
+        detached_count,
+        max_lift_m * 1e3,
+        blk_res.total_contact_force_n,
+        f_net_down,
+        err_net_fy * 100.0,
+        blk_res.max_penetration_m,
+        eq_f_blk,
+        eq_m_blk
+    );
+    assert!(blk_res.converged);
+    assert!(
+        blk_res.active_contact_nodes > 0 && detached_count > 0,
+        "Expected partial active set (active={}, detached={})",
+        blk_res.active_contact_nodes,
+        detached_count
+    );
+    assert!(max_lift_m > 1e-6, "Expected clear lift-off gap > 1 um, got {max_lift_m:.2e} m");
+    assert!(
+        min_active_x > max_detached_x - 1e-9,
+        "Compressed right side should be active while tension left side detaches"
+    );
+    assert!(blk_res.max_penetration_m < 1e-10);
+    assert!(err_net_fy < 1e-4, "Net vertical contact force error {:.5}%", err_net_fy * 100.0);
+    assert!(eq_f_blk < 1e-8, "Block 3D force equilibrium error {:.2e}", eq_f_blk);
+    assert!(eq_m_blk < 1e-8, "Block 3D moment equilibrium error {:.2e}", eq_m_blk);
+
+    // =========================================================================
+    // 4. Full-Stack `.vgt` DSL + VTU + WASM API + Zero-CDN HTML5 + MCP
+    // =========================================================================
+    let dsl = r#"model "gap_bumper_contact" {
+  geometry: box(200mm, 20mm, 20mm)
+  mesh: hex8(size=20mm)
+  material: Al6061_T6
+  fix(face="left")
+  load(face="right", force=[160000N, 0, 0])
+  contact_plane(face="right", gap=0.2mm)
+  solve: contact(penalty=1000, max_iters=40, tol=1e-11)
+}"#;
+    let exec = execute_spec(parse_dsl(dsl).unwrap(), None).unwrap();
+    match &exec.outcome {
+        SimulationOutcome::Contact(ct) => {
+            assert!(ct.converged);
+            assert!(ct.active_contact_nodes > 0);
+            assert!(ct.max_penetration_m < 1e-10);
+            assert!(ct.total_contact_force_n > 100_000.0);
+            let vtu = vtu_fields_from_contact(ct);
+            assert!(vtu.point_scalars.iter().any(|(k, _)| k == "ContactPressure_MPa"));
+            assert!(vtu.point_scalars.iter().any(|(k, _)| k == "VonMises_MPa"));
+            assert!(vtu.point_vectors.iter().any(|(k, _)| k == "Displacement_m"));
+        }
+        _ => panic!("Expected SimulationOutcome::Contact"),
+    }
+
+    let s_json = solve_dsl_json(dsl);
+    assert!(s_json.contains("\"ok\":true") && s_json.contains("\"contact_analysis\""));
+    assert!(s_json.contains("\"active_contact_nodes\"") && s_json.contains("\"total_contact_force_n\""));
+    assert!(s_json.contains("\"max_contact_pressure_mpa\"") && s_json.contains("\"min_gap_m\""));
+
+    let e_json = eval_dsl_json(dsl);
+    assert!(e_json.contains("\"ok\":true") && e_json.contains("\"contact_analysis\""));
+    assert!(e_json.contains("CONTACT_STRESS_RISK"));
+
+    let html = export_html_viewer(dsl).unwrap();
+    assert!(html.contains("Augmented Lagrangian Contact") && html.contains("Contact Pressure"));
+    assert!(!html.contains("https://") && !html.contains("http://"));
+
+    let escaped = dsl
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n");
+    let req = format!(
+        r#"{{"jsonrpc":"2.0","id":280,"method":"tools/call","params":{{"name":"voigt_eval","arguments":{{"dsl":"{escaped}"}}}}}}"#
+    );
+    let resp = handle_mcp_message(&req).unwrap().to_json_string();
+    assert!(!resp.contains("\"isError\":true"));
+    assert!(resp.contains("contact_analysis") && resp.contains("CONTACT_STRESS_RISK"));
+}

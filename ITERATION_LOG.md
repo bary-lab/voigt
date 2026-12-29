@@ -690,3 +690,21 @@
     - **对称充电自由电极板 Prussin (1961) 嵌锂应力基准**：面内净反力 `R_y = 5.20e-12 N`（真自由膨胀），心部拉应力 `19.975 MPa`（误差 **`0.0000%`**）、表层压应力 `-31.400 MPa`（误差 **`0.0000%`**）；
     - 同步验证 `.vgt` DSL `solve: diffusion(...)` + `DIFFUSION_STRESS_RISK` + `wasm_api` + 零 CDN HTML5 + MCP `voigt_eval` 全链路贯通。
   - 全量验收：`#![forbid(unsafe_code)]`、`PRODUCTION_UNWRAP_EXPECT_COUNT=0`、全库 **0 `HashMap`/`HashSet`**、唯一依赖 `flate2`、`cargo clippy --all-targets -- -D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings` 零警告、`wasm32-unknown-unknown` 零警告、`cargo test` **86/86 全绿**（33 unit + **47 项黄金解析基准** + 6 chaos）、`release-lite` **`1,108 KB`**（`1,134,640 bytes` / `1.082 MiB`，严格 `<= 1,110 KB`）、`release` **`1.61 MiB`**（`1,692,944 bytes`）。
+
+
+
+## v3.6.28 — 3D 非线性无摩擦增广拉格朗日单边接触求解器（`solve: contact(...)`，第 48 项黄金解析基准 · 封版里程碑）
+- **3D 增广拉格朗日单边接触力学求解器（`src/structural.rs`）**：
+  - 新增 `ContactPlane`（支持显式 `point`/`normal`/`gap_offset` 与 `from_surface_faces` 表面偏移刚性挡板构造，兼容 `HEX8`/`TET4`/`TET10` 全部表面与二阶中点节点）、`ContactProblem`、`ContactPlaneSummary`、`ContactResult` 与 `solve_contact`；
+  - 严格执行 Signorini-Kuhn-Tucker 互补条件（$g_i = (\mathbf{x}_i + \mathbf{u}_i - \mathbf{p}_0)\cdot\mathbf{n} + g_{\text{offset}} \ge 0$、$\lambda_i \le 0$、$\lambda_i g_i = 0$）：内层采用主动集半光滑牛顿迭代组装切线刚度 $\mathbf{K}_T = \mathbf{K} + \sum_{i\in\mathcal{A}} k_p \mathbf{n}\mathbf{n}^T$ 与等效右端项，外层采用 Uzawa 乘子更新 $\lambda_i^{(k+1)} = \min(0, \lambda_i^{(k)} + k_p g_i)$（附带自适应罚刚度保底），彻底消除纯罚函数病态与残余穿透（收敛穿透低至 $10^{-19}\text{ m}$！），且在无垂直固支的纯接触支撑体上自动通过接触面初始化抑制刚体奇异；
+  - 完整输出 `active_contact_nodes`、`total_contact_force_n`、`net_contact_force_vec_n`、`max_contact_pressure_pa`、`min_gap_m`、`max_penetration_m`、`max_complementarity_err`、每平面汇总 `plane_summaries` 及逐节点接触压强/反力/间隙场。
+- **`.vgt` DSL 与全栈贯通（`src/dsl.rs`, `src/export.rs`, `src/audit.rs`, `src/report_gfx.rs`, `src/main.rs`）**：
+  - 新增 `contact_plane(point=[x,y,z], normal=[nx,ny,nz], gap=...)` / `contact_plane(face="...", gap=...)` 与 `solve: contact(penalty=..., max_iters=..., tol=..., safety_factor=...)`；
+  - 完整接入 JSON（`contact_analysis`）、`eval` 工程审计告警（`CONTACT_PENETRATION_RISK` 与 `CONTACT_STRESS_RISK`）、CLI、VTU（`ContactPressure_MPa`, `VonMises_MPa`, `Displacement_m`）、2.5K QHD PNG、零 CDN 交互式 HTML5 查看器、MCP 与 `wasm_api`。
+- **第 48 项黄金解析基准与 87/87 全红线验收（`__DATA_CONST` 零字节增量！）**：
+  - 新增 `golden_3d_unilateral_contact_signorini_al` 四重严格力学与解析验证：
+    1. **初始间隙单轴杆碰撞刚性墙（未触碰 vs 触碰双态）**：小载荷 `10 kN` 下 `active=0`、`F_wall=0`、自由端位移误差 **`0.00000%`**；大载荷 `50 kN` 下 4 步外层 AL 收敛、残余穿透 **`8.13e-19 m`**、墙面反力 `22,440.0000 N` 与接触压强 `56.1000 MPa` 全部误差 **`0.00000%`**、静力平衡误差 **`1.25e-14`**；
+    2. **悬臂梁大挠度触碰刚性限位挡块（`HEX8` + `TET10` 双单元）**：`0.4F` 未触碰、`1.0F` 精确产生双线性硬化拐点、残余穿透 **`2.17e-19 m`**，相对直接约束激活限位节点的线性 FEA 全场位移 $L_2$ 与最大位移误差全部 **`0.00000%`**；
+    3. **偏心弯矩局部接触与自动分离（零垂直固支 Partial Active Set）**：`14/33` 受压侧节点激活承载、`19/33` 受拉侧节点自动抬起（`max_lift = 3.96 um`，严格 $\lambda \le 0$ 零粘附拉力）、总接触反力 `3700.0000 N` 误差 **`0.00000%`**、残余穿透 **`3.89e-19 m`**、三维力/力矩平衡误差 **`9.66e-15` / `2.39e-15`**；
+    4. **全栈端到端**：`.vgt` DSL `contact_plane(...)` + `solve: contact(...)` + `vtu_fields_from_contact` + `wasm_api` + 零 CDN HTML5 + MCP `voigt_eval` + `CONTACT_STRESS_RISK` 全绿。
+  - 全量验收：`#![forbid(unsafe_code)]`、`PRODUCTION_UNWRAP_EXPECT_COUNT=0`、全库 **0 `HashMap`/`HashSet`**、唯一依赖 `flate2`、`cargo clippy --all-targets -- -D clippy::needless_range_loop -D clippy::manual_slice_fill -D warnings` 零警告、`wasm32-unknown-unknown` 零警告、`cargo test` **87/87 全绿**（33 unit + **48 项黄金解析基准** + 6 chaos）、`release-lite` **`1,124.25 KB`**（`1,151,232 bytes` / `1.098 MiB`，严格 `<= 1,125 KB` 目标与 `<= 1.15 MiB` 红线，且 **`__DATA_CONST` 稳守 3 页 `49,096 B`，净增 `+0 bytes`！**）、`release` **`1.65 MiB`**（`1,726,000 bytes`）。
